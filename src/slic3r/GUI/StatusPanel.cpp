@@ -2354,18 +2354,6 @@ wxBoxSizer *StatusBasePanel::create_misc_control(wxWindow *parent)
 void StatusBasePanel::reset_temp_misc_control()
 {
     // reset temp string
-    if (is_bbl_agent_printer(obj)) {
-        m_tempCtrl_nozzle->SetIconNormal();
-        m_tempCtrl_nozzle->SetLabel(TEMP_BLANK_STR);
-        m_tempCtrl_nozzle->GetTextCtrl()->SetValue(TEMP_BLANK_STR);
-
-        m_tempCtrl_nozzle_deputy->SetIconNormal();
-        m_tempCtrl_nozzle_deputy->SetLabel(TEMP_BLANK_STR);
-        m_tempCtrl_nozzle_deputy->GetTextCtrl()->SetValue(TEMP_BLANK_STR);
-
-        m_tempCtrl_nozzle->Enable(true);
-        m_tempCtrl_nozzle_deputy->Enable(true);
-    }
     for (auto& tempCtrl : m_tempCtrl_nozzles) {
         tempCtrl->SetIconNormal();
         tempCtrl->SetLabel(TEMP_BLANK_STR);
@@ -3004,13 +2992,8 @@ void StatusPanel::sync_nozzle_temp_controls(size_t count)
 void StatusPanel::wire_controls()
 {
     init_scaled_buttons();
-    const bool is_bbl_vendor = is_bbl_agent_printer(obj);
-    if (!is_bbl_vendor)
-        sync_nozzle_temp_controls(obj ? obj->GetExtderSystem()->GetTotalExtderCount() : 0);
-    if (is_bbl_vendor)
-        m_generic_nozzle_selector->Hide();
-    else
-        m_nozzle_btn_panel->Hide();
+    sync_nozzle_temp_controls(obj ? obj->GetExtderSystem()->GetTotalExtderCount() : 0);
+    m_nozzle_btn_panel->Hide();
     m_nozzle_btn_panel->GetParent()->Layout();
 
     m_buttons.push_back(m_bpButton_z_10);
@@ -3043,24 +3026,12 @@ void StatusPanel::wire_controls()
         if (id == m_tempCtrl_bed->GetType()) {
             on_set_bed_temp();
         } else if (id == m_nozzle_temp_control_id) {
-            // MAIN/DEPUTY only exist on a two-extruder device; anything else is the one nozzle.
-            const int extruder_count = obj && obj->GetExtderSystem() ? obj->GetExtderSystem()->GetTotalExtderCount() : 0;
-            if (is_bbl_agent_printer(obj) && extruder_count <= 2) {
-                if (extruder_count == 2 && e.GetString() == wxString::Format("%d", MAIN_EXTRUDER_ID)) {
-                    on_set_nozzle_temp(MAIN_EXTRUDER_ID);
-                } else if (extruder_count == 2 && e.GetString() == wxString::Format("%d", DEPUTY_EXTRUDER_ID)) {
-                    on_set_nozzle_temp(DEPUTY_EXTRUDER_ID);
-                } else {
-                    on_set_nozzle_temp(UNIQUE_EXTRUDER_ID);//there is only one nozzle
-                }
-            } else {
-                // N-extruder widgets all share TEMP_OF_NORMAL_TYPE, so e.GetString() can't
-                // disambiguate them; identify the one that fired by object identity instead.
-                for (size_t i = 0; i < m_tempCtrl_nozzles.size(); ++i) {
-                    if (m_tempCtrl_nozzles[i] == e.GetEventObject()) {
-                        on_set_nozzle_temp((int)i);
-                        break;
-                    }
+            // N-extruder widgets all share TEMP_OF_NORMAL_TYPE, so e.GetString() can't
+            // disambiguate them; identify the one that fired by object identity instead.
+            for (size_t i = 0; i < m_tempCtrl_nozzles.size(); ++i) {
+                if (m_tempCtrl_nozzles[i] == e.GetEventObject()) {
+                    on_set_nozzle_temp((int)i);
+                    break;
                 }
             }
         } else if (id == m_tempCtrl_chamber->GetType()) {
@@ -3736,14 +3707,8 @@ void StatusPanel::show_printing_status(bool ctrl_area, bool temp_area)
     }
 
     if (!temp_area) {
-        if (is_bbl_agent_printer(obj) &&
-            (!obj || obj->GetExtderSystem()->GetTotalExtderCount() <= 2)) {
-            m_tempCtrl_nozzle->Enable(false);
-            m_tempCtrl_nozzle_deputy->Enable(false);
-        } else {
-            for (auto& tempCtrl : m_tempCtrl_nozzles)
-                tempCtrl->Enable(false);
-        }
+        for (auto& tempCtrl : m_tempCtrl_nozzles)
+            tempCtrl->Enable(false);
 
         m_tempCtrl_bed->Enable(false);
         m_tempCtrl_chamber->Enable(false);
@@ -3755,14 +3720,8 @@ void StatusPanel::show_printing_status(bool ctrl_area, bool temp_area)
         m_switch_cham_fan->Enable(false);*/
         m_switch_fan->Enable(false);
     } else {
-        if (is_bbl_agent_printer(obj) &&
-            (!obj || obj->GetExtderSystem()->GetTotalExtderCount() <= 2)) {
-            m_tempCtrl_nozzle->Enable();
-            m_tempCtrl_nozzle_deputy->Enable();
-        } else {
-            for (auto& tempCtrl : m_tempCtrl_nozzles)
-                tempCtrl->Enable();
-        }
+        for (auto& tempCtrl : m_tempCtrl_nozzles)
+            tempCtrl->Enable();
 
         m_tempCtrl_bed->Enable();
         m_tempCtrl_chamber->Enable();
@@ -3785,9 +3744,6 @@ void StatusPanel::check_extruder_count_mismatch(MachineObject* obj)
     // printer preset's nozzle_diameter count, while the connected device is authoritative for its
     // own toolhead count. Warn once per change when they disagree, so a misconfigured preset is
     // visible instead of silently producing wrong layout/mapping. (PR #15905 review, S5.)
-    if (is_bbl_agent_printer(obj))
-        return;
-
     auto* ext_system = obj->GetExtderSystem();
     if (!ext_system)
         return;
@@ -3815,9 +3771,7 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
     if (!obj) return;
 
     const int nozzle_num = obj->GetExtderSystem()->GetTotalExtderCount();
-    const bool legacy_bbl_temps = is_bbl_agent_printer(obj) && nozzle_num <= 2;
-    if (!legacy_bbl_temps)
-        sync_nozzle_temp_controls(nozzle_num);
+    sync_nozzle_temp_controls(nozzle_num);
 
     DevBed* bed = obj->GetBed();
     int bed_cur_temp = bed->GetBedTemp();
@@ -3831,17 +3785,9 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
     m_tempCtrl_bed->SetMaxTemp(limit);
 
     if (obj->nozzle_temp_range.size() >= 2) {
-        if (legacy_bbl_temps) {
-            m_tempCtrl_nozzle->SetMinTemp(obj->nozzle_temp_range[0]);
-            m_tempCtrl_nozzle->SetMaxTemp(obj->nozzle_temp_range[1]);
-
-            m_tempCtrl_nozzle_deputy->SetMinTemp(obj->nozzle_temp_range[0]);
-            m_tempCtrl_nozzle_deputy->SetMaxTemp(obj->nozzle_temp_range[1]);
-        } else {
-            for (auto& tempCtrl : m_tempCtrl_nozzles) {
-                tempCtrl->SetMinTemp(obj->nozzle_temp_range[0]);
-                tempCtrl->SetMaxTemp(obj->nozzle_temp_range[1]);
-            }
+        for (auto& tempCtrl : m_tempCtrl_nozzles) {
+            tempCtrl->SetMinTemp(obj->nozzle_temp_range[0]);
+            tempCtrl->SetMaxTemp(obj->nozzle_temp_range[1]);
         }
     }
 
@@ -3892,162 +3838,46 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
     // Orca: the right-hand temperature field shows display position 1; the left-hand one shows
     // position 0. Both keep using the legacy MAIN/DEPUTY constants as side labels. For exactly two
     // tools an unresolved display order yields -1, and the field is left blank rather than attributed.
-    const int right_nozzle_tool = display_side_tool(obj, 1);
-    const int left_nozzle_tool  = display_side_tool(obj, 0);
 
-    if (legacy_bbl_temps) {
-        for (auto& tempCtrl : m_tempCtrl_nozzles) {
-            if (tempCtrl->IsShown()) {
-                tempCtrl->Hide();
-                to_update_layout = true;
-            }
-        }
-
-        if (nozzle_num == 1)
-        {
-            m_tempCtrl_nozzle->SetCurrTemp(obj->GetExtderSystem()->GetNozzleTempCurrent(MAIN_EXTRUDER_ID));
-            m_tempCtrl_nozzle->SetCurrType(TEMP_OF_NORMAL_TYPE);
-
-            if (!m_tempCtrl_nozzle->IsShown()) {
-                m_tempCtrl_nozzle->Show();
-                to_update_layout = true;
-            }
-
-            m_tempCtrl_nozzle_deputy->SetCurrType(TEMP_OF_NORMAL_TYPE);
-            m_tempCtrl_nozzle_deputy->SetLabel(TEMP_BLANK_STR);
-            if (m_tempCtrl_nozzle_deputy->IsShown()) {
-                m_tempCtrl_nozzle_deputy->Hide();
-                to_update_layout = true;
-            }
-
-            if (m_tempCtrl_nozzle->GetMinSize() != TEMP_CTRL_MIN_SIZE_ALIGN_ONE_ICON)
-            {
-                to_update_layout = true;
-                m_tempCtrl_nozzle->SetMinSize(TEMP_CTRL_MIN_SIZE_ALIGN_ONE_ICON);
-            }
-        }
-        else if (nozzle_num == 2)
-        {
-            m_tempCtrl_nozzle->SetCurrType(TEMP_OF_MAIN_NOZZLE_TYPE);
-            if (right_nozzle_tool >= 0)
-                m_tempCtrl_nozzle->SetCurrTemp(obj->GetExtderSystem()->GetNozzleTempCurrent(right_nozzle_tool));
-            else
-                m_tempCtrl_nozzle->SetCurrTemp(TEMP_BLANK_STR);
-            if (!m_tempCtrl_nozzle->IsShown()) {
-                m_tempCtrl_nozzle->Show();
-                to_update_layout = true;
-            }
-
-            m_tempCtrl_nozzle_deputy->SetCurrType(TEMP_OF_DEPUTY_NOZZLE_TYPE);
-            if (left_nozzle_tool >= 0)
-                m_tempCtrl_nozzle_deputy->SetCurrTemp(obj->GetExtderSystem()->GetNozzleTempCurrent(left_nozzle_tool));
-            else
-                m_tempCtrl_nozzle_deputy->SetCurrTemp(TEMP_BLANK_STR);
-            if (!m_tempCtrl_nozzle_deputy->IsShown()) {
-                m_tempCtrl_nozzle_deputy->Show();
-                to_update_layout = true;
-            }
-
-            if (m_tempCtrl_nozzle->GetMinSize() != TEMP_CTRL_MIN_SIZE_ALIGN_TWO_ICON)
-            {
-                to_update_layout = true;
-                m_tempCtrl_nozzle->SetMinSize(TEMP_CTRL_MIN_SIZE_ALIGN_TWO_ICON);
-            }
-        }
+    if (m_tempCtrl_nozzle->IsShown()) {
+        m_tempCtrl_nozzle->Hide();
+        to_update_layout = true;
     }
-    else
+    if (m_tempCtrl_nozzle_deputy->IsShown()) {
+        m_tempCtrl_nozzle_deputy->Hide();
+        to_update_layout = true;
+    }
+    for (size_t i = 0; i < static_cast<size_t>(nozzle_num); ++i)
     {
-        if (m_tempCtrl_nozzle->IsShown()) {
-            m_tempCtrl_nozzle->Hide();
-            to_update_layout = true;
-        }
-        if (m_tempCtrl_nozzle_deputy->IsShown()) {
-            m_tempCtrl_nozzle_deputy->Hide();
-            to_update_layout = true;
-        }
-        for (size_t i = 0; i < static_cast<size_t>(nozzle_num); ++i)
-        {
-            m_tempCtrl_nozzles[i]->SetCurrTemp(obj->GetExtderSystem()->GetNozzleTempCurrent((int)i));
-            m_tempCtrl_nozzles[i]->SetCurrType(TEMP_OF_NORMAL_TYPE);
-        }
+        m_tempCtrl_nozzles[i]->SetCurrTemp(obj->GetExtderSystem()->GetNozzleTempCurrent((int)i));
+        m_tempCtrl_nozzles[i]->SetCurrType(TEMP_OF_NORMAL_TYPE);
     }
+    
 
-    if (legacy_bbl_temps) {
-        if (m_temp_nozzle_timeout > 0) {
-            m_temp_nozzle_timeout--;
-        } else if (!nozzle_temp_input) {
-            if (right_nozzle_tool >= 0) {
-                auto main_extder = obj->GetExtderSystem()->GetExtderById(right_nozzle_tool);
-                if (main_extder)
+    assert(m_temp_nozzle_timeouts.size() == m_tempCtrl_nozzles.size());
+    for (size_t i = 0; i < static_cast<size_t>(nozzle_num); ++i) {
+        if (m_temp_nozzle_timeouts[i] > 0) {
+            m_temp_nozzle_timeouts[i]--;
+        } else {
+            if (!nozzle_temp_input) {
+                auto extder = obj->GetExtderSystem()->GetExtderById(i);
+                if (extder)
                 {
-                    m_tempCtrl_nozzle->SetTagTemp(main_extder->GetTargetTemp());
-                    m_tempCtrl_nozzle->SetCurrTemp((int)main_extder->GetCurrentTemp());
-                    if (main_extder->GetTargetTemp() - main_extder->GetCurrentTemp() > TEMP_THRESHOLD_VAL)
+                    m_tempCtrl_nozzles[i]->SetTagTemp(extder->GetTargetTemp());
+                    m_tempCtrl_nozzles[i]->SetCurrTemp((int)extder->GetCurrentTemp());
+                    if (extder->GetTargetTemp() - extder->GetCurrentTemp() > TEMP_THRESHOLD_VAL)
                     {
-                        m_tempCtrl_nozzle->SetIconActive();
+                        m_tempCtrl_nozzles[i]->SetIconActive();
                     }
                     else
                     {
-                        m_tempCtrl_nozzle->SetIconNormal();
-                    }
-                }
-            } else if (two_tools) {
-                m_tempCtrl_nozzle->SetTagTemp(TEMP_BLANK_STR);
-                m_tempCtrl_nozzle->SetCurrTemp(TEMP_BLANK_STR);
-                m_tempCtrl_nozzle->SetIconNormal();
-            }
-        }
-
-        if (m_temp_nozzle_deputy_timeout > 0) {
-            m_temp_nozzle_deputy_timeout--;
-        } else if (!nozzle_temp_input && nozzle_num >= 2) {
-            if (left_nozzle_tool >= 0) {
-                auto deputy_extder = obj->GetExtderSystem()->GetExtderById(left_nozzle_tool);
-                if (deputy_extder)
-                {
-                    m_tempCtrl_nozzle_deputy->SetTagTemp(deputy_extder->GetTargetTemp());
-                    m_tempCtrl_nozzle_deputy->SetCurrTemp((int)deputy_extder->GetCurrentTemp());
-                    if (deputy_extder->GetTargetTemp() - deputy_extder->GetCurrentTemp() > TEMP_THRESHOLD_VAL)
-                    {
-                        m_tempCtrl_nozzle_deputy->SetIconActive();
-                    }
-                    else
-                    {
-                        m_tempCtrl_nozzle_deputy->SetIconNormal();
-                    }
-                }
-            } else if (two_tools) {
-                m_tempCtrl_nozzle_deputy->SetTagTemp(TEMP_BLANK_STR);
-                m_tempCtrl_nozzle_deputy->SetCurrTemp(TEMP_BLANK_STR);
-                m_tempCtrl_nozzle_deputy->SetIconNormal();
-            }
-        }
-    }
-    else {
-        assert(m_temp_nozzle_timeouts.size() == m_tempCtrl_nozzles.size());
-        for (size_t i = 0; i < static_cast<size_t>(nozzle_num); ++i) {
-            if (m_temp_nozzle_timeouts[i] > 0) {
-                m_temp_nozzle_timeouts[i]--;
-            } else {
-                if (!nozzle_temp_input) {
-                    auto extder = obj->GetExtderSystem()->GetExtderById(i);
-                    if (extder)
-                    {
-                        m_tempCtrl_nozzles[i]->SetTagTemp(extder->GetTargetTemp());
-                        m_tempCtrl_nozzles[i]->SetCurrTemp((int)extder->GetCurrentTemp());
-                        if (extder->GetTargetTemp() - extder->GetCurrentTemp() > TEMP_THRESHOLD_VAL)
-                        {
-                            m_tempCtrl_nozzles[i]->SetIconActive();
-                        }
-                        else
-                        {
-                            m_tempCtrl_nozzles[i]->SetIconNormal();
-                        }
+                        m_tempCtrl_nozzles[i]->SetIconNormal();
                     }
                 }
             }
         }
     }
+    
 
     // support current temp for chamber
     if (obj->shows_chamber_temp())
@@ -4375,14 +4205,13 @@ void StatusPanel::update_ams(MachineObject *obj)
         AMSinfo info;
         info.ams_id = ams->first;
         if (ams->second->IsExist() && info.parse_ams_info(obj, ams->second, obj->GetFilaSystem()->IsDetectRemainEnabled(), obj->is_support_ams_humidity)) {
-            // A non-Bambu unit reported as AMS_LITE but not matching the fixed
-            // four-lane AMS_LITE grid (e.g. a generic unit advertising a
+            // A unit reported as AMS_LITE but not matching the fixed
+            // four-lane AMS_LITE grid (e.g. a unit advertising a
             // different slot count) has no fixed layout to render into and would
             // show an empty card. Treat it as GENERIC_AMS so it uses the same
-            // variable-lane rendering. Bambu's fixed rendering is untouched.
+            // variable-lane rendering.
             if (info.ams_type == AMSModel::AMS_LITE &&
-                info.cans.size() != GENERIC_AMS_SLOT_NUM &&
-                !is_bbl_agent_printer(obj)) {
+                info.cans.size() != GENERIC_AMS_SLOT_NUM) {
                 info.ams_type = AMSModel::GENERIC_AMS;
             }
             ams_info.push_back(info);
@@ -4444,12 +4273,10 @@ void StatusPanel::h3c_compute_load_errors(const std::string& ams_id, const std::
     load_error_info.clear();
     unload_error_info.clear();
 
-    const bool is_bbl_vendor = is_bbl_agent_printer(obj);
-    // Bambu keeps its fixed external pair whatever the preset. Generic printers use the external slots
-    // actually present on the device, so a preset/device extruder-count mismatch cannot
-    // misclassify a slot (for example 253 on a three-extruder device with a one-extruder preset).
-    const bool is_external_slot = is_bbl_vendor ? (ams_id == VIRTUAL_AMS_MAIN_ID_STR || ams_id == VIRTUAL_AMS_DEPUTY_ID_STR)
-                                                : obj->get_external_virtual_tray(ams_id) != nullptr;
+    // The external slots actually present on the device decide, so a preset/device extruder-count
+    // mismatch cannot misclassify a slot (for example 253 on a three-extruder device with a
+    // one-extruder preset).
+    const bool is_external_slot = obj->get_external_virtual_tray(ams_id) != nullptr;
 
     if (obj->is_in_printing() && !obj->can_resume()) {
         load_error_info = _L("The printer is busy with another print job.");
@@ -5180,49 +5007,8 @@ void StatusPanel::on_set_nozzle_temp(int nozzle_id)
     try {
         long nozzle_temp;
 
-        const int extruder_count = obj->GetExtderSystem()->GetTotalExtderCount();
-        if (is_bbl_agent_printer(obj) && extruder_count <= 2) {
-            // Orca: the MAIN field is the right-hand one and DEPUTY the left-hand one. On a two-tool
-            // printer each field shows the tool at that display position, so send the temperature to
-            // the matching device tool id. An unresolved order yields -1 and no command is sent.
-            const bool two_tools = extruder_count == 2;
-            const int right_tool = display_side_tool(obj, 1);
-            const int left_tool  = display_side_tool(obj, 0);
-            if (nozzle_id == MAIN_EXTRUDER_ID) {
-                if (two_tools && right_tool < 0) return;
-                wxString str = m_tempCtrl_nozzle->GetTextCtrl()->GetValue();
-                if (str.ToLong(&nozzle_temp) && obj) {
-                    set_hold_count(m_temp_nozzle_timeout);
-                    if (nozzle_temp > m_tempCtrl_nozzle->get_max_temp()) {
-                        nozzle_temp = m_tempCtrl_nozzle->get_max_temp();
-                        m_tempCtrl_nozzle->SetTagTemp(wxString::Format("%d", nozzle_temp));
-                        m_tempCtrl_nozzle->Warning(false);
-                    }
-                    if (m_tempCtrl_nozzle->GetCurrType() == TempInputType::TEMP_OF_NORMAL_TYPE) {
-                        obj->command_set_nozzle(nozzle_temp);
-                    } else if (right_tool >= 0) {
-                        obj->command_set_nozzle_new(right_tool, nozzle_temp);
-                    }
-                }
-            }
-
-            if (nozzle_id == DEPUTY_EXTRUDER_ID) {
-                if (two_tools && left_tool < 0) return;
-                wxString str = m_tempCtrl_nozzle_deputy->GetTextCtrl()->GetValue();
-                if (str.ToLong(&nozzle_temp) && obj) {
-                    set_hold_count(m_temp_nozzle_deputy_timeout);
-                    if (nozzle_temp > m_tempCtrl_nozzle_deputy->get_max_temp()) {
-                        nozzle_temp = m_tempCtrl_nozzle_deputy->get_max_temp();
-                        m_tempCtrl_nozzle_deputy->SetTagTemp(wxString::Format("%d", nozzle_temp));
-                        m_tempCtrl_nozzle_deputy->Warning(false);
-                    }
-                    if (left_tool >= 0)
-                        obj->command_set_nozzle_new(left_tool, nozzle_temp);
-                }
-            }
-        }
-        else if (nozzle_id >= 0 && nozzle_id < (int)m_tempCtrl_nozzles.size() &&
-                 nozzle_id < obj->GetExtderSystem()->GetTotalExtderCount()) {
+        if (nozzle_id >= 0 && nozzle_id < (int)m_tempCtrl_nozzles.size() &&
+            nozzle_id < obj->GetExtderSystem()->GetTotalExtderCount()) {
             assert(m_tempCtrl_nozzles.size() == m_temp_nozzle_timeouts.size());
             wxString str = m_tempCtrl_nozzles[nozzle_id]->GetTextCtrl()->GetValue();
             if (str.ToLong(&nozzle_temp) && obj) {
@@ -5316,36 +5102,15 @@ void StatusPanel::on_ams_load_curr()
             // the user which. Record each extruder's currently-loaded slot so the dialog can grey
             // out a side that already holds this filament.
             // NOTE: FeedDirectionDialog/SetExtruderMapping (Widgets/AMSItem.{hpp,cpp}) take the real
-            // extruder count in the non-BBL path now, but that class's own internals haven't been
-            // audited for N > 2 -- this only fixes what's local to StatusPanel.cpp.
-            int extruder_count;
-            std::vector<std::pair<std::string, std::string>> extruderSlots;
-            if (is_bbl_agent_printer(obj)) {
-                extruder_count = 2;
-                extruderSlots.assign(2, {"", ""});
-                if (auto ext = obj->GetExtderSystem()->GetExtderById(MAIN_EXTRUDER_ID); ext.has_value())
+            // extruder count, but that class's own internals haven't been audited for N > 2 --
+            // this only fixes what's local to StatusPanel.cpp.
+            const int extruder_count = obj->GetExtderSystem()->GetTotalExtderCount();
+            std::vector<std::pair<std::string, std::string>> extruderSlots(extruder_count, {"", ""});
+            for (const auto& ext : obj->GetExtderSystem()->GetExtruders())
+            {
+                if (ext.HasFilamentInExt())
                 {
-                    if (ext->HasFilamentInExt())
-                    {
-                        extruderSlots[MAIN_EXTRUDER_ID] = {ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id};
-                    }
-                }
-                if (auto ext = obj->GetExtderSystem()->GetExtderById(DEPUTY_EXTRUDER_ID); ext.has_value())
-                {
-                    if (ext->HasFilamentInExt())
-                    {
-                        extruderSlots[DEPUTY_EXTRUDER_ID] = {ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id};
-                    }
-                }
-            } else {
-                extruder_count = obj->GetExtderSystem()->GetTotalExtderCount();
-                extruderSlots.assign(extruder_count, {"", ""});
-                for (const auto& ext : obj->GetExtderSystem()->GetExtruders())
-                {
-                    if (ext.HasFilamentInExt())
-                    {
-                        extruderSlots[ext.GetExtId()] = {ext.GetSlotNow().ams_id, ext.GetSlotNow().slot_id};
-                    }
+                    extruderSlots[ext.GetExtId()] = {ext.GetSlotNow().ams_id, ext.GetSlotNow().slot_id};
                 }
             }
 
@@ -5667,9 +5432,9 @@ void StatusPanel::on_bed_temp_set_focus(wxFocusEvent &event)
     bed_temp_input = true;
 }
 
-// The fixed main and deputy fields are Bambu's. With printer agents off they count when the preset was
-// Bambu's at build, as when only then they had handlers. With them on, gaining focus counts for the
-// printer shown, and losing it always counts, so a field never stays marked as being typed in.
+// The fixed main and deputy fields count when the preset was Bambu's at build, as when only then they
+// had handlers. With printer agents on, only losing focus counts, so a field never stays marked as
+// being typed in.
 bool StatusPanel::nozzle_focus_counts(const wxFocusEvent& event, bool gaining) const
 {
     // Every nozzle field shares one id, so the source tells them apart: the field or its text control.
@@ -5680,7 +5445,7 @@ bool StatusPanel::nozzle_focus_counts(const wxFocusEvent& event, bool gaining) c
     const DeviceManager* dev = wxGetApp().getDeviceManager();
     if (!dev || !dev->cross_agent_selection())
         return m_fixed_nozzle_fields_bbl;
-    return !gaining || is_bbl_agent_printer(obj);
+    return !gaining;
 }
 
 void StatusPanel::on_nozzle_temp_kill_focus(wxFocusEvent &event)
@@ -5902,7 +5667,6 @@ void StatusPanel::on_xyz_abs(wxCommandEvent &event)
 
 void StatusPanel::on_nozzle_selected(wxCommandEvent &event)
 {
-    const bool is_bbl_vendor = is_bbl_agent_printer(obj);
     const bool indexed_selector = event.GetEventType() == wxEVT_CHOICE;
     if (obj) {
         int nozzle_id = event.GetInt();
@@ -5911,7 +5675,7 @@ void StatusPanel::on_nozzle_selected(wxCommandEvent &event)
         const int current_selection = current_nozzle_id >= 0 && current_nozzle_id < extder_system->GetTotalExtderCount()
                                           ? current_nozzle_id
                                           : wxNOT_FOUND;
-        const bool nozzle_change_in_progress = (!is_bbl_vendor || indexed_selector) && obj->targ_nozzle_id_from_pc != INVALID_EXTRUDER_ID;
+        const bool nozzle_change_in_progress = obj->targ_nozzle_id_from_pc != INVALID_EXTRUDER_ID;
         if (nozzle_id < 0 || nozzle_id >= extder_system->GetTotalExtderCount()) {
             if (indexed_selector)
                 m_generic_nozzle_selector->SetSelection(current_selection);
@@ -5936,24 +5700,6 @@ void StatusPanel::on_nozzle_selected(wxCommandEvent &event)
 
         if (indexed_selector)
             m_generic_nozzle_selector->Disable();
-        // Orca: the Bambu SwitchBoard reports the clicked side as 0 = right, 1 = left. Convert that
-        // display position to the device tool id; command_select_extruder must receive the device id.
-        // The generic selector already sends a device tool index, so it is left untouched.
-        if (is_bbl_vendor && obj->GetExtderSystem() && obj->GetExtderSystem()->GetTotalExtderCount() == 2)
-        {
-            if (nozzle_id != 0 && nozzle_id != 1) {
-                m_nozzle_btn_panel->Enable();
-                return;
-            }
-            const int display_index = nozzle_id == 0 ? 1 : 0;
-            const int device_tool   = obj->device_tool_for_display_index(display_index);
-            if (device_tool < 0) {
-                // Unresolved display order: do not send a command for a guessed tool.
-                m_nozzle_btn_panel->Enable();
-                return;
-            }
-            nozzle_id = device_tool;
-        }
         if (obj->GetCtrl()->command_select_extruder(nozzle_id) != 0)
         {
             if (indexed_selector) {
@@ -6309,16 +6055,9 @@ void StatusPanel::msw_rescale()
     m_bpButton_xy->Rescale();
     auto size = TEMP_CTRL_MIN_SIZE_ALIGN_ONE_ICON;
     if (obj && obj->GetExtderSystem()->GetTotalExtderCount() >= 2) size = TEMP_CTRL_MIN_SIZE_ALIGN_TWO_ICON;
-    if (is_bbl_agent_printer(obj)) {
-        m_tempCtrl_nozzle->SetMinSize(size);
-        m_tempCtrl_nozzle->Rescale();
-        m_tempCtrl_nozzle_deputy->SetMinSize(size);
-        m_tempCtrl_nozzle_deputy->Rescale();
-    } else {
-        for (auto& tempCtrl : m_tempCtrl_nozzles) {
-            tempCtrl->SetMinSize(size);
-            tempCtrl->Rescale();
-        }
+    for (auto& tempCtrl : m_tempCtrl_nozzles) {
+        tempCtrl->SetMinSize(size);
+        tempCtrl->Rescale();
     }
     m_line_nozzle->SetSize(wxSize(-1, FromDIP(1)));
     m_tempCtrl_bed->SetMinSize(size);
@@ -6437,20 +6176,9 @@ void StatusPanel::update_tool_roads(MachineObject* obj)
         }
     };
 
-    if (is_bbl_agent_printer(obj) && obj->GetExtderSystem()->GetTotalExtderCount() <= 2) {
-        /*right*/
-        if (obj->GetExtderSystem()->GetTotalExtderCount() > 0)
-            if (const auto ext = obj->GetExtderSystem()->GetExtderById(MAIN_EXTRUDER_ID))
-                draw(*ext, MAIN_EXTRUDER_ID);
-        /*left*/
-        if (obj->GetExtderSystem()->GetTotalExtderCount() > 1)
-            if (const auto ext = obj->GetExtderSystem()->GetExtderById(DEPUTY_EXTRUDER_ID))
-                draw(*ext, DEPUTY_EXTRUDER_ID);
-    } else {
-        /*all extruders, in id order*/
-        for (const auto& ext : obj->GetExtderSystem()->GetExtruders())
-            draw(ext, ext.GetExtId());
-    }
+    /*all extruders, in id order*/
+    for (const auto& ext : obj->GetExtderSystem()->GetExtruders())
+        draw(ext, ext.GetExtId());
 }
 
 void StatusPanel::update_filament_loading_panel(MachineObject* obj)

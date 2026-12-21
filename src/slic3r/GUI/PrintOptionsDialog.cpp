@@ -412,11 +412,11 @@ bool PrintOptionsDialog::has_options(MachineObject* obj)
            obj->is_support_nozzleclumping_detection || obj->is_support_airprinting_detection ||
            obj->is_support_build_plate_marker_detect || (config && config->SupportFirstLayerInspect()) ||
            obj->is_support_auto_recovery_step_loss || obj->is_support_prompt_sound ||
-           obj->is_support_filament_tangle_detect || (obj->is_opcp() && obj->is_support_nozzle_blob_detection) ||
+           obj->is_support_filament_tangle_detect || obj->is_support_nozzle_blob_detection ||
            detection_supported(PrintOptionEnum::Buildplate_Align_Detection) ||
            detection_supported(PrintOptionEnum::FOD_Check_Detection) ||
            detection_supported(PrintOptionEnum::Displacement_Detection) ||
-           (detection_supported(PrintOptionEnum::Smart_Nozzle_Blob_Detection) && !obj->is_opcp()) ||
+           detection_supported(PrintOptionEnum::Smart_Nozzle_Blob_Detection) ||
            detection_supported(PrintOptionEnum::Snapshot_Detection) ||
            detection_supported(PrintOptionEnum::Purify_Air_At_Print_End) ||
            (config && config->SupportSaveRemotePrintFileToStorage()) ||

@@ -1520,8 +1520,6 @@ bool SelectMachineDialog::get_ams_mapping_result(const MachineObject* obj, std::
             item["extruder_id"] = tool;
     };
 
-    const bool is_bbl_vendor = is_bbl_agent_printer(obj);
-
     bool valid_mapping_result = true;
     int invalid_count = 0;
     for (int i = 0; i < m_ams_mapping_result.size(); i++) {
@@ -1581,11 +1579,6 @@ bool SelectMachineDialog::get_ams_mapping_result(const MachineObject* obj, std::
                         // convert #RRGGBB to RRGGBBAA
                         mapping_item["sourceColor"] = m_filaments[k].color;
                         mapping_item["targetColor"] = m_ams_mapping_result[k].color;
-                        // The legacy v0 mapping array encodes an external spool as -1, a BBL-firmware
-                        // contract. A generic printer keeps the virtual tray id (255 - extruder) so
-                        // the payload still says which extruder's external slot was mapped.
-                        if (is_bbl_vendor && (tray_id == VIRTUAL_TRAY_MAIN_ID || tray_id == VIRTUAL_TRAY_DEPUTY_ID)) { tray_id = -1; }
-
                         /*new ams mapping data*/
                         try {
                             if (m_ams_mapping_result[k].ams_id.empty() || m_ams_mapping_result[k].slot_id.empty()) { // invalid case
@@ -6483,12 +6476,10 @@ bool SelectMachineDialog::validate_manual_mapping(MachineObject* obj, int filame
     const auto tray = trays.find(std::to_string(slot_id));
     if (tray == trays.end() || !tray->second || !tray->second->is_exists)
         return false;
-    if (!obj->is_bbl_agent_printer()) {
-        const auto tray_map = obj->GetFilaSystem()->GetTrayIndexMap();
-        const auto mapped = tray_map.find(tray_id);
-        if (mapped == tray_map.end() || mapped->second != std::make_pair(ams_id, slot_id))
-            return false;
-    }
+    const auto tray_map = obj->GetFilaSystem()->GetTrayIndexMap();
+    const auto mapped = tray_map.find(tray_id);
+    if (mapped == tray_map.end() || mapped->second != std::make_pair(ams_id, slot_id))
+        return false;
     return true;
 }
 

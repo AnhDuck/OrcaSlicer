@@ -122,7 +122,7 @@ int generic_ams_preview_width(wxWindow *window, int lane_count)
 
 bool use_generic_ams_layout(AMSModel model)
 {
-    return model == AMSModel::GENERIC_AMS && !is_bbl_agent_selected_printer();
+    return model == AMSModel::GENERIC_AMS;
 }
 
 #define AMS_RACK_CANS_WINDOW_SIZE wxSize(FromDIP(264), FromDIP(300))

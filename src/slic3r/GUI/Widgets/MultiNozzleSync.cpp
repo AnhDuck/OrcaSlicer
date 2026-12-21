@@ -958,25 +958,17 @@ void MultiNozzleStatusTable::UpdateRackInfo(std::weak_ptr<DevNozzleRack> rack)
         if (!nozzle_rack)
             return;
         auto nozzles_in_extruder = nozzle_rack->GetNozzleSystem()->GetExtNozzles();
-        bool has_right = false;
         for (auto& elem : nozzles_in_extruder) {
             auto& nozzle = elem.second;
 
-            int extruder_id{};
-            if (is_bbl_agent_printer(nozzle_rack->GetNozzleSystem()->GetOwner())) {
-                extruder_id = nozzle.AtLeftExtruder() ? 0 : 1;
-                if (nozzle.AtRightExtruder())
-                    has_right = true;
-            }
-            else
-                extruder_id = nozzle.GetExtruderId();
+            const int extruder_id = nozzle.GetExtruderId();
 
             NozzleVolumeType volume_type = DevNozzle::ToNozzleVolumeType(nozzle.m_nozzle_flow);
 
             m_badge->SetExtruderInfo(extruder_id, format_diameter_to_str(nozzle.GetNozzleDiameter()), volume_type);
         }
         // TODO: Update for N extruders
-        m_badge->SetExtruderValid(has_right);
+        m_badge->SetExtruderValid(false);
     }
 }
 

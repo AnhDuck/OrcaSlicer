@@ -447,19 +447,14 @@ int DevFilaSystem::GetExtruderIdByAmsId(const std::string& ams_id) const
         return it->second->GetExtruderId();
     }
 
-    const bool is_bbl_vendor = is_bbl_agent_printer(GetOwner());
-    if (!is_bbl_vendor && GetOwner()) {
+    if (GetOwner()) {
         for (const auto& tray : GetOwner()->vt_slot) {
             if (tray.id == ams_id)
                 return VIRTUAL_TRAY_MAIN_ID - std::stoi(ams_id);
         }
     }
 
-    if (is_bbl_vendor && ams_id == VIRTUAL_AMS_MAIN_ID_STR)
-        return MAIN_EXTRUDER_ID;
-    if (is_bbl_vendor && ams_id == VIRTUAL_AMS_DEPUTY_ID_STR)
-        return DEPUTY_EXTRUDER_ID;
-    if (!is_bbl_vendor && devPrinterUtil::IsVirtualSlot(ams_id)) {
+    if (devPrinterUtil::IsVirtualSlot(ams_id)) {
         return VIRTUAL_TRAY_MAIN_ID - std::stoi(ams_id);
     }
 
@@ -477,13 +472,7 @@ std::string DevFilaSystem::GetNozzleFlowStringByAmsId(const std::string& ams_id)
 std::map<int, DevAmsSlotId> DevFilaSystem::GetTrayIndexMap()
 {
     std::map<int, DevAmsSlotId> tray_id_map;
-    const bool is_bbl_vendor = is_bbl_agent_printer(GetOwner());
-    if (is_bbl_vendor) {
-        tray_id_map[VIRTUAL_TRAY_MAIN_ID]   = DevAmsSlotId{VIRTUAL_TRAY_MAIN_ID, 0};
-        tray_id_map[VIRTUAL_TRAY_DEPUTY_ID] = DevAmsSlotId{VIRTUAL_TRAY_DEPUTY_ID, 0};
-    }
-    // Extra virtual slots reported by the printer (e.g. H3C 247..253), as Bambu Studio maps every
-    // virtual tray; a non-Bambu printer's virtual slots all come from this list.
+    // The printer's virtual slots all come from the reported list.
     if (GetOwner()) {
         for (const auto& tray : GetOwner()->vt_slot) {
             try {
@@ -725,10 +714,8 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                     ams_id_set.insert(it->first);
                 }
 
-                // Bambu trays index their exist bit as ams_id*4+tray_id; a generic (non-Bambu) unit
-                // reports its own lane count, so its trays carry a cumulative lane index instead.
-                // Same index DevFilaSystem::GetTrayIndexMap() builds and the agent sets bits with.
-                const bool is_bbl_vendor = is_bbl_agent_printer(obj);
+                // A unit reports its own lane count, so its trays carry a cumulative lane index for
+                // their exist bit, the index the agent sets bits with.
                 int generic_tray_base = 0;
 
                 for (auto it = j_ams.begin(); it != j_ams.end(); it++)
@@ -1137,18 +1124,11 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
 
                                     if (type_id < 4)
                                     {
-                                        if (is_bbl_vendor)
-                                        {
-                                            curr_tray->is_exists = (obj->tray_exist_bits & (1LL << (ams_id_int * 4 + tray_id_int))) != 0 ? true : false;
-                                        }
-                                        else
-                                        {
-                                            // A generic unit is not four slots wide, so its trays carry a
-                                            // cumulative lane index across units instead of ams_id*4+tray_id.
-                                            const int tray_bit = generic_tray_base + tray_id_int;
-                                            curr_tray->is_exists = tray_bit >= 0 && tray_bit < 32 &&
-                                                                   (obj->tray_exist_bits & (1UL << tray_bit)) != 0;
-                                        }
+                                        // A generic unit is not four slots wide, so its trays carry a
+                                        // cumulative lane index across units instead of ams_id*4+tray_id.
+                                        const int tray_bit = generic_tray_base + tray_id_int;
+                                        curr_tray->is_exists = tray_bit >= 0 && tray_bit < 32 &&
+                                                               (obj->tray_exist_bits & (1UL << tray_bit)) != 0;
                                     }
                                     else if (type_id == DevAms::AMS_LITE_MIXED)
                                     {
@@ -1209,7 +1189,7 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                             }
                         }
                     }
-                    if (!is_bbl_vendor && it->contains("tray") && (*it)["tray"].is_array()) {
+                    if (it->contains("tray") && (*it)["tray"].is_array()) {
                         generic_tray_base += static_cast<int>((*it)["tray"].size());
                     }
                 }
@@ -1499,7 +1479,7 @@ void DevFilaSystemParser::ParseOpcpTrays(const json& trays_json, MachineObject* 
             for (const json& col : tray_json["cols"])
                 curr_tray->cols.push_back(col.get<std::string>());
         curr_tray->remain = tray_json.contains("remain") ? tray_json["remain"].get<int>() : -1;
-        curr_tray->UpdateEmptyState(configured, obj->printer_agent_id == ORCA_PRINTER_AGENT_ID);
+        curr_tray->UpdateEmptyState(configured, true);
         // The tray objects are reused across reports, so a slot that held a placeholder and now has
         // filament again drops the mark.
         curr_tray->is_slot_placeholder = tray_json.contains("tray_slot_placeholder");

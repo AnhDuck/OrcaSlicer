@@ -642,12 +642,10 @@ void AMSMaterialsSetting::update_filament_editing(bool is_printing)
         m_button_confirm->Show(true);
     }
 
-    // A third-party tray owns its temp range; BBL RFID trays keep the read-only preset values.
-    // Only the OrcaSonar agent accepts the temp fields, so other agents stay read-only.
-    const bool is_orca_agent = obj && obj->printer_agent_id == ORCA_PRINTER_AGENT_ID;
+    // A third-party tray owns its temp range; RFID trays keep the read-only preset values.
     const bool can_edit = !is_printing || obj->allows_slot_edit_while_printing();
-    m_input_nozzle_min->Enable(m_is_third && can_edit && is_orca_agent);
-    m_input_nozzle_max->Enable(m_is_third && can_edit && is_orca_agent);
+    m_input_nozzle_min->Enable(m_is_third && can_edit);
+    m_input_nozzle_max->Enable(m_is_third && can_edit);
 
     if (!m_is_third) {
         m_tip_readonly->SetLabelText(wxEmptyString);

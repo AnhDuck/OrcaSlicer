@@ -325,7 +325,6 @@ void AmsMapingPopup::update_mapping_items(MachineObject* obj, const std::vector<
 
     const auto& ams_list = obj->GetFilaSystem()->GetAmsList();
     const auto tray_map = obj->GetFilaSystem()->GetTrayIndexMap();
-    const bool generic = !obj->is_bbl_agent_printer();
     // An OPCP printer offers each lane only for the tools it reaches.
     for (auto ams_iter = ams_list.begin(); ams_iter != ams_list.end(); ams_iter++) {
         const auto& extruder_set = ams_iter->second->GetBindedExtruderSet();
@@ -385,14 +384,12 @@ void AmsMapingPopup::update_mapping_items(MachineObject* obj, const std::vector<
                 continue;
             auto td_opt = sGetTrayData(obj, tray_iter->second, ams_group->GetAmsId(), ams_type);
             if (td_opt.has_value()) {
-                if (generic) {
-                    const auto slot = std::make_pair(td_opt->ams_id, td_opt->slot_id);
-                    const auto found = std::find_if(tray_map.begin(), tray_map.end(),
-                        [&slot](const auto& entry) { return entry.second == slot; });
-                    if (found == tray_map.end()) continue;
-                    td_opt->id = found->first;
-                    td_opt->label = mapping_tray_label(obj, td_opt->id);
-                }
+                const auto slot = std::make_pair(td_opt->ams_id, td_opt->slot_id);
+                const auto found = std::find_if(tray_map.begin(), tray_map.end(),
+                    [&slot](const auto& entry) { return entry.second == slot; });
+                if (found == tray_map.end()) continue;
+                td_opt->id = found->first;
+                td_opt->label = mapping_tray_label(obj, td_opt->id);
                 tray_datas.push_back(td_opt.value());
             }
         }
@@ -468,7 +465,6 @@ void AmsMapingPopup::update_mapping_items(MachineObject* obj, const std::vector<
         if (m_tool_filter) {
             if (*m_tool_filter < 0 || tray_data->is_slot_placeholder ||
                 td_opt->ams_id != VIRTUAL_TRAY_MAIN_ID - *m_tool_filter ||
-                (!generic && td_opt->ams_id != VIRTUAL_TRAY_MAIN_ID && td_opt->ams_id != VIRTUAL_TRAY_DEPUTY_ID) ||
                 switch_blocks_external_spool(obj, *m_tool_filter))
                 continue;
             auto sizer_mapping_list = new wxBoxSizer(wxHORIZONTAL);
