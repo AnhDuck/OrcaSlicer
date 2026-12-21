@@ -247,7 +247,7 @@ PrintOptionsDialog::PrintOptionsDialog(wxWindow* parent)
     });
 
     m_smart_nozzle_blob_mode_switch->Bind(wxCUSTOMEVT_MULTISWITCH_SELECTION, [this](wxCommandEvent& evt) {
-        if (!obj || !obj->GetPrintOptions()) { evt.Skip(); return; }
+        if (m_setting_smart_blob_mode || !obj || !obj->GetPrintOptions()) { evt.Skip(); return; }
         int sel = m_smart_nozzle_blob_mode_switch->GetSelection();
         // UI: 0=Auto, 1=On, 2=Off -> protocol: 0=off, 1=on, 2=auto
         int mode_map[] = {2, 1, 0};
@@ -271,7 +271,9 @@ PrintOptionsDialog::PrintOptionsDialog(wxWindow* parent)
             dialog.AddButton(wxID_OK,     _L("Confirm"), false);
             if (dialog.ShowModal() != wxID_OK) {
                 // User cancelled: roll the switch back to Auto without sending the command.
+                m_setting_smart_blob_mode = true;
                 m_smart_nozzle_blob_mode_switch->SetSelection(0);
+                m_setting_smart_blob_mode = false;
                 update_smart_nozzle_blob_mode_desc(0);
                 evt.Skip();
                 return;
@@ -552,7 +554,10 @@ void PrintOptionsDialog::update_options(MachineObject* obj_)
         int mode   = smart_blob_opt->current_detect_value;
         int ui_map[] = {2, 1, 0};
         int ui_sel = (mode >= 0 && mode <= 2) ? ui_map[mode] : 0;
+        // Showing the printer's mode sends nothing back to it.
+        m_setting_smart_blob_mode = true;
         m_smart_nozzle_blob_mode_switch->SetSelection(ui_sel);
+        m_setting_smart_blob_mode = false;
         update_smart_nozzle_blob_mode_desc(ui_sel);
     }
 
