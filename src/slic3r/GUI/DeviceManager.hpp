@@ -622,8 +622,6 @@ public:
     bool                       pa_tab_by_diameter { false };
     std::set<long>             pa_tab_diameters;
     // full-table extrusion_cali_get (multi-extruder / nozzle rack): rows are filtered client-side by these, -1 = no filter
-    float                      pa_calib_tab_filter_dia { -1.0f };
-    int                        pa_calib_tab_filter_ext { -1 };
     std::vector<PACalibResult> pa_calib_tab;
     bool                       get_pa_calib_result { false };
     std::vector<PACalibResult> pa_calib_results;
@@ -1150,7 +1148,6 @@ public:
     // Reads the table for the nozzle diameters of an OPCP printer not read yet, while its table is read by
     // diameter; nothing otherwise.
     int command_get_new_opcp_pa_diameters();
-    bool supports_full_pa_calib_table() const;
     int command_get_pa_calibration_result(float nozzle_diameter);
     int commnad_select_pa_calibration(const PACalibIndexInfo& pa_calib_info);
 

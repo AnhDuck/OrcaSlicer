@@ -2514,24 +2514,6 @@ int MachineObject::command_delete_pa_calibration(const PACalibIndexInfo& pa_cali
     return this->publish_json(j);
 }
 
-bool MachineObject::supports_full_pa_calib_table() const
-{
-    // Bambu Studio MachineObject::supports_full_pa_calib_table(): multi-extruder and nozzle-rack printers
-    // are asked for the whole PA table (no nozzle_diameter / extruder_id / nozzle_id) and filtered client-side.
-    if (is_multi_extruders())
-        return true;
-
-    if (!m_nozzle_system)
-        return false;
-
-    auto rack = m_nozzle_system->GetNozzleRack();
-    if (rack && rack->IsSupported())
-        return true;
-
-    // Orca: the H3C reports rack nozzles in device.nozzle.info; treat that as a rack even if the function bit is not set
-    return !m_nozzle_system->GetRackNozzles().empty();
-}
-
 int MachineObject::command_get_pa_calibration_tab(const PACalibExtruderInfo &calib_info)
 {
     // The table is read whole, whichever diameter or tool the caller shows: each view picks its entries
@@ -2574,9 +2556,7 @@ int MachineObject::command_get_new_opcp_pa_diameters()
         if (!pa_tab_diameters.insert(std::lround(diameter * 100.0f)).second)
             continue;
         PACalibExtruderInfo calib_info;
-        calib_info.nozzle_diameter        = diameter;
-        calib_info.use_extruder_id        = false;
-        calib_info.use_nozzle_volume_type = false;
+        calib_info.nozzle_diameter = diameter;
         if (publish_pa_tab_read(calib_info) != 0)
             result = -1;
     }
@@ -2585,28 +2565,14 @@ int MachineObject::command_get_new_opcp_pa_diameters()
 
 int MachineObject::publish_pa_tab_read(const PACalibExtruderInfo &calib_info)
 {
+    // One nozzle diameter's entries, read when the whole table does not fit one reply (OPCP 05,
+    // print.extrusion_cali_get).
     const int sequence_id = MachineObject::m_sequence_id++;
-    // Bambu Studio PrepareFetchQueue(): the full-table fetch clears use_nozzle_diameter, use_extruder_id and use_nozzle_volume_type.
-    // An OPCP per-diameter read always names its diameter (OPCP 05, print.extrusion_cali_get).
-    const bool full_table   = !is_opcp() && supports_full_pa_calib_table();
-    pa_calib_tab_filter_dia = full_table ? calib_info.nozzle_diameter : -1.0f;
-    pa_calib_tab_filter_ext = (full_table && calib_info.use_extruder_id) ? calib_info.extruder_id : -1;
-
     json j;
     j["print"]["command"]         = "extrusion_cali_get";
     j["print"]["sequence_id"]     = std::to_string(sequence_id);
     j["print"]["filament_id"]     = calib_info.filament_id;
-    if (!full_table && calib_info.use_extruder_id)
-        j["print"]["extruder_id"] = calib_info.extruder_id;
-    if (!full_table && calib_info.use_nozzle_volume_type)
-        j["print"]["nozzle_id"] = _generate_nozzle_id(calib_info.nozzle_volume_type, to_string_nozzle_diameter(calib_info.nozzle_diameter)).ToStdString();
-    if (!full_table)
-        j["print"]["nozzle_diameter"] = to_string_nozzle_diameter(calib_info.nozzle_diameter);
-
-    if (!full_table && calib_info.nozzle_pos_id >= 0) {
-        j["print"]["nozzle_pos"] = calib_info.nozzle_pos_id;
-        j["print"]["nozzle_sn"]  = calib_info.nozzle_sn;
-    }
+    j["print"]["nozzle_diameter"] = to_string_nozzle_diameter(calib_info.nozzle_diameter);
 
     BOOST_LOG_TRIVIAL(info) << "extrusion_cali_get: " << j.dump();
     request_tab_from_bbs = true;
