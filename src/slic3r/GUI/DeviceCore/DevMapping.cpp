@@ -213,21 +213,13 @@ namespace Slic3r
         // express for Bambu, so the matching external spool can be suppressed.
         std::set<int> generic_extruders_with_ams;
 
-        // An OPCP slot is keyed by its pair, and each lane is offered only for the tools it reaches.
-        const bool opcp = obj->is_opcp();
+        // A slot is keyed by its pair, and each lane is offered only for the tools it reaches.
         const auto& ams_list = obj->GetFilaSystem()->GetAmsList();
         for (auto ams = ams_list.begin(); ams != ams_list.end(); ams++)
         {
             std::string ams_id = ams->second->GetAmsId();
             auto        ams_type = ams->second->GetAmsType();
             const int   ams_id_int = atoi(ams->first.c_str());
-            int         generic_tray_base = 0;
-            if (!is_bbl_vendor) {
-                for (const auto& other : ams_list) {
-                    if (atoi(other.first.c_str()) < ams_id_int)
-                        generic_tray_base += static_cast<int>(other.second->GetTrays().size());
-                }
-            }
             // GetAmsType() maps mixed -> AMS_LITE; recover the mixed type so N9 trays index at 24+slot.
             if (ams_type == DevAms::AMS_LITE && ams->second->IsAmsLiteMixed())
             {
@@ -238,40 +230,7 @@ namespace Slic3r
                 int ams_id = ams_id_int;
                 int tray_id = atoi(tray->first.c_str());
                 int tray_index = 0;
-                if (opcp)
-                {
-                    tray_index = opcp_slot_key(ams_id, tray_id);
-                }
-                else if (!is_bbl_vendor)
-                {
-                    // Generic units can have different lane counts; index all lanes cumulatively,
-                    // matching the shared tray-index map and sidebar list builder.
-                    tray_index = generic_tray_base + tray_id;
-                }
-                else if (ams_type == DevAms::AMS || ams_type == DevAms::AMS_LITE || ams_type == DevAms::N3F)
-                {
-                    tray_index = ams_id * 4 + tray_id;
-                }
-                else if (ams_type == DevAms::AMS_LITE_MIXED)
-                {
-                    tray_index = AMS_LITE_MIXED_TRAY_INDEX_OFFSET + tray_id;
-                }
-                else if (ams_type == DevAms::N3S)
-                {
-                    tray_index = ams_id + tray_id;
-                }
-                else if (ams_type == DevAms::ZMULTI_A)
-                {
-                    tray_index = 28 + tray_id; // rack AMS, as Bambu Studio
-                }
-                else if (ams_type == DevAms::ZMULTI_B)
-                {
-                    tray_index = 37 + tray_id;
-                }
-                else
-                {
-                    assert(0);
-                }
+                tray_index = opcp_slot_key(ams_id, tray_id);
 
                 // skip exclude id
                 for (int i = 0; i < exclude_id.size(); i++)

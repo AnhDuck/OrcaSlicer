@@ -148,7 +148,8 @@ public:
 
      void ParseV1_0(const nlohmann::json &print_json);
      void ParseV2_0(const nlohmann::json &print_json);
-     void ParseV3_0(const nlohmann::json &print_json);
+     // An OPCP printer's device.airduct, not in the OPCP specification yet; nullptr when it has none.
+     void ParseOpcpAirduct(const nlohmann::json* airduct);
 
  public:
      bool     GetSupportAirduct() { return is_support_airduct; };

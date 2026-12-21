@@ -93,22 +93,12 @@ void from_json(const json& j, FlowRatioCalibResult& cali)
     cali.confidence      = j.value("confidence", 0);
 }
 
-void DevCalib::ParseCalibVersion(const json& j, DevCalib* system)
-{
-    if(system) system->m_calib_version = j.value("cali_version", -1);
-}
-
 bool DevCalib::IsVersionExpired() const
 {
     if (m_last_calib_version.has_value())
         return m_last_calib_version.value() != m_calib_version;
     else
         return true;
-}
-
-void DevCalib::ParseSupportNewAutoCalib(int flag, DevCalib* system)
-{
-    if(system) system->m_support_new_auto_cali = flag;
 }
 
 void DevCalib::RequestPAResult()
@@ -318,32 +308,6 @@ void DevCalib::FlowrateGetResultParse(const json &jj){
         m_flow_ratio_results = jj["filaments"].get<std::vector<FlowRatioCalibResult>>();
     } catch (...) {
         BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "flow ratio calibration results missing fileds, current json:\n"<<jj.dump();
-    }
-}
-
-void DevCalib::ParseV1_0(const json &jj, DevCalib *system, bool key_field_only)
-{
-    if(!jj.contains("command")) return;
-
-    if (jj["command"].get<std::string>() == "extrusion_cali" || jj["command"].get<std::string>() == "flowrate_cali") {
-        if (jj.contains("result")) {
-            if (jj["result"].get<std::string>() == "success") {
-            } else if (jj["result"].get<std::string>() == "fail") {
-                std::string cali_mode = jj["command"].get<std::string>();
-                std::string reason    = jj["reason"].get<std::string>();
-                calib_fail_message(system->GetOwner(), cali_mode, reason);
-            }
-        }
-    } else if (jj["command"].get<std::string>() == "extrusion_cali_set") {
-        system->ExtrusionCalibSetParse(jj);
-    } else if (jj["command"].get<std::string>() == "extrusion_cali_sel") {
-        system->ExtrusionCalibSelectParse(jj);
-    } else if (jj["command"].get<std::string>() == "extrusion_cali_get") {
-        system->ExtrusionCalibGetTableParse(jj);
-    } else if (jj["command"].get<std::string>() == "extrusion_cali_get_result") {
-        system->ExtrusionCalibGetResultParse(jj);
-    } else if (jj["command"].get<std::string>() == "flowrate_get_result" && !key_field_only) {
-        system->FlowrateGetResultParse(jj);
     }
 }
 

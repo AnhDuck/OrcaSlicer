@@ -268,7 +268,7 @@ void SendJob::process(Ctl &ctl)
     // An Orca printer selected through the Cloud gets the file as a print job does: by way of OrcaCloud.
     DeviceManager* devices            = wxGetApp().getDeviceManager();
     MachineObject* printer            = devices ? devices->get_my_machine(m_dev_id) : nullptr;
-    const bool     through_orca_cloud = printer && printer->is_opcp() && params.connection_type != "lan";
+    const bool     through_orca_cloud = printer && params.connection_type != "lan";
 
     auto update_fn = [this, &ctl, &error_info_reported, &cloud_error, through_orca_cloud,
         &msg, &curr_percent, StagePercentPoint](int stage, int code, std::string info) {

@@ -82,141 +82,45 @@ void DevPrintOptionsParser::Parse(DevPrintOptions* opts, const nlohmann::json& p
     }
 }
 
-void DevPrintOptionsParser::ParseDetectionV1_0(DevPrintOptions *opts, MachineObject *obj, const nlohmann::json &print_json)
+void DevPrintOptionsParser::ParseOpcpAdditionalOptions(DevPrintOptions *opts, const nlohmann::json &print_json)
 {
-    try {
-        if (print_json.contains("xcam")) {
-            if (time(nullptr) - opts->m_ai_monitoring_detection.detect_hold_start > HOLD_TIME_3SEC) {
-                if (print_json["xcam"].contains("printing_monitor")) {
-                    // new protocol
-                    opts->m_ai_monitoring_detection.current_detect_value = print_json["xcam"]["printing_monitor"].get<bool>();
-                } else {
-                    // old version protocol
-                    if (print_json["xcam"].contains("spaghetti_detector")) {
-                        opts->m_ai_monitoring_detection.current_detect_value = print_json["xcam"]["spaghetti_detector"].get<bool>();
-                        if (print_json["xcam"].contains("print_halt")) {
-                            bool print_halt = print_json["xcam"]["print_halt"].get<bool>();
-                            if (print_halt) { opts->m_ai_monitoring_detection.current_detect_sensitivity_value = "medium"; }
-                        }
-                    }
-                }
-                if (print_json["xcam"].contains("halt_print_sensitivity")) {
-                    opts->m_ai_monitoring_detection.current_detect_sensitivity_value = print_json["xcam"]["halt_print_sensitivity"].get<std::string>();
-                }
-            }
-
-            if (time(nullptr) - opts->m_first_layer_detection.detect_hold_start > HOLD_TIME_3SEC) {
-                if (print_json["xcam"].contains("first_layer_inspector")) { opts->m_first_layer_detection.current_detect_value = print_json["xcam"]["first_layer_inspector"].get<bool>(); }
-            }
-
-            if (time(nullptr) - opts->m_buildplate_mark_detection.detect_hold_start > HOLD_TIME_3SEC) {
-                if (print_json["xcam"].contains("buildplate_marker_detector")) {
-                    opts->m_buildplate_mark_detection.current_detect_value    = print_json["xcam"]["buildplate_marker_detector"].get<bool>();
-                    obj->is_support_build_plate_marker_detect = true;
-                } else {
-                    obj->is_support_build_plate_marker_detect = false;
-                }
-            }
-        }
-    } catch (...) {
-        ;
+    if (!opts)
+        return;
+    // A reported value replaces the setting unless the user changed it in the last few seconds. A value
+    // of the wrong type or out of range leaves the setting as it was.
+    const auto set = [](PrintOptionData& option, const nlohmann::json& object, const char* key, int max_value) {
+        const auto it = object.find(key);
+        if (it == object.end() || time(nullptr) - option.detect_hold_start <= HOLD_TIME_3SEC)
+            return;
+        if (max_value == 1 && it->is_boolean())
+            option.current_detect_value = it->get<bool>() ? 1 : 0;
+        else if (max_value > 1 && it->is_number_integer() && it->get<int>() >= 0 && it->get<int>() <= max_value)
+            option.current_detect_value = it->get<int>();
+    };
+    if (const auto it = print_json.find("print_options"); it != print_json.end() && it->is_object()) {
+        set(opts->m_idel_heating_protect_detection, *it, "idle_heating_protect", 3);
+        set(opts->m_smart_nozzle_blob_detection, *it, "nozzle_blob_detect_mode", 3);
+    }
+    if (const auto it = print_json.find("xcam"); it != print_json.end() && it->is_object()) {
+        set(opts->m_buildplate_align_detection, *it, "plate_offset_detector", 1);
+        set(opts->m_fod_check_detection, *it, "foreign_object_detector", 1);
+        set(opts->m_displacement_detection, *it, "displacement_detector", 1);
     }
 }
 
-void DevPrintOptionsParser::ParseDetectionV1_1(DevPrintOptions *opts, MachineObject *obj, const nlohmann::json &print_json,bool enable)
+void DevPrintOptionsParser::ParseOpcpAdditionalFlags(DevPrintOptions *opts, const nlohmann::json &flags)
 {
-    if (print_json["module_name"].get<std::string>() == "first_layer_inspector") {
-        if (time(nullptr) - opts->m_first_layer_detection.detect_hold_start > HOLD_TIME_3SEC) {
-            opts->m_first_layer_detection.current_detect_value = enable;
-        }
-    } else if (print_json["module_name"].get<std::string>() == "buildplate_marker_detector") {
-        if (time(nullptr) - opts->m_buildplate_mark_detection.detect_hold_start > HOLD_TIME_3SEC) {
-            opts->m_buildplate_mark_detection.current_detect_value = enable;
-        }
-    } else if (print_json["module_name"].get<std::string>() == "printing_monitor") {
-        if (time(nullptr) - opts->m_ai_monitoring_detection.detect_hold_start > HOLD_TIME_3SEC) {
-            opts->m_ai_monitoring_detection.current_detect_value = enable;
-            if (print_json.contains("halt_print_sensitivity")) {
-                opts->m_ai_monitoring_detection.current_detect_sensitivity_value = print_json["halt_print_sensitivity"].get<std::string>();
-            }
-        }
-    } else if (print_json["module_name"].get<std::string>() == "spaghetti_detector") {
-        if (time(nullptr) - opts->m_ai_monitoring_detection.detect_hold_start > HOLD_TIME_3SEC) {
-            // old protocol
-            opts->m_ai_monitoring_detection.current_detect_value = enable;
-            if (print_json.contains("print_halt")) {
-                if (print_json["print_halt"].get<bool>()) { opts->m_ai_monitoring_detection.current_detect_sensitivity_value = "medium"; }
-            }
-        }
-    }
-}
-
-void DevPrintOptionsParser::ParseDetectionV1_2(DevPrintOptions *opts, MachineObject *obj, const nlohmann::json &print_json) {
-
-    try {
-        if (print_json.contains("option")) {
-            if (print_json["option"].is_number()) {
-                int option = print_json["option"].get<int>();
-                if (time(nullptr) - opts->m_auto_recovery_detection.detect_hold_start > HOLD_TIME_3SEC) { opts->m_auto_recovery_detection.current_detect_value = ((option & 0x01) != 0); }
-            }
-        }
-
-        if (time(nullptr) - opts->m_auto_recovery_detection.detect_hold_start > HOLD_TIME_3SEC) {
-            if (print_json.contains("auto_recovery")) { opts->m_auto_recovery_detection.current_detect_value = print_json["auto_recovery"].get<bool>(); }
-        }
-    } catch (...) {}
-
-}
-
-void DevPrintOptionsParser::ParseDetectionV2_0(DevPrintOptions *opts, std::string print_json)
-{
-
-    if (time(nullptr) - opts->m_first_layer_detection.detect_hold_start > HOLD_TIME_3SEC) {
-        opts->m_first_layer_detection.current_detect_value = DevUtil::get_flag_bits(print_json, 12);
-    }
-
-    if (time(nullptr) - opts->m_ai_monitoring_detection.detect_hold_start > HOLD_COUNT_MAX) {
-        opts->m_ai_monitoring_detection.current_detect_value = DevUtil::get_flag_bits(print_json, 15);
-
-        switch (DevUtil::get_flag_bits(print_json, 13, 2)) {
-        case 0: opts->m_ai_monitoring_detection.current_detect_sensitivity_value = "never_halt"; break;
-        case 1: opts->m_ai_monitoring_detection.current_detect_sensitivity_value = "low"; break;
-        case 2: opts->m_ai_monitoring_detection.current_detect_sensitivity_value = "medium"; break;
-        case 3: opts->m_ai_monitoring_detection.current_detect_sensitivity_value = "high"; break;
-        default: break;
-        }
-    }
-
-    if (time(nullptr) - opts->m_auto_recovery_detection.detect_hold_start > HOLD_COUNT_MAX){
-        opts->m_auto_recovery_detection.current_detect_value = DevUtil::get_flag_bits(print_json, 16);
-    }
-
-    if (time(nullptr) - opts->m_allow_prompt_sound_detection.detect_hold_start > HOLD_TIME_3SEC) {
-        opts->m_allow_prompt_sound_detection.current_detect_value = DevUtil::get_flag_bits(print_json, 22);
-    }
-
-    if (time(nullptr) - opts->m_filament_tangle_detection.detect_hold_start > HOLD_TIME_3SEC) {
-        opts->m_filament_tangle_detection.current_detect_value = DevUtil::get_flag_bits(print_json, 23);
-    }
-}
-
-void DevPrintOptionsParser::ParseDetectionV2_1(DevPrintOptions *opts, std::string cfg) {
-    if (time(nullptr) - opts->m_idel_heating_protect_detection.detect_hold_start > HOLD_TIME_3SEC)
-        opts->m_idel_heating_protect_detection.current_detect_value = DevUtil::get_flag_bits(cfg, 32, 2);
-
-    // Orca: further top-level cfg-string detection bits, parsed here alongside idle-heating.
-    if (time(nullptr) - opts->m_purify_air_at_print_end.detect_hold_start > HOLD_TIME_3SEC)
-        opts->m_purify_air_at_print_end.current_detect_value = DevUtil::get_flag_bits(cfg, 36, 2);
-
-    // Smart nozzle blob detection mode: cfg bits 43-44 (2 bits), 0=off, 1=on, 2=auto
-    if (time(nullptr) - opts->m_smart_nozzle_blob_detection.detect_hold_start > HOLD_TIME_3SEC)
-        opts->m_smart_nozzle_blob_detection.current_detect_value = DevUtil::get_flag_bits(cfg, 43, 2);
-
-    if (time(nullptr) - opts->m_snapshot_detection.detect_hold_start > HOLD_TIME_3SEC) {
-        opts->m_snapshot_detection.current_detect_value = DevUtil::get_flag_bits(cfg, 38, 2);
-        opts->m_snapshot_detection.is_support_detect =
-            opts->m_snapshot_detection.current_detect_value != 0 && opts->m_snapshot_detection.current_detect_value != 3;
-    }
+    if (!opts)
+        return;
+    // A manifest is sent whole, so a flag it leaves out is not supported.
+    const auto flag = [&flags](const char* key) {
+        const auto it = flags.find(key);
+        return it != flags.end() && it->is_boolean() && it->get<bool>();
+    };
+    opts->m_smart_nozzle_blob_detection.is_support_detect = flag("support_nozzle_blob_detect_mode");
+    opts->m_buildplate_align_detection.is_support_detect  = flag("support_plate_offset_detect");
+    opts->m_fod_check_detection.is_support_detect         = flag("support_foreign_object_detect");
+    opts->m_displacement_detection.is_support_detect      = flag("support_displacement_detect");
 }
 
 void DevPrintOptionsParser::ParseOpcpSnapshot(DevPrintOptions *opts, const nlohmann::json &print_json)
@@ -395,7 +299,7 @@ int DevPrintOptions::command_set_purify_air_at_print_end(PurifyAirAtPrintEndStat
         default: assert(0); return -1;
     }
     // An OPCP printer is sent only a level its manifest offers (OPCP 05, print.print_option).
-    if (obj->is_opcp() && (obj->opcp_air_purification < 1 || air_purification > obj->opcp_air_purification))
+    if ((obj->opcp_air_purification < 1 || air_purification > obj->opcp_air_purification))
         return -1;
     json j = OPCP::print::print_option(MachineObject::m_sequence_id++, "air_purification", air_purification);
     return obj->publish_json(j);

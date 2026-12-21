@@ -33,7 +33,9 @@
 #include <slic3r/GUI/DeviceCore/DevFilaBlackList.h>
 #include <slic3r/GUI/DeviceCore/DevFilaSystem.h>
 #include <slic3r/GUI/DeviceCore/DevExtruderSystem.h>
+#include <slic3r/GUI/DeviceCore/DevExtensionTool.h>
 #include <slic3r/GUI/DeviceCore/DevFan.h>
+#include <slic3r/GUI/DeviceCore/DevFilaAmsSetting.h>
 #include <slic3r/GUI/DeviceCore/DevMapping.h>
 #include <slic3r/GUI/DeviceCore/DevNozzleSystem.h>
 #include <slic3r/GUI/DeviceCore/DevChamber.h>
@@ -7072,4 +7074,161 @@ TEST_CASE("Only an unbound or another preset's LAN entry moves to the active pri
     machine.dev_connection_type = connection;
 
     CHECK(DeviceManager::local_machine_needs_rebind(machine, "snapmaker") == expected);
+}
+
+// Additional fields: status fields and manifest flags that are not in the OPCP specification yet, under
+// the names it will give them.
+namespace {
+const char* const kAdditionalStatus = R"("gcode_state":"RUNNING","print_percent":42,"stg_remain_seconds":95,
+    "filament_mapping":[{"filament_index":0,"ams_id":0,"slot_id":2,"extruder_id":0},
+                        {"filament_index":2,"ams_id":255,"slot_id":0,"extruder_id":0}],
+    "device":{"work_mode":"laser","tool_module":{"kind":"fan","mounted":true},
+              "airduct":{"mode":0,"sub_mode":1,"modes":[{"id":0,"ctrl":[1,2],"off":[3]},{"id":2,"ctrl":[1]}],
+                         "parts":[{"type":1,"id":2,"func":0,"state":50,"range_min":10,"range_max":100}]}},
+    "door_stat":2,"print_cache":true,
+    "upgrade_state":{"unit_firmware":{"list":[{"id":0,"name":"AMS Lite","version":"00.00.06.40"},
+                                              {"id":1,"name":"AMS","version":"00.00.07.80"}],
+                                      "selected":1,"running":0,"status":"IDLE"},
+                     "consistency_request":true},
+    "print_options":{"idle_heating_protect":1,"nozzle_blob_detect_mode":2},
+    "xcam":{"plate_offset_detector":true,"foreign_object_detector":false,"displacement_detector":true},
+    "light_off_warning":true)";
+
+int additional_option(MachineObject* object, PrintOptionEnum option)
+{
+    const PrintOptionData* data = object->GetPrintOptions()->GetDetectionOption(option);
+    REQUIRE(data != nullptr);
+    return data->current_detect_value;
+}
+
+bool additional_option_offered(MachineObject* object, PrintOptionEnum option)
+{
+    const PrintOptionData* data = object->GetPrintOptions()->GetDetectionOption(option);
+    REQUIRE(data != nullptr);
+    return data->is_support_detect;
+}
+} // namespace
+
+TEST_CASE("An OPCP printer's additional fields reach the device model", "[DeviceManager][integration]")
+{
+    StatusRig rig;
+    rig.report(0, kAdditionalStatus);
+    MachineObject* object = rig.object;
+
+    CHECK(object->get_stage_remaining_seconds() == 95);
+    // Filament 1 is not mapped; the others name their unit in the high byte and their slot in the low one.
+    CHECK(object->print_job_filament_mapping == std::vector<uint16_t>{0x0002, 0xFFFF, 0xFF00});
+    CHECK_FALSE(object->is_fdm_type());
+    CHECK(object->GetExtensionTool().lock()->IsToolTypeFanF000());
+    CHECK(object->GetExtensionTool().lock()->IsMounted());
+
+    DevFan* fan = object->GetFan();
+    CHECK(fan->GetSupportAirduct());
+    const AirDuctData airduct = fan->GetAirDuctData();
+    CHECK(airduct.curren_mode == 0);
+    CHECK(airduct.IsCoolingFilerOn());
+    // The exhaust mode is not offered.
+    REQUIRE(airduct.modes.size() == 1);
+    CHECK(airduct.modes.at(0).ctrl == std::vector<int>{1, 2});
+    CHECK(airduct.modes.at(0).off == std::vector<int>{3});
+    REQUIRE(airduct.parts.size() == 1);
+    CHECK(airduct.parts[0].id == 2);
+    CHECK(airduct.parts[0].state == 50);
+    CHECK(airduct.parts[0].range_start == 10);
+    CHECK(airduct.parts[0].range_end == 100);
+
+    CHECK(object->get_door_open_check_state() == MachineObject::DOOR_OPEN_CHECK_ENABLE_PAUSE_PRINT);
+    CHECK(object->get_save_remote_print_file_to_storage());
+
+    auto unit_firmware = object->GetFilaSystem()->GetAmsFirmwareSwitch().lock();
+    REQUIRE(unit_firmware);
+    CHECK(unit_firmware->SupportSwitchFirmware());
+    CHECK(unit_firmware->GetSuppotedFirmwares().size() == 2);
+    CHECK(unit_firmware->GetCurrentFirmwareIdxSel() == DevAmsSystemFirmwareSwitch::IDX_AMS_AMS2_AMSHT);
+    CHECK(unit_firmware->GetCurrentFirmwareIdxRun() == DevAmsSystemFirmwareSwitch::IDX_LITE);
+    CHECK(unit_firmware->IsIdle());
+    CHECK(object->upgrade_consistency_request);
+
+    CHECK(object->GetPrintOptions()->GetIdelHeatingProtectEenabled() == 1);
+    CHECK(additional_option(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection) == 2);
+    CHECK(additional_option(object, PrintOptionEnum::Buildplate_Align_Detection) == 1);
+    CHECK(additional_option(object, PrintOptionEnum::FOD_Check_Detection) == 0);
+    CHECK(additional_option(object, PrintOptionEnum::Displacement_Detection) == 1);
+    CHECK(object->GetLamp()->HasLampCloseRecheck());
+}
+
+TEST_CASE("An OPCP status without the additional fields reports none of them", "[DeviceManager][integration]")
+{
+    StatusRig rig;
+    rig.report(0, kAdditionalStatus);
+    rig.report(0, R"("gcode_state":"IDLE")");
+    MachineObject* object = rig.object;
+
+    CHECK(object->get_stage_remaining_seconds() == 0);
+    CHECK(object->print_job_filament_mapping.empty());
+    CHECK(object->is_fdm_type());
+    CHECK_FALSE(object->GetExtensionTool().lock()->IsToolTypeFanF000());
+    CHECK_FALSE(object->GetExtensionTool().lock()->IsMounted());
+    CHECK_FALSE(object->GetFan()->GetSupportAirduct());
+    CHECK(object->GetFan()->GetAirDuctData().modes.empty());
+    CHECK_FALSE(object->GetFilaSystem()->GetAmsFirmwareSwitch().lock()->SupportSwitchFirmware());
+    CHECK_FALSE(object->upgrade_consistency_request);
+    CHECK_FALSE(object->GetLamp()->HasLampCloseRecheck());
+    // The settings the user can change keep their last reported value.
+    CHECK(object->get_door_open_check_state() == MachineObject::DOOR_OPEN_CHECK_ENABLE_PAUSE_PRINT);
+    CHECK(object->get_save_remote_print_file_to_storage());
+    CHECK(object->GetPrintOptions()->GetIdelHeatingProtectEenabled() == 1);
+}
+
+TEST_CASE("An additional field of the wrong type is skipped, not the report", "[DeviceManager][integration]")
+{
+    StatusRig rig;
+    rig.report(0, R"("gcode_state":"RUNNING","print_percent":42,"stg_remain_seconds":"95","door_stat":7,"print_cache":1,
+                    "filament_mapping":[{"filament_index":"0","ams_id":0,"slot_id":2},{"filament_index":1,"ams_id":1,"slot_id":3}],
+                    "device":{"work_mode":1,"tool_module":"fan","airduct":[]},
+                    "upgrade_state":{"unit_firmware":{"list":[{"name":"AMS"}],"selected":"0"},"consistency_request":"yes"},
+                    "print_options":{"idle_heating_protect":true,"nozzle_blob_detect_mode":9},
+                    "xcam":{"plate_offset_detector":1},"light_off_warning":"on")");
+    MachineObject* object = rig.object;
+
+    // The report itself was read.
+    CHECK(object->mc_print_percent == 42);
+    CHECK(object->get_stage_remaining_seconds() == 0);
+    CHECK(object->get_door_open_check_state() == MachineObject::DOOR_OPEN_CHECK_DISABLE);
+    CHECK_FALSE(object->get_save_remote_print_file_to_storage());
+    // The well-formed mapping entry is kept.
+    CHECK(object->print_job_filament_mapping == std::vector<uint16_t>{0xFFFF, 0x0103});
+    CHECK(object->is_fdm_type());
+    CHECK_FALSE(object->GetExtensionTool().lock()->IsToolTypeFanF000());
+    CHECK_FALSE(object->GetFan()->GetSupportAirduct());
+    CHECK_FALSE(object->GetFilaSystem()->GetAmsFirmwareSwitch().lock()->SupportSwitchFirmware());
+    CHECK_FALSE(object->upgrade_consistency_request);
+    CHECK(object->GetPrintOptions()->GetIdelHeatingProtectEenabled() == -1);
+    CHECK(additional_option(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection) == -1);
+    CHECK(additional_option(object, PrintOptionEnum::Buildplate_Align_Detection) == -1);
+    CHECK_FALSE(object->GetLamp()->HasLampCloseRecheck());
+}
+
+TEST_CASE("An OPCP manifest's additional flags offer their options", "[DeviceManager][integration]")
+{
+    StatusRig rig;
+    MachineObject* object = rig.object;
+    rig.manifest(R"({"flags":{"support_idle_heating_protect":true,"support_airduct_cooling_filter":true,
+                              "support_nozzle_blob_detect_mode":true,"support_plate_offset_detect":true,
+                              "support_foreign_object_detect":true,"support_displacement_detect":true}})");
+    CHECK(object->is_support_idelheadingprotect_detection);
+    CHECK(object->GetFan()->GetAirDuctData().IsSupportCoolingFilter());
+    CHECK(additional_option_offered(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection));
+    CHECK(additional_option_offered(object, PrintOptionEnum::Buildplate_Align_Detection));
+    CHECK(additional_option_offered(object, PrintOptionEnum::FOD_Check_Detection));
+    CHECK(additional_option_offered(object, PrintOptionEnum::Displacement_Detection));
+
+    // A manifest is sent whole: one that leaves the flags out, or does not send them as booleans, offers none.
+    rig.manifest(R"({"flags":{"support_idle_heating_protect":1,"support_plate_offset_detect":"true"}})");
+    CHECK_FALSE(object->is_support_idelheadingprotect_detection);
+    CHECK_FALSE(object->GetFan()->GetAirDuctData().IsSupportCoolingFilter());
+    CHECK_FALSE(additional_option_offered(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection));
+    CHECK_FALSE(additional_option_offered(object, PrintOptionEnum::Buildplate_Align_Detection));
+    CHECK_FALSE(additional_option_offered(object, PrintOptionEnum::FOD_Check_Detection));
+    CHECK_FALSE(additional_option_offered(object, PrintOptionEnum::Displacement_Detection));
 }

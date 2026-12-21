@@ -118,11 +118,8 @@ private:
     bool                        m_calib_finished{false};
 
 public:
-    static void ParseCalibVersion(const nlohmann::json& j, DevCalib* system);
 
-    static void ParseSupportNewAutoCalib(int flag, DevCalib* system);
 
-    static void ParseV1_0(const nlohmann::json& print_json, DevCalib* system, bool key_field_only);
 };
 
 } // namespace Slic3r

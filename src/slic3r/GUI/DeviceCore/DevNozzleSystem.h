@@ -244,7 +244,6 @@ using DevAmsSlotId = std::pair<int, int>; // same as DevDefs.h
    class DevNozzleSystemParser
    {
    public:
-       static void  ParseV1_0(const nlohmann::json& nozzletype_json, const nlohmann::json& diameter_json, DevNozzleSystem* system, std::optional<int> flag_e3d);
        static void  ParseV2_0(const nlohmann::json& device_json, DevNozzleSystem* system);
 
        // Reads an OPCP printer's device.nozzle (OPCP 04, Nozzle status): every nozzle it knows,

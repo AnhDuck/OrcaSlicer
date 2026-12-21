@@ -88,7 +88,6 @@ struct PrinterErrorInfo;
 // Previous definitions
 class DevAms;
 class DevAmsTray;
-class DevAxis;      // Orca: adopt DeviceCore split
 class DevBed;
 class DevChamber;   // Orca: adopt DeviceCore split
 class DevConfig;
@@ -104,7 +103,6 @@ class DevLamp;
 class DevNozzleSystem;
 class DevNozzleMappingCtrl;
 class DeviceManager;
-class DevStatus;    // Orca: adopt DeviceCore split
 class DevStorage;
 class DevUpgrade;   // Orca: adopt DeviceCore split
 struct DevPrintTaskRatingInfo;
@@ -185,14 +183,7 @@ private:
     DevBed *          m_bed;
     DevStorage*       m_storage;
 
-    /* Orca: adopt DeviceCore split — axis/calib/chamber/status/upgrade modules alongside
-       MachineObject's inline handling of these concerns, which stays authoritative here (Orca keeps
-       the inline model permanently; the split modules coexist with it via accessors). */
-    std::shared_ptr<DevAxis>    m_axis;
     std::shared_ptr<DevChamber> m_chamber;
-    DevCalib*                   m_calib{ nullptr };
-    DevStatus*                  m_status{ nullptr };
-    std::shared_ptr<DevUpgrade> m_upgrade;
 
     /*Ctrl*/
     DevCtrl* m_ctrl;
@@ -218,16 +209,7 @@ public:
     void set_agent(NetworkAgent* agent) { m_agent = agent; }
     NetworkAgent* get_agent() const { return m_agent; } // Orca: needed by DeviceCore modules
 
-    // Orca: these DeviceCore module accessors are unwired on the read side — axis/chamber/status
-    // are fed every MQTT push but no GUI consumer reads them yet, and for calib/upgrade the inline
-    // parse in DeviceManager.cpp remains authoritative. Do not wire DevUpgrade naively: its
-    // ParseUpgradeDisplayState would duplicate the inline block's dis_state==3 ->
-    // command_get_version CallAfter side effect.
-    std::shared_ptr<DevAxis>    GetAxis() const { return m_axis; }
     std::shared_ptr<DevChamber> GetChamber() const { return m_chamber; }
-    DevCalib*                   GetCalib() const { return m_calib; }
-    DevStatus*                  GetStatus() const { return m_status; }
-    std::weak_ptr<DevUpgrade>   GetUpgrade() const { return m_upgrade; }
 
 public:
     enum ActiveState {
@@ -333,7 +315,6 @@ public:
     bool is_series_o() const;
     bool can_use_emmc_print() const;
 
-    void reload_printer_settings();
     std::string get_printer_thumbnail_img_str() const;
 
     std::string dev_product_name;       // set by iot service, get /user/print
@@ -442,17 +423,6 @@ public:
 
     [[nodiscard]] bool is_nozzle_flow_type_supported() const;
 
-    // True when the printer is connected through the Orca printer agent, which speaks OPCP. Its
-    // reports are read in OPCP's forms whatever markers they carry, so is_enable_np keeps meaning a
-    // report in Bambu's format.
-    [[nodiscard]] bool is_opcp() const;
-    // Whether the printer reports its tools, with each one's slots and loading state, in the per-tool
-    // device.extruder block: Bambu's multi-tool format or OPCP's.
-    [[nodiscard]] bool reports_tool_block() const { return is_enable_np || is_opcp(); }
-    // Whether a silent printer is sent the pushing.start probe. An OPCP printer publishes at least
-    // every 10 s (OPCP 02, Keep-alive and liveness), so it never is; another printer is until it
-    // reports support_mqtt_alive.
-    [[nodiscard]] bool probed_when_silent() const { return !is_opcp() && !is_support_mqtt_alive; }
     // The agent this printer belongs to: its own, or for a machine saved before agent ids existed, the
     // agent that connects it now. Empty when neither is known.
     [[nodiscard]] std::string effective_printer_agent_id() const;
@@ -587,7 +557,6 @@ public:
     int     mc_print_line_number;
     int     mc_print_percent;       /* left print progess in percent */
     int     mc_left_time;           /* left time in seconds */
-    int     last_mc_print_stage;
     // The gcode_state an OPCP printer last reported, whose change ends its built-in calibration
     // (parse_state_changed_event()).
     std::string last_opcp_print_status;
@@ -715,7 +684,6 @@ public:
     std::size_t                  console_lines_logged = 0;
 
     void parse_state_changed_event();
-    void parse_home_flag(int flag);
     void parse_opcp_printer_state(const nlohmann::json& print);
     void parse_opcp_tools(const nlohmann::json& print);
     void parse_opcp_topology(const nlohmann::json& topology);
@@ -728,6 +696,10 @@ public:
     void parse_opcp_system_reply(const nlohmann::json& system);
     void parse_opcp_status(nlohmann::json& print, bool key_field_only);
     void parse_opcp_upgrade_state(nlohmann::json& print);
+    // Additional fields: status fields and manifest flags that are not in the OPCP specification yet. They
+    // sit in the same objects as the specified fields, under the names the specification will give them.
+    void parse_opcp_additional_fields(const nlohmann::json& print);
+    void parse_opcp_additional_flags(const nlohmann::json& flags);
     void parse_opcp_camera_state(nlohmann::json& print);
     void parse_opcp_print_reply(nlohmann::json& print, const std::string& command, bool key_field_only,
                                 OpcpReplyFeedback feedback);
@@ -858,7 +830,6 @@ public:
     bool is_support_1080dpi {false};
     bool is_support_cloud_print_only {false};
     bool is_support_command_ams_switch{false};
-    bool is_support_mqtt_alive {false};
     bool is_support_tunnel_mqtt{false};
     bool is_support_motor_noise_cali{false};
     bool is_support_wait_sending_finish{false};
@@ -874,12 +845,10 @@ public:
     int  opcp_nozzle_offset_calibration{0};
     bool is_support_agora{false};
     bool is_support_upgrade_kit{false};
-    bool is_support_filament_setting_inprinting{false};
     bool is_support_internal_timelapse { false };// fun[28], support timelapse without SD card
     bool m_support_mqtt_homing { false };// fun[32]
     bool is_support_brtc{false};                 // fun[31], support tcp and upload protocol
     bool is_support_ext_change_assist{false};
-    bool is_support_partskip{false};
     bool is_support_skip_objects{false}; // OPCP manifest support_skip_objects
     bool is_support_files_batch{false};  // OPCP manifest support_files_batch
     bool is_support_print_history_delete{false}; // OPCP manifest support_print_history_delete
@@ -998,7 +967,6 @@ public:
     // the printer answered "unsupported command" are offered again, since a new session may be
     // another firmware's.
     void start_status_session();
-    int command_pushing(std::string cmd);
     int command_clean_print_error(std::string task_id, uint32_t print_error);
     int command_clean_print_error_uiop(uint32_t print_error);
     // Whether an OPCP printer may be sent an error-dialog command for `error_code`: only while it
@@ -1122,11 +1090,10 @@ public:
     // The per-tray flow-dynamics K/N records are a Bambu firmware feature. Other
     // agents have no printer-side calibration to read or write, so the AMS UI must
     // not offer K/N for them.
-    bool supports_extrusion_cali() const;
     // Whether the slot dialog offers the entries of the printer's pressure-advance table and sends the
     // one picked for a slot: a Bambu printer's, or an OPCP printer's while it keeps a table
     // (cali_version, OPCP 05 print.extrusion_cali_sel).
-    [[nodiscard]] bool selects_pa_entry() const { return (supports_extrusion_cali() || is_opcp()) && cali_version >= 0; }
+    [[nodiscard]] bool selects_pa_entry() const { return cali_version >= 0; }
     // Whether the job panel offers to skip objects of the job: a Bambu printer's when it says it can, an OPCP
     // printer's while it can and the job is a sliced project, whose objects a plain G-code lacks. Whether
     // the job's plate labels its objects is known only from the project, which the skip dialog reads
@@ -1156,7 +1123,6 @@ public:
     int command_ams_drying_stop();
     int command_start_extrusion_cali(int tray_index, int nozzle_temp, int bed_temp, float max_volumetric_speed, std::string setting_id = "");
     int command_stop_extrusion_cali();
-    int command_extrusion_cali_set(int tray_index, std::string setting_id, std::string name, float k, float n, int bed_temp = -1, int nozzle_temp = -1, float max_volumetric_speed = -1);
 
     // set printing speed
     int command_set_printing_speed(DevPrintingSpeedLevel lvl);
@@ -1265,10 +1231,9 @@ public:
     int publish_json(const std::string& json_str, int qos = 0, int flag = 0) = delete;
     int cloud_publish_json(std::string json_str, int qos = 0, int flag = 0);
     int local_publish_json(std::string json_str, int qos = 0, int flag = 0);
-    int parse_json(std::string tunnel, std::string payload, bool key_filed_only = false);
-    // A printer's report or reply: an OPCP printer's goes to parse_opcp_json, every other one to parse_json.
+    // A printer's report or reply. Every agent delivers OPCP, so it is read as OPCP.
     int parse_report(std::string tunnel, std::string payload, bool key_field_only = false);
-    int parse_opcp_json(const std::string& tunnel, std::string payload, bool key_field_only = false);
+    int parse_json(const std::string& tunnel, std::string payload, bool key_field_only = false);
     int publish_gcode(std::string gcode_str);
     void update_device_cert_state(bool ready);
 
@@ -1288,8 +1253,6 @@ public:
     bool is_firmware_info_valid();
 
     /*for more extruder*/
-    bool                        is_enable_np{ false };
-    bool                        is_enable_ams_np{ false };
     bool                        is_support_filament_32_colors{ false };
     bool                        is_support_fila_change_abort{ false }; // filament-change Stop button
     bool                        is_support_ext_change_assist_old{ false }; // A/P-series multi-color external change assist
@@ -1332,8 +1295,6 @@ public:
     DevAmsTray get_tray(const std::string &ams_id, const std::string &tray_id) const;/*use contains_tray() check first*/
 
     /*for parse new info*/
-    bool check_enable_np(const nlohmann::json& print) const;
-    void parse_new_info(nlohmann::json print);
     void parse_new_info2(const nlohmann::json& info);
     void parse_opcp_manifest(const nlohmann::json& capabilities);
     int  get_flag_bits(std::string str, int start, int count = 1) const;

@@ -62,7 +62,8 @@ private:
 class DevExtensionToolParser
 {
 public:
-    static void ParseV2_0(const nlohmann::json& extension_tool_json, std::weak_ptr<DevExtensionTool> extension_tool);
+    // An OPCP printer's device.tool_module, not in the OPCP specification yet; nullptr when it has none.
+    static void ParseOpcpToolModule(const nlohmann::json* tool_module, std::weak_ptr<DevExtensionTool> extension_tool);
 };
 
 };

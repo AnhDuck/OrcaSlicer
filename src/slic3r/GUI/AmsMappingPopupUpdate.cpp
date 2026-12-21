@@ -249,12 +249,11 @@ static std::optional<TrayData> sGetTrayData(const MachineObject* obj,
         td.id = tray_id;
     }
 
-    // An OPCP slot reported empty, a spool holder's included, is empty; one whose filament the printer
+    // A slot reported empty, a spool holder's included, is empty; one whose filament the printer
     // has not reported is not mapped either (OPCP 06, Empty, unknown and unconfigured slots).
-    const bool opcp = obj && obj->is_opcp();
-    if (opcp)
+    if (obj)
         td.mappable = !tray->is_empty && tray->is_tray_info_ready();
-    if ((ams_type != EXT_SPOOL && !tray->is_exists) || (opcp && tray->is_empty)) {
+    if ((ams_type != EXT_SPOOL && !tray->is_exists) || (obj && tray->is_empty)) {
         td.type = EMPTY;
     } else {
         if (!tray->is_tray_info_ready()) {

@@ -67,15 +67,11 @@ list(APPEND SLIC3R_GUI_SOURCES
     GUI/DeviceCore/DevUtilBackend.cpp
     GUI/DeviceCore/DevSelectedPreset.h
     GUI/DeviceCore/DevSelectedPreset.cpp
-    GUI/DeviceCore/DevAxis.h
-    GUI/DeviceCore/DevAxis.cpp
     GUI/DeviceCore/DevCalib.h
     GUI/DeviceCore/DevCalib.cpp
     GUI/DeviceCore/DevChamber.h
     GUI/DeviceCore/DevChamber.cpp
     GUI/DeviceCore/DevChamberCtrl.cpp
-    GUI/DeviceCore/DevStatus.h
-    GUI/DeviceCore/DevStatus.cpp
     GUI/DeviceCore/DevUpgrade.h
     GUI/DeviceCore/DevUpgrade.cpp
     GUI/DeviceCore/DevUpgradeCtrl.cpp

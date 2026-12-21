@@ -1297,7 +1297,7 @@ void PrintingTaskPanel::enable_partskip_button(MachineObject* obj, bool enable)
         m_button_partskip->Enable(false);
         m_button_partskip->SetLabel("");
         m_button_partskip->SetIcon("print_control_partskip_disable");
-    } else if (obj && (obj->is_support_brtc || obj->is_opcp())) { // an OPCP printer's dialog reads the job through its file API
+    } else if (obj) { // the dialog reads the job through the printer's file API
         m_button_partskip->Enable(true);
         m_button_partskip->SetIcon("print_control_partskip");   
     }
@@ -3113,7 +3113,6 @@ void StatusPanel::wire_controls()
     m_nozzle_btn_panel->Connect(wxCUSTOMEVT_SWITCH_POS, wxCommandEventHandler(StatusPanel::on_nozzle_selected), NULL, this);
     m_generic_nozzle_selector->Connect(wxEVT_CHOICE, wxCommandEventHandler(StatusPanel::on_nozzle_selected), NULL, this);
 
-    Bind(EVT_AMS_EXTRUSION_CALI, &StatusPanel::on_filament_extrusion_cali, this);
     Bind(EVT_AMS_LOAD, &StatusPanel::on_ams_load, this);
     Bind(EVT_AMS_UNLOAD, &StatusPanel::on_ams_unload, this);
     Bind(EVT_AMS_SWITCH, &StatusPanel::on_ams_switch, this);
@@ -3364,9 +3363,9 @@ void StatusPanel::on_print_error_clean(wxCommandEvent &event)
     ::sprintf(buf, "%08X", static_cast<unsigned>(skip_print_error));
     BOOST_LOG_TRIVIAL(info) << "skip_print_error: " << buf;
     before_error_code = obj->print_error;
-    // This panel only hides the notification; it does not clear the printer's error. Tell an OPCP
+    // This panel only hides the notification; it does not clear the printer's error. Tell the
     // printer which fault the user dismissed so it stops reporting it (OPCP 05, system.uiop).
-    if (obj->is_opcp() && obj->print_error_is_fault())
+    if (obj->print_error_is_fault())
         obj->command_clean_print_error_uiop(skip_print_error);
 }
 
@@ -3502,12 +3501,6 @@ void StatusPanel::update(MachineObject *obj)
     if (obj) {
         //nozzle ui
         //m_button_left_of_extruder->SetSelected();
-
-        // update extrusion calibration
-        if (m_extrusion_cali_dlg) {
-            m_extrusion_cali_dlg->update_machine_obj(obj);
-            m_extrusion_cali_dlg->update();
-        }
 
         // update calibration status
         if (calibration_dlg != nullptr) {
@@ -4286,8 +4279,8 @@ void StatusPanel::update_misc_ctrl(MachineObject *obj)
     //update cham fan
 
     /*other*/
-    // An OPCP printer offers the lamp switch only for a chamber light its lights_report lists.
-    const bool lamp_shown = !obj->is_opcp() || obj->GetLamp()->IsChamberLightListed();
+    // The lamp switch is offered only for a chamber light the printer's lights_report lists.
+    const bool lamp_shown = obj->GetLamp()->IsChamberLightListed();
     if (m_switch_lamp->IsShown() != lamp_shown) {
         m_switch_lamp->Show(lamp_shown);
         m_lamp_separator->Show(lamp_shown);
@@ -4327,19 +4320,11 @@ void StatusPanel::update_ams(MachineObject *obj)
     if (m_filament_setting_dlg) { m_filament_setting_dlg->obj = obj; }
 
     if (obj && (obj->is_lan_mode_printer() || obj->is_security_control_ready()) && obj->take_cali_version_change()) {
-        // An OPCP printer's table holds entries for every nozzle diameter it has, so all of it is read.
-        if (obj->is_opcp()) {
-            obj->command_get_opcp_pa_table();
-        } else {
-            PACalibExtruderInfo cali_info;
-            cali_info.nozzle_diameter        = obj->GetExtderSystem()->GetNozzleDiameter(0);
-            cali_info.use_extruder_id        = false;
-            cali_info.use_nozzle_volume_type = false;
-            CalibUtils::emit_get_PA_calib_infos(cali_info);
-        }
+        // The printer's table holds entries for every nozzle diameter it has, so all of it is read.
+        obj->command_get_opcp_pa_table();
     }
-    // While an OPCP printer's table is read by nozzle diameter, a diameter fitted later is read too.
-    if (obj && obj->is_opcp())
+    // While the table is read by nozzle diameter, a diameter fitted later is read too.
+    if (obj)
         obj->command_get_new_opcp_pa_diameters();
 
     bool     is_support_virtual_tray    = obj->ams_support_virtual_tray;
@@ -4350,9 +4335,7 @@ void StatusPanel::update_ams(MachineObject *obj)
     }
 
     AMSModel ams_mode = AMSModel::GENERIC_AMS;
-    if ((obj->is_enable_np || obj->is_enable_ams_np) && obj->GetFilaSystem()->GetAmsList().size() > 0) {
-        ams_mode = AMSModel(obj->GetFilaSystem()->GetAmsList().begin()->second->GetAmsType());
-    } else if (obj->get_printer_ams_type() == "f1") {
+    if (obj->get_printer_ams_type() == "f1") {
         ams_mode = AMSModel::AMS_LITE; // STUDIO-14066
     }
 
@@ -4433,82 +4416,22 @@ void StatusPanel::update_ams(MachineObject *obj)
     bool        is_vt_tray  = false;
     if (obj->GetExtderSystem()->GetCurrentAmsId() == std::to_string(VIRTUAL_TRAY_MAIN_ID)) is_vt_tray = true;
 
-    // set segment 1, 2
-    //if (!obj->is_enable_np) {
-    //    if (obj->m_tray_now == std::to_string(255) || obj->m_tray_now == std::to_string(254)) {
-    //        m_ams_control->SetAmsStep(obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id, obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id, AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
-    //    } else {
-    //        /*if (obj->m_tray_now != "255" && obj->is_filament_at_extruder() && !obj->m_tray_id.empty()) {
-    //            m_ams_control->SetAmsStep(obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id, obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id,
-    //                                      AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
-    //        } else if (obj->m_tray_now != "255") {
-    //            m_ams_control->SetAmsStep(obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id, obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id,
-    //                                      AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP1);
-    //        } else {
-    //            m_ams_control->SetAmsStep(obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id, obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id,
-    //                                      AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
-    //        }*/
-    //        if () {
-
-    //        }
-    //    }
-
-    //    m_ams_control->SetExtruder(obj->is_filament_at_extruder(), obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id, obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id);
-    //} else {
     update_tool_roads(obj);
 
     update_filament_loading_panel(obj);
 
 
     const auto& amslist = obj->GetFilaSystem()->GetAmsList();
-    const bool  opcp    = obj->is_opcp();
     for (auto ams_it = amslist.begin(); ams_it != amslist.end(); ams_it++) {
         std::string ams_id = ams_it->first;
-        try {
-            int ams_id_int = atoi(ams_id.c_str());
-            for (auto tray_it = ams_it->second->GetTrays().begin(); tray_it != ams_it->second->GetTrays().end(); tray_it++) {
-                std::string tray_id     = tray_it->first;
-                int         tray_id_int = atoi(tray_id.c_str());
-                if (opcp) {
-                    // OPCP reports each tray's tag read in its own rfid_state.
-                    if (tray_it->second && tray_it->second->rfid_state == "reading")
-                        m_ams_control->PlayRridLoading(ams_id, tray_id);
-                    else
-                        m_ams_control->StopRridLoading(ams_id, tray_id);
-                    continue;
-                }
-                // new protocol
-                if (ams_id_int < 128) {
-                    if (ams_it->second->IsRackAms()) {
-                        // Rack AMS (H3C): reading bit 28+slot / 37+slot, as Bambu Studio DevAms::GetTrayId.
-                        const int bit = ams_it->second->GetTrayId(tray_id_int);
-                        if (bit >= 0 && bit < 64 && (obj->tray_reading_bits & (1LL << bit)) != 0) {
-                            m_ams_control->PlayRridLoading(ams_id, tray_id);
-                        } else {
-                            m_ams_control->StopRridLoading(ams_id, tray_id);
-                        }
-                    } else if (ams_it->second->IsAmsLiteMixed()) {
-                        // Mixed AMS-Lite (A2L / N9) RFID-reading bits occupy positions 24..27.
-                        if ((obj->tray_reading_bits & (1LL << (AMS_LITE_MIXED_TRAY_INDEX_OFFSET + tray_id_int))) != 0) {
-                            m_ams_control->PlayRridLoading(ams_id, tray_id);
-                        } else {
-                            m_ams_control->StopRridLoading(ams_id, tray_id);
-                        }
-                    } else if ((obj->tray_reading_bits & (1LL << (ams_id_int * 4 + tray_id_int))) != 0) {
-                        m_ams_control->PlayRridLoading(ams_id, tray_id);
-                    } else {
-                        m_ams_control->StopRridLoading(ams_id, tray_id);
-                    }
-                } else {
-                    long long check_flag = (1LL << (16 + ams_id_int - 128));
-                    if ((obj->tray_reading_bits & check_flag) != 0) {
-                        m_ams_control->PlayRridLoading(ams_id, tray_id);
-                    } else {
-                        m_ams_control->StopRridLoading(ams_id, tray_id);
-                    }
-                }
-            }
-        } catch (...) {}
+        for (auto tray_it = ams_it->second->GetTrays().begin(); tray_it != ams_it->second->GetTrays().end(); tray_it++) {
+            std::string tray_id = tray_it->first;
+            // Each tray's tag read is reported in its own rfid_state.
+            if (tray_it->second && tray_it->second->rfid_state == "reading")
+                m_ams_control->PlayRridLoading(ams_id, tray_id);
+            else
+                m_ams_control->StopRridLoading(ams_id, tray_id);
+        }
     }
 
     update_ams_control_state(curr_ams_id, curr_can_id);
@@ -4538,11 +4461,7 @@ void StatusPanel::h3c_compute_load_errors(const std::string& ams_id, const std::
         /*switch now*/
         bool in_switch_filament = false;
 
-        if (obj->reports_tool_block()) {
-            if (obj->GetExtderSystem()->IsBusyLoading()) { in_switch_filament = true; }
-        } else if (obj->ams_status_main == AMS_STATUS_MAIN_FILAMENT_CHANGE) {
-            in_switch_filament = true;
-        }
+        if (obj->GetExtderSystem()->IsBusyLoading()) { in_switch_filament = true; }
 
         if (in_switch_filament) {
             load_error_info = _L("Current extruder is busy changing filament.");
@@ -4568,8 +4487,8 @@ void StatusPanel::h3c_compute_load_errors(const std::string& ams_id, const std::
                     load_error_info = _L("Current slot has already been loaded.");
                 }
             }
-            // An empty OPCP slot has nothing to load (OPCP 06, Empty, unknown and unconfigured slots).
-            if (const DevAmsTray* holder = obj->get_external_virtual_tray(ams_id); obj->is_opcp() && holder && holder->is_empty)
+            // An empty slot has nothing to load (OPCP 06, Empty, unknown and unconfigured slots).
+            if (const DevAmsTray* holder = obj->get_external_virtual_tray(ams_id); holder && holder->is_empty)
                 load_error_info = _L("The selected slot is empty.");
         } else {
             for (auto ext : obj->GetExtderSystem()->GetExtruders()) {
@@ -4594,11 +4513,11 @@ void StatusPanel::h3c_compute_load_errors(const std::string& ams_id, const std::
                 {
                     load_error_info = _L("Choose an AMS slot then press \"Load\" or \"Unload\" button to automatically load or unload filament.");
                 }
-                else if (!tray_item->is_exists || (obj->is_opcp() && tray_item->is_empty))
+                else if (!tray_item->is_exists || tray_item->is_empty)
                 {
                     load_error_info = _L("The selected slot is empty.");
                 }
-                else if (obj->is_opcp() && obj->opcp_load_tool(std::atoi(ams_id.c_str()), std::atoi(slot_id.c_str())) < 0)
+                else if (obj->opcp_load_tool(std::atoi(ams_id.c_str()), std::atoi(slot_id.c_str())) < 0)
                 {
                     // A printer with more than 15 tools loads tool 0 alone (OPCP 06, Slot identity).
                     load_error_info = _L("This slot cannot be loaded: it does not feed a tool that the printer can load remotely.");
@@ -4607,9 +4526,9 @@ void StatusPanel::h3c_compute_load_errors(const std::string& ams_id, const std::
         }
     }
 
-    // An OPCP unload empties the tool that holds the selected slot, so a slot no tool holds has nothing
+    // An unload empties the tool that holds the selected slot, so a slot no tool holds has nothing
     // to unload (OPCP 06, print.ams_change_filament).
-    if (unload_error_info.empty() && obj->is_opcp() && obj->opcp_unload_tool(std::atoi(ams_id.c_str()), std::atoi(slot_id.c_str())) < 0)
+    if (unload_error_info.empty() && obj->opcp_unload_tool(std::atoi(ams_id.c_str()), std::atoi(slot_id.c_str())) < 0)
         unload_error_info = _L("The selected slot is not loaded in any tool.");
 }
 
@@ -5016,7 +4935,7 @@ void StatusPanel::update_sdcard_subtask(MachineObject *obj)
     // connection to the printer. The job's name here stands in for the address, so it is unique to the job.
     static const wxString JOB_PICTURE = "job picture ";
     wxString job_picture;
-    if (obj->is_opcp() && obj->is_cloud_mode_printer())
+    if (obj->is_cloud_mode_printer())
         job_picture = JOB_PICTURE + from_u8((boost::format("%1%/%2%/%3%/%4%") % obj->get_dev_id() % obj->job_start_count % obj->m_plate_index % obj->m_gcode_file).str());
     if (!m_load_sdcard_thumbnail || m_request_url != job_picture) {
         update_calib_bitmap();
@@ -5149,9 +5068,9 @@ bool StatusPanel::check_axis_z_at_home(MachineObject* obj)
     if (obj) {
         if (!obj->is_axis_at_home("Z")) {
             BOOST_LOG_TRIVIAL(info) << "axis z is not at home";
-            // An OPCP printer refuses to home Z while a job is paused (OPCP 05, print.home), so Home
+            // The printer refuses to home Z while a job is paused (OPCP 05, print.home), so Home
             // would not help.
-            if (obj->is_opcp() && obj->is_in_printing_pause()) {
+            if (obj->is_in_printing_pause()) {
                 MessageDialog(this, _L("Z cannot be homed while the print is paused."), _L("Warning"), wxOK | wxICON_WARNING).ShowModal();
                 return false;
             }
@@ -5167,18 +5086,16 @@ void StatusPanel::axis_ctrl_z(float distance)
 {
     if (!obj)
         return;
-    // An OPCP printer refuses to jog an axis it has not homed, so Z is checked first, as X and Y
-    // are (OPCP 04, Homed axes). Other printers move Z and then ask to home it.
-    if (obj->is_opcp() && !check_axis_z_at_home(obj))
+    // The printer refuses to jog an axis it has not homed, so Z is checked first, as X and Y
+    // are (OPCP 04, Homed axes).
+    if (!check_axis_z_at_home(obj))
         return;
-    // The buttons move the part their label names, and `distance` is the bed's move: up lowers Z. An
-    // OPCP printer takes the sign in G-code coordinates (OPCP 05, print.xyz_ctrl), so where the label
+    // The buttons move the part their label names, and `distance` is the bed's move: up lowers Z. The
+    // printer takes the sign in G-code coordinates (OPCP 05, print.xyz_ctrl), so where the label
     // names the head, which rises with Z, the sign turns.
-    if (obj->is_opcp() && !obj->is_core_xy())
+    if (!obj->is_core_xy())
         distance = -distance;
     obj->command_axis_control("Z", 1.0, distance, 900);
-    if (!obj->is_opcp())
-        check_axis_z_at_home(obj);
 }
 
 void StatusPanel::on_axis_ctrl_z_up_10(wxCommandEvent &event) { axis_ctrl_z(-10.0f); }
@@ -5210,11 +5127,7 @@ void StatusPanel::on_axis_ctrl_e_up_10(wxCommandEvent &event)
     if (obj) {
         auto ext = obj->GetExtderSystem()->GetCurrentExtder();
         if (ext && ext->GetCurrentTemp() >= TEMP_THRESHOLD_ALLOW_E_CTRL)
-            if (obj->reports_tool_block()) {
-                obj->command_extruder_control(ext->GetExtId(), -10.0f);
-            } else {
-                obj->command_axis_control("E", 1.0, -10.0f, 900);
-            }
+            obj->command_extruder_control(ext->GetExtId(), -10.0f);
 
         else
             axis_ctrl_e_hint(true);
@@ -5226,11 +5139,7 @@ void StatusPanel::on_axis_ctrl_e_down_10(wxCommandEvent &event)
     if (obj) {
         auto ext = obj->GetExtderSystem()->GetCurrentExtder();
         if (ext && ext->GetCurrentTemp() >= TEMP_THRESHOLD_ALLOW_E_CTRL)
-            if (obj->reports_tool_block()) {
-                obj->command_extruder_control(ext->GetExtId(), 10.0f);
-            } else {
-                obj->command_axis_control("E", 1.0, 10.0f, 900);
-            }
+            obj->command_extruder_control(ext->GetExtId(), 10.0f);
         else
             axis_ctrl_e_hint(false);
     }
@@ -5385,18 +5294,8 @@ void StatusPanel::on_ams_load(SimpleEvent &event)
 
 void StatusPanel::update_load_with_temp()
 {
-    // Bambu's firmware reports a load into an empty tool with sub 0x05 meaning cutting and 0x07
-    // pulling back. An OPCP printer names each step as it is, and sends no hw_switch_state.
-    if (obj->is_opcp()) {
-        m_is_load_with_temp = false;
-        return;
-    }
-    if (!obj->is_filament_at_extruder()) {
-        m_is_load_with_temp = true;
-    }
-    else {
-        m_is_load_with_temp = false;
-    }
+    // The printer names each load step as it is, and sends no hw_switch_state.
+    m_is_load_with_temp = false;
 }
 
 void StatusPanel::on_ams_load_curr()
@@ -5463,100 +5362,21 @@ void StatusPanel::on_ams_load_curr()
 
         update_load_with_temp();
 
-        // An OPCP load names its slot, slot 0 for a spool holder, with the temperature hints OPCP
-        // derives from the slot records (OPCP 06, print.ams_change_filament).
-        if (obj->is_opcp()) {
-            if (curr_ams_id.empty() || curr_can_id.empty())
-                return;
-            const int ams_id  = std::atoi(curr_ams_id.c_str());
-            const int slot_id = obj->is_opcp_spool_holder(ams_id) ? 0 : std::atoi(curr_can_id.c_str());
-            const auto [curr_temp, tar_temp] = obj->opcp_load_temp_hints(ams_id, slot_id);
-            // The focus map picked the target tool explicitly; only use it when this lane can
-            // actually reach it, otherwise fall back to the printer's own choice.
-            if (!extruder_id) {
-                const int selected_tool = m_ams_control->GetSelectedTool();
-                if (selected_tool >= 0 && obj->opcp_slot_tools(ams_id, slot_id).count(selected_tool) != 0)
-                    extruder_id = selected_tool;
-            }
-            obj->command_ams_change_filament(true, curr_ams_id, std::to_string(slot_id), curr_temp, tar_temp, extruder_id);
+        // A load names its slot, slot 0 for a spool holder, with the temperature hints derived from
+        // the slot records (OPCP 06, print.ams_change_filament).
+        if (curr_ams_id.empty() || curr_can_id.empty())
             return;
+        const int ams_id  = std::atoi(curr_ams_id.c_str());
+        const int slot_id = obj->is_opcp_spool_holder(ams_id) ? 0 : std::atoi(curr_can_id.c_str());
+        const auto [curr_temp, tar_temp] = obj->opcp_load_temp_hints(ams_id, slot_id);
+        // The focus map picked the target tool explicitly; only use it when this lane can
+        // actually reach it, otherwise fall back to the printer's own choice.
+        if (!extruder_id) {
+            const int selected_tool = m_ams_control->GetSelectedTool();
+            if (selected_tool >= 0 && obj->opcp_slot_tools(ams_id, slot_id).count(selected_tool) != 0)
+                extruder_id = selected_tool;
         }
-
-        //virtual tray
-        const bool is_bbl_vendor = is_bbl_agent_printer(obj);
-        DevAmsTray* vt_tray = nullptr;
-        if (is_bbl_vendor) {
-            // Bambu keeps its fixed external pair; an absent deputy has no entry.
-            vt_tray = obj->get_vt_slot(curr_ams_id);
-        } else {
-            // Generic printers address any external slot by its own virtual tray id (255, 254, 253, ...).
-            vt_tray = obj->get_external_virtual_tray(curr_ams_id);
-        }
-
-        if (vt_tray) {
-            int old_temp = -1;
-            int new_temp = -1;
-
-            try {
-                if (!vt_tray->nozzle_temp_max.empty() && !vt_tray->nozzle_temp_min.empty())
-                    old_temp = (atoi(vt_tray->nozzle_temp_min.c_str()) + atoi(vt_tray->nozzle_temp_max.c_str())) / 2;
-                if (!vt_tray->nozzle_temp_max.empty() && !vt_tray->nozzle_temp_min.empty())
-                    new_temp = (atoi(vt_tray->nozzle_temp_min.c_str()) + atoi(vt_tray->nozzle_temp_max.c_str())) / 2;
-            }
-            catch (...) {
-                ;
-            }
-
-            if (is_bbl_vendor && !obj->reports_tool_block() && !obj->is_enable_ams_np) {
-                // Legacy Bambu protocol loads the external spool through the fixed deputy id.
-                obj->command_ams_change_filament(true, "254", "0", old_temp, new_temp, extruder_id);
-            } else if (!curr_ams_id.empty() && !curr_can_id.empty()) {
-                try {
-                    obj->command_ams_change_filament(true, curr_ams_id, "0", old_temp, new_temp, extruder_id);
-                } catch (...) {}
-            }
-            return;
-        }
-
-        std::map<std::string, DevAms*>::iterator it = obj->GetFilaSystem()->GetAmsList().find(curr_ams_id);
-        if (it == obj->GetFilaSystem()->GetAmsList().end()) {
-            BOOST_LOG_TRIVIAL(trace) << "ams: find " << curr_ams_id << " failed";
-            return;
-        }
-        auto tray_it = it->second->GetTrays().find(curr_can_id);
-        if (tray_it == it->second->GetTrays().end()) {
-            BOOST_LOG_TRIVIAL(trace) << "ams: find " << curr_can_id << " failed";
-            return;
-        }
-        DevAmsTray* curr_tray = obj->get_curr_tray();
-        DevAmsTray* targ_tray = obj->get_ams_tray(curr_ams_id, curr_can_id);
-
-        int old_temp = -1;
-        int new_temp = -1;
-
-        if (curr_tray && targ_tray) {
-            try {
-                if (!curr_tray->nozzle_temp_max.empty() && !curr_tray->nozzle_temp_min.empty())
-                    old_temp = (atoi(curr_tray->nozzle_temp_min.c_str()) + atoi(curr_tray->nozzle_temp_max.c_str())) / 2;
-                if (!targ_tray->nozzle_temp_max.empty() && !targ_tray->nozzle_temp_min.empty())
-                    new_temp = (atoi(targ_tray->nozzle_temp_min.c_str()) + atoi(targ_tray->nozzle_temp_max.c_str())) / 2;
-            } catch (...) {
-                ;
-            }
-        }
-
-        int tray_index = atoi(curr_ams_id.c_str()) * 4 + atoi(tray_it->second->id.c_str());
-
-        if (obj->is_enable_np) {
-            try {
-                if (!curr_ams_id.empty() && !curr_can_id.empty()) {
-                    obj->command_ams_change_filament(true, curr_ams_id, curr_can_id, old_temp, new_temp, extruder_id);
-                }
-            }
-            catch (...){}
-        } else {
-            obj->command_ams_change_filament(true, curr_ams_id, curr_can_id, old_temp, new_temp, extruder_id);
-        }
+        obj->command_ams_change_filament(true, curr_ams_id, std::to_string(slot_id), curr_temp, tar_temp, extruder_id);
     }
 }
 
@@ -5581,18 +5401,8 @@ void StatusPanel::on_ams_unload(SimpleEvent &event)
         std::string curr_ams_id = m_ams_control->GetCurentAms();
         std::string curr_can_id = m_ams_control->GetCurrentCan(curr_ams_id);
 
-        if (obj->is_enable_np) {
-            try {
-                for (auto ext : obj->GetExtderSystem()->GetExtruders()) {
-                    if (ext.GetSlotNow().ams_id == curr_ams_id && ext.GetSlotNow().slot_id == curr_can_id) { obj->command_ams_change_filament(false, curr_ams_id, "255"); }
-                }
-            } catch (...) {}
-        } else if (obj->is_opcp()) {
-            // The selected lane picks the tool to unload: the one holding it, else the one it feeds.
-            obj->command_ams_change_filament(false, curr_ams_id, curr_can_id);
-        } else {
-            obj->command_ams_change_filament(false, curr_ams_id, "255");
-        }
+        // The selected lane picks the tool to unload: the one holding it, else the one it feeds.
+        obj->command_ams_change_filament(false, curr_ams_id, curr_can_id);
     }
 }
 
@@ -5614,55 +5424,6 @@ void StatusPanel::on_ams_setting_click(SimpleEvent &event)
 
         m_ams_setting_dlg->UpdateByObj(obj);
         m_ams_setting_dlg->Show();
-    }
-}
-
-void StatusPanel::on_filament_extrusion_cali(wxCommandEvent &event)
-{
-    if (!m_extrusion_cali_dlg)
-        m_extrusion_cali_dlg = new ExtrusionCalibration((wxWindow*)this, wxID_ANY);
-
-    if (obj) {
-        m_extrusion_cali_dlg->obj = obj;
-        std::string ams_id = m_ams_control->GetCurentAms();
-        std::string tray_id = m_ams_control->GetCurrentCan(ams_id);
-        if (tray_id.empty() && ams_id.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) != 0) {
-            wxString txt = _L("Please select an AMS slot before calibration");
-            MessageDialog msg_dlg(nullptr, txt, wxEmptyString, wxICON_WARNING | wxOK);
-            msg_dlg.ShowModal();
-            return;
-        }
-
-        int ams_id_int  = 0;
-        int tray_id_int = 0;
-
-
-        // set ams_filament id is is bbl filament
-        if (ams_id.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) == 0) {
-            tray_id_int = VIRTUAL_TRAY_MAIN_ID;
-            m_extrusion_cali_dlg->ams_filament_id = "";
-        }
-        else {
-            ams_id_int = atoi(ams_id.c_str());
-            tray_id_int = atoi(tray_id.c_str());
-
-            auto tray = obj->GetFilaSystem()->GetAmsTray(ams_id, tray_id);
-            if (tray) {
-                if (DevFilaSystem::IsBBL_Filament(tray->tag_uid))
-                    m_extrusion_cali_dlg->ams_filament_id = tray->setting_id;
-                else
-                    m_extrusion_cali_dlg->ams_filament_id = "";
-            }
-        }
-
-        try {
-            m_extrusion_cali_dlg->ams_id = ams_id_int;
-            m_extrusion_cali_dlg->tray_id = tray_id_int;
-            m_extrusion_cali_dlg->SetPosition(m_staticText_control->GetScreenPosition());
-            m_extrusion_cali_dlg->Popup();
-        } catch(...) {
-            ;
-        }
     }
 }
 
@@ -5839,43 +5600,14 @@ void StatusPanel::on_ams_refresh_rfid(wxCommandEvent &event)
             return;
         }
 
-        auto has_filament_at_extruder = false;
-        auto use_new_command = false;
-
-        if (obj->is_opcp()) {
-            // Only a unit that reads tags is asked to, whatever its lanes feed: a printer that cannot
-            // read a lane that feeds a tool refuses with its reason, which the Device tab shows (OPCP
-            // 06, print.ams_get_rfid).
-            if (!obj->opcp_unit_reads_tags(std::atoi(curr_ams_id.c_str())))
-                return;
-            use_new_command = true;
-        } else if (obj->is_enable_np || obj->is_enable_ams_np) {
-            use_new_command = true;
-            if (it->second->GetExtruderId() < obj->GetExtderSystem()->GetTotalExtderSize()) {
-                has_filament_at_extruder = obj->GetExtderSystem()->HasFilamentInExt(it->second->GetExtruderId());
-            }
-        } else {
-            has_filament_at_extruder = obj->is_filament_at_extruder();
-        }
-
-        if (has_filament_at_extruder) {
-            MessageDialog msg_dlg(nullptr, _L("Cannot read filament info: the filament is loaded to the tool head. Please unload the filament and try again."), wxEmptyString,
-                                  wxICON_WARNING | wxOK);
-            msg_dlg.ShowModal();
+        // Only a unit that reads tags is asked to, whatever its lanes feed: a printer that cannot
+        // read a lane that feeds a tool refuses with its reason, which the Device tab shows (OPCP
+        // 06, print.ams_get_rfid).
+        if (!obj->opcp_unit_reads_tags(std::atoi(curr_ams_id.c_str())))
             return;
-        }
-
 
         try {
-            if (!use_new_command) {
-                int tray_index = atoi(curr_ams_id.c_str()) * 4 + atoi(slot_it->second->id.c_str());
-                obj->command_ams_refresh_rfid(-1, tray_index);
-            }
-
-            if (use_new_command) {
-                obj->command_ams_refresh_rfid(stoi(curr_ams_id), stoi(curr_can_id));
-            }
-
+            obj->command_ams_refresh_rfid(stoi(curr_ams_id), stoi(curr_can_id));
         } catch (...) {
             ;
         }
@@ -5884,28 +5616,7 @@ void StatusPanel::on_ams_refresh_rfid(wxCommandEvent &event)
 
 void StatusPanel::on_ams_selected(wxCommandEvent &event)
 {
-    // OPCP has no command that selects a slot by a flat tray index: a slot is chosen only by a load.
-    if (obj && !obj->is_opcp()) {
-        const std::string selected_ams_id = std::to_string(event.GetInt());
-        if (selected_ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID))
-            return;
-        const std::string selected_can_id = event.GetString().ToStdString();
-        auto it = obj->GetFilaSystem()->GetAmsList().find(selected_ams_id);
-        if (it == obj->GetFilaSystem()->GetAmsList().end()) {
-            BOOST_LOG_TRIVIAL(trace) << "ams: find " << selected_ams_id << " failed";
-            return;
-        }
-        auto tray_it = it->second->GetTrays().find(selected_can_id);
-        if (tray_it == it->second->GetTrays().end()) {
-            BOOST_LOG_TRIVIAL(trace) << "ams: find " << selected_can_id << " failed";
-            return;
-        }
-        try {
-            int tray_index = atoi(selected_ams_id.c_str()) * 4 + atoi(tray_it->second->id.c_str());
-            obj->command_ams_select_tray(std::to_string(tray_index));
-        } catch (...) {
-        }
-    }
+    // There is no command that selects a slot by a flat tray index: a slot is chosen only by a load.
 }
 
 void StatusPanel::on_ams_guide(wxCommandEvent& event)
@@ -6703,10 +6414,10 @@ void StatusPanel::update_tool_roads(MachineObject* obj)
 {
     const auto draw = [this, obj](const DevExtder& ext, int ext_id) {
         DevAmsSlotInfo now = ext.GetSlotNow();
-        // An OPCP tool with nothing loaded reports 65535 whatever its number, slot 0xFF under tool 0's
+        // A tool with nothing loaded reports 65535 whatever its number, slot 0xFF under tool 0's
         // spool holder (OPCP 06, Active slot). Its road is drawn on its own spool holder, 255 - its id,
         // so an empty tool never clears the road of a tool that feeds from tool 0's holder.
-        if (obj->is_opcp() && now.slot_id == "255") {
+        if (now.slot_id == "255") {
             now.ams_id = std::to_string(VIRTUAL_TRAY_MAIN_ID - ext.GetExtId());
             // The box the tool held before, its spre, keeps no road once the tool is empty, unless
             // another tool still holds one of its slots and draws it.
@@ -6754,10 +6465,8 @@ void StatusPanel::update_filament_loading_panel(MachineObject* obj)
     bool opcp_unload = false;
 
     // Skip busy-loading detection during a cold pull.
-    if (obj->reports_tool_block() && obj->ams_status_main != AMS_STATUS_MAIN_COLD_PULL) {
+    if (obj->ams_status_main != AMS_STATUS_MAIN_COLD_PULL) {
         ams_loading_state = obj->GetExtderSystem()->IsBusyLoading();
-    } else if (obj->ams_status_main == AMS_STATUS_MAIN_FILAMENT_CHANGE) {
-        ams_loading_state = true;
     }
 
     if (ams_loading_state) {
@@ -6771,102 +6480,18 @@ void StatusPanel::update_filament_loading_panel(MachineObject* obj)
 
         auto loading_ext = obj->GetExtderSystem()->GetLoadingExtder();
         auto tar = loading_ext ? loading_ext->GetSlotTarget() : DevAmsSlotInfo();
-        // An OPCP printer reports both from the loading tool's star: the slot it loads, or during
+        // Both come from the loading tool's star: the slot it loads, or during
         // an unload 65535, read as none by its slot 0xFF; every tool's spool holder is external.
         // The current tool can be another one, empty, while the loading tool loads its spool holder.
-        const bool is_unload = obj->is_opcp() ? tar.slot_id == "255" : obj->is_target_slot_unload();
-        const bool is_external_target = obj->is_opcp() ? obj->is_opcp_spool_holder(std::atoi(tar.ams_id.c_str())) :
-                                                         tar.ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) ||
-                                                             tar.ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID);
+        const bool is_unload = tar.slot_id == "255";
+        const bool is_external_target = obj->is_opcp_spool_holder(std::atoi(tar.ams_id.c_str()));
         bool busy_for_vt_loading = is_external_target && !is_unload;
-        if (obj->is_opcp()) {
-            // An OPCP printer names each step by its own code, whatever the change (OPCP 04,
-            // Filament change progress).
-            opcp_unload = is_unload;
-            const FilamentStepType type = is_unload            ? FilamentStepType::STEP_TYPE_UNLOAD :
-                                          busy_for_vt_loading ? FilamentStepType::STEP_TYPE_VT_LOAD :
-                                                                FilamentStepType::STEP_TYPE_LOAD;
-            ams_loading_state = m_filament_step->SetOpcpStep(ams_status_sub, type);
-        } else if (busy_for_vt_loading) {
-            // wait to heat hotend
-            if (ams_status_sub == 0x02) {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_HEAT_NOZZLE, FilamentStepType::STEP_TYPE_VT_LOAD);
-            } else if (ams_status_sub == 0x05) {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_VT_LOAD);
-            } else if (ams_status_sub == 0x06) {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_CONFIRM_EXTRUDED, FilamentStepType::STEP_TYPE_VT_LOAD);
-            } else if (ams_status_sub == 0x07) {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_PURGE_OLD_FILAMENT, FilamentStepType::STEP_TYPE_VT_LOAD);
-            } else {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_VT_LOAD);
-                ams_loading_state = false;
-            }
-        } else {
-            // wait to heat hotend
-            if (ams_status_sub == 0x02) {
-                if (!is_unload) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_HEAT_NOZZLE, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_HEAT_NOZZLE, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x03) {
-                if (!is_unload) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CUT_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CUT_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x04) {
-                if (!is_unload) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PULL_CURR_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PULL_CURR_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x05) {
-                if (!is_unload) {
-                    if (m_is_load_with_temp) {
-                        m_filament_step->SetFilamentStep(FilamentStep::STEP_CUT_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                    } else {
-                        m_filament_step->SetFilamentStep(FilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                    }
-
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x06) {
-                if (!is_unload) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x07) {
-                if (!is_unload) {
-                    if (m_is_load_with_temp) {
-                        m_filament_step->SetFilamentStep(FilamentStep::STEP_PULL_CURR_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                    } else {
-                        m_filament_step->SetFilamentStep(FilamentStep::STEP_PURGE_OLD_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                    }
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PURGE_OLD_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x08) {
-                if (!is_unload) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x09) {
-                //just wait
-            } else if (ams_status_sub == 0x0B) {
-                if (!is_unload) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_UNLOAD);
-                ams_loading_state = false;
-            }
-        }
+        // Each step is named by its own code, whatever the change (OPCP 04, Filament change progress).
+        opcp_unload = is_unload;
+        const FilamentStepType type = is_unload            ? FilamentStepType::STEP_TYPE_UNLOAD :
+                                      busy_for_vt_loading ? FilamentStepType::STEP_TYPE_VT_LOAD :
+                                                            FilamentStepType::STEP_TYPE_LOAD;
+        ams_loading_state = m_filament_step->SetOpcpStep(ams_status_sub, type);
     } else if (obj->ams_status_main == AMS_STATUS_MAIN_ASSIST) {
         m_filament_step->SetFilamentStep(FilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_LOAD);
         ams_loading_state = false;
@@ -6876,10 +6501,10 @@ void StatusPanel::update_filament_loading_panel(MachineObject* obj)
     }
 
     // Orca: show the Stop button when the printer supports aborting a filament change (flag3 bit-13 or
-    // printer config). An OPCP printer takes ams_control "abort" with support_fms, and while it waits at
+    // printer config). A printer takes ams_control "abort" with support_fms, and while it waits at
     // sub 0x06 for the user to see the filament come out, "done" confirms it and Retry's "resume"
     // pushes it again (OPCP 06, print.ams_control).
-    const bool opcp_change_control = obj->is_opcp() && obj->printer_supports_command("print.ams_control");
+    const bool opcp_change_control = obj->printer_supports_command("print.ams_control");
     const bool show_abort          = ams_loading_state && (opcp_change_control || obj->is_support_fila_change_abort ||
                                                   DevPrinterConfigUtil::support_ams_fila_change_abort(obj->printer_type));
     const bool show_done           = ams_loading_state && opcp_change_control && ams_status_sub == 0x06;

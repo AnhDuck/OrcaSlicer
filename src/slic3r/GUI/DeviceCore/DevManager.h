@@ -155,7 +155,6 @@ public:
     bool has_pending_last_machine_restore() const { return m_restore_last_machine; }
     void update_user_machine_list_info(const std::string& provider);
     void parse_user_print_info(std::string body);
-    void reload_printer_settings();
 
     MachineObject* get_user_machine(std::string dev_id, const std::string& provider);
 
