@@ -291,9 +291,7 @@ void check_recorded_answers(const std::string& name)
 
 TEST_CASE("The device layer's answers for each recorded printer are as stored", "[DeviceManager][answers]")
 {
-    const std::string name = GENERATE(as<std::string>{}, "opcp-one-tool-six-lane-box", "opcp-five-tools", "bambu-x1c-three-ams-and-ht",
-                                      "bambu-p1s-ams", "bambu-a1-ams-lite", "bambu-h2d-ams-and-ht", "bambu-h2c-four-ams-and-ht",
-                                      "bambu-a2l-ams-lite-and-ht", "moonraker-one-tool", "snapmaker-u1-four-tools",
-                                      "creality-k2-pro-cfs");
+    // The Bambu, Moonraker, Snapmaker and Creality recordings are read through their agent's converter.
+    const std::string name = GENERATE(as<std::string>{}, "opcp-one-tool-six-lane-box", "opcp-five-tools");
     check_recorded_answers(name);
 }

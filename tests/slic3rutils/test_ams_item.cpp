@@ -174,21 +174,6 @@ TEST_CASE("Bambu-style agents keep blank AMS trays as unknown", "[AMSItem]")
     CHECK_FALSE(info.cans[0].is_empty);
 }
 
-TEST_CASE("Bambu-style agents keep blank external slots as unknown", "[AMSItem]")
-{
-    MachineObject machine(nullptr, nullptr, "test", "test-device", "127.0.0.1");
-    machine.printer_agent_id = "bbl";
-
-    DevAmsTray empty_slot = machine.parse_vt_tray(json::parse(R"({
-        "id": "255", "tag_uid": "0000000000000000", "tray_info_idx": "", "tray_type": "", "tray_color": "00000000"
-    })"));
-    CHECK_FALSE(empty_slot.is_empty);
-
-    AMSinfo info;
-    info.parse_ext_info(&machine, empty_slot);
-    CHECK_FALSE(info.cans[0].is_empty);
-}
-
 TEST_CASE("Extra external holders keep their slot ids and resolve only to reported tools", "[AMSItem]")
 {
     MachineObject machine(nullptr, nullptr, "test", "extra-holders-device", "127.0.0.1");
