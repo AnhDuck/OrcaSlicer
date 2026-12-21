@@ -535,8 +535,8 @@ void PrintOptionsDialog::update_options(MachineObject* obj_)
     auto* displacement_opt = print_opts ? print_opts->GetDetectionOption(PrintOptionEnum::Displacement_Detection) : nullptr;
     m_displacement_detection_sizer->Show(displacement_opt && displacement_opt->is_support_detect);
 
-    // There is no smart clumping mode, so its sizer stays hidden.
-    m_smartnozzle_sizer->Show(false);
+    auto* smart_blob_opt = print_opts ? print_opts->GetDetectionOption(PrintOptionEnum::Smart_Nozzle_Blob_Detection) : nullptr;
+    m_smartnozzle_sizer->Show(smart_blob_opt && smart_blob_opt->is_support_detect);
 
     UpdateOptionSavePrintFileToStorage(obj_);
     UpdateOptionOpenDoorCheck(obj_);
@@ -547,6 +547,14 @@ void PrintOptionsDialog::update_options(MachineObject* obj_)
     if (plate_align_opt)   m_cb_plate_align->SetValue(plate_align_opt->current_detect_value == 1);
     if (fod_opt)           m_cb_fod_check->SetValue(fod_opt->current_detect_value == 1);
     if (displacement_opt)  m_cb_displacement_detection->SetValue(displacement_opt->current_detect_value == 1);
+    if (smart_blob_opt && smart_blob_opt->is_support_detect) {
+        // Protocol: 0=off, 1=on, 2=auto -> UI: 0=Auto, 1=On, 2=Off
+        int mode   = smart_blob_opt->current_detect_value;
+        int ui_map[] = {2, 1, 0};
+        int ui_sel = (mode >= 0 && mode <= 2) ? ui_map[mode] : 0;
+        m_smart_nozzle_blob_mode_switch->SetSelection(ui_sel);
+        update_smart_nozzle_blob_mode_desc(ui_sel);
+    }
 
     m_cb_first_layer->SetValue(obj_->xcam_first_layer_inspector);
     m_cb_plate_mark->SetValue(obj_->xcam_buildplate_marker_detector);

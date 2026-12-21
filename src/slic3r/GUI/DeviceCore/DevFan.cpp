@@ -62,6 +62,9 @@ bool Slic3r::DevFan::ToolPartFan(int tool) const
 
 void Slic3r::DevFan::PrepareFanControls()
 {
+    // A printer that reports its air duct keeps the modes and parts it reported.
+    if (is_support_airduct)
+        return;
     const DevExtderSystem* tools = m_owner ? m_owner->GetExtderSystem() : nullptr;
     converse_to_duct(ToolPartFan(tools ? tools->GetCurrentExtderId() : 0), ManifestAuxFan(), ManifestChamberFan());
 }

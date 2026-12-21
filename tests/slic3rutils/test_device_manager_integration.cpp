@@ -6689,6 +6689,10 @@ TEST_CASE("An OPCP printer's additional fields reach the device model", "[Device
     CHECK(airduct.modes.at(0).off == std::vector<int>{3});
     REQUIRE(airduct.parts.size() == 1);
     CHECK(airduct.parts[0].id == 2);
+    // Opening the fan controls keeps the modes the printer reported.
+    fan->PrepareFanControls();
+    CHECK(fan->GetAirDuctData().modes.size() == 1);
+    CHECK(fan->GetAirDuctData().parts.size() == 1);
     CHECK(airduct.parts[0].state == 50);
     CHECK(airduct.parts[0].range_start == 10);
     CHECK(airduct.parts[0].range_end == 100);
