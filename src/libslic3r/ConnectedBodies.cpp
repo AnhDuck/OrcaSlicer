@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -119,8 +120,103 @@ std::vector<std::vector<size_t>> connected_bodies(const std::vector<const ExPoly
     return out;
 }
 
+// The edges of an island, listed for each of the equal bands of its height that they reach, so that testing a point visits
+// only the edges near its height.
+class IslandLocator::EdgeBands
+{
+public:
+    explicit EdgeBands(const ExPolygon &island)
+    {
+        size_t edges = 0;
+        for_each_edge(island, [this, &edges](size_t, const Point &from, const Point &to) {
+            m_min = edges == 0 ? std::min(from.y(), to.y()) : std::min({ m_min, from.y(), to.y() });
+            m_max = edges == 0 ? std::max(from.y(), to.y()) : std::max({ m_max, from.y(), to.y() });
+            ++edges;
+        });
+        // As many bands as keep the edges from being listed over and over.
+        std::vector<size_t> starts;
+        for (size_t bands = edges / 2 + 1;; bands = bands / 2 + 1) {
+            m_band_height = (int64_t(m_max) - int64_t(m_min)) / int64_t(bands) + 1;
+            starts.assign(bands + 1, 0);
+            size_t listed = 0;
+            for_each_edge(island, [this, &starts, &listed](size_t, const Point &from, const Point &to) {
+                const auto [first, last] = std::minmax({ from.y(), to.y() });
+                for (size_t band = band_of(first); band <= band_of(last); ++band, ++listed)
+                    ++starts[band + 1];
+            });
+            if (listed <= 4 * edges || bands <= 2)
+                break;
+        }
+        for (size_t band = 1; band < starts.size(); ++band)
+            starts[band] += starts[band - 1];
+        m_starts = starts;
+        m_edges.resize(starts.back());
+        for_each_edge(island, [this, &starts](size_t ring, const Point &from, const Point &to) {
+            const auto [first, last] = std::minmax({ from.y(), to.y() });
+            for (size_t band = band_of(first); band <= band_of(last); ++band)
+                m_edges[starts[band]++] = { from, to, ring };
+        });
+    }
+
+    bool contains(const Point &point) const
+    {
+        if (m_edges.empty() || point.y() < m_min || point.y() > m_max)
+            return false;
+        const size_t band = band_of(point.y());
+        auto         edge = m_edges.begin() + m_starts[band];
+        const auto   end  = m_edges.begin() + m_starts[band + 1];
+        // The edges are listed ring by ring, the contour first. Its boundary counts as inside, and so does that of a hole.
+        bool in_contour = false;
+        while (edge != end) {
+            const size_t ring     = edge->ring;
+            bool         inside   = false;
+            bool         boundary = false;
+            for (; edge != end && edge->ring == ring; ++edge)
+                boundary = boundary || !point_in_polygon_edge(point, edge->from, edge->to, inside);
+            if (ring == 0)
+                in_contour = boundary || inside;
+            else if (in_contour && !boundary && inside)
+                return false;
+            if (!in_contour)
+                return false;
+        }
+        return in_contour;
+    }
+
+private:
+    struct Edge
+    {
+        Point  from;
+        Point  to;
+        size_t ring;
+    };
+
+    template<typename Fn> static void for_each_edge(const ExPolygon &island, Fn fn)
+    {
+        for (size_t ring = 0; ring <= island.holes.size(); ++ring) {
+            const Points &points = ring == 0 ? island.contour.points : island.holes[ring - 1].points;
+            if (points.size() < 3)
+                continue;
+            const Point *from = &points.back();
+            for (const Point &to : points) {
+                fn(ring, *from, to);
+                from = &to;
+            }
+        }
+    }
+
+    size_t band_of(coord_t y) const { return size_t((int64_t(y) - int64_t(m_min)) / m_band_height); }
+
+    coord_t             m_min{ 0 };
+    coord_t             m_max{ 0 };
+    int64_t             m_band_height{ 1 };
+    // Where the edges of each band start, and the end of the last.
+    std::vector<size_t> m_starts;
+    std::vector<Edge>   m_edges;
+};
+
 IslandLocator::IslandLocator(const ExPolygons &islands, coord_t margin, bool tell_apart)
-    : m_islands(&islands), m_alone(islands.size(), true)
+    : m_islands(&islands), m_alone(islands.size(), true), m_edges(islands.size())
 {
     m_boxes.reserve(islands.size());
     for (const ExPolygon &island : islands)
@@ -140,7 +236,15 @@ IslandLocator::IslandLocator(const ExPolygons &islands, coord_t margin, bool tel
 
 bool IslandLocator::holds(size_t island, const Point &point, bool strict) const
 {
-    return m_boxes[island].contains(point) && ((m_alone[island] && !strict) || (*m_islands)[island].contains(point));
+    return m_boxes[island].contains(point) && ((m_alone[island] && !strict) || outline_contains(island, point));
+}
+
+bool IslandLocator::outline_contains(size_t island, const Point &point) const
+{
+    std::shared_ptr<const EdgeBands> &edges = m_edges[island];
+    if (!edges)
+        edges = std::make_shared<const EdgeBands>((*m_islands)[island]);
+    return edges->contains(point);
 }
 
 std::pair<int, double> IslandLocator::find(const Point &point, bool strict) const
@@ -149,7 +253,7 @@ std::pair<int, double> IslandLocator::find(const Point &point, bool strict) cons
     double distance = std::numeric_limits<double>::max();
     for (size_t i = 0; i < m_boxes.size(); ++i)
         if (m_boxes[i].contains(point)) {
-            if ((m_alone[i] && !strict) || (*m_islands)[i].contains(point))
+            if ((m_alone[i] && !strict) || outline_contains(i, point))
                 return { int(i), 0. };
             if (const double d = ((*m_islands)[i].point_projection(point) - point).cast<double>().squaredNorm(); d < distance) {
                 distance = d;

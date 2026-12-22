@@ -25,6 +25,7 @@
 #include <iterator>
 #include <cmath>
 #include <math.h>
+#include <memory>
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
@@ -1366,15 +1367,11 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
     const ExPolygons               &lslices          = gcodegen.layer()->lslices;
     const std::vector<BoundingBox> &lslices_bboxes   = gcodegen.layer()->lslices_bboxes;
     bool                            is_support_layer = (dynamic_cast<const SupportLayer *>(gcodegen.layer()) != nullptr);
-    if (!use_external && (is_support_layer || (!m_lslices_offset.empty() && !any_expolygon_contains(m_lslices_offset, m_lslices_offset_bboxes, m_grid_lslice, travel)))) {
+    if (!use_external && (is_support_layer || (!m_outlines->lslices_offset.empty() && !any_expolygon_contains(m_outlines->lslices_offset, m_outlines->lslices_offset_bboxes, m_outlines->grid_lslice, travel)))) {
         // Initialize m_internal only when it is necessary.
-        if (m_internal.boundaries.empty()) {
-            init_boundary(&m_internal, to_polygons(get_boundary(*gcodegen.layer(), get_perimeter_spacing(*gcodegen.layer()))), {start, end});
-        } else if (!(m_internal.bbox.contains(startf) && m_internal.bbox.contains(endf))) {
-            // check if start and end are in bbox, if not, merge start and end points to bbox
-            m_internal.clear();
-            init_boundary(&m_internal, to_polygons(get_boundary(*gcodegen.layer(), get_perimeter_spacing(*gcodegen.layer()))), {start, end});
-        }
+        // Merge start and end points to its bbox if they are not in it.
+        if (m_internal.boundaries.empty() || !(m_internal.bbox.contains(startf) && m_internal.bbox.contains(endf)))
+            init_boundary(&m_internal, Polygons(outlines_of(*gcodegen.layer())->internal), {start, end});
 
         if (!m_internal.boundaries.empty()) {
             travel_intersection_count = avoid_perimeters(m_internal, start, end, *gcodegen.layer(), result_pl);
@@ -1383,13 +1380,9 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
         }
     } else if (use_external) {
         // Initialize m_external only when exist any external travel for the current layer.
-        if (m_external.boundaries.empty()) {
-            init_boundary(&m_external, get_boundary_external(*gcodegen.layer()), {start, end});
-        } else if (!(m_external.bbox.contains(startf) && m_external.bbox.contains(endf))) {
-            // check if start and end are in bbox
-            m_external.clear();
-            init_boundary(&m_external, get_boundary_external(*gcodegen.layer()), {start, end});
-        }
+        // Merge start and end points to its bbox if they are not in it.
+        if (m_external.boundaries.empty() || !(m_external.bbox.contains(startf) && m_external.bbox.contains(endf)))
+            init_boundary(&m_external, Polygons(outlines_of(*gcodegen.layer())->external), {start, end});
         
         // Trim the travel line by the bounding box.
         if (!m_external.boundaries.empty()) 
@@ -1427,33 +1420,48 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
     } else if (max_detour_length_exceeded) {
         *could_be_wipe_disabled = false;
     } else
-        *could_be_wipe_disabled = !need_wipe(gcodegen, m_lslices_offset, m_lslices_offset_bboxes, m_grid_lslice, travel, result_pl, travel_intersection_count);
+        *could_be_wipe_disabled = !need_wipe(gcodegen, m_outlines->lslices_offset, m_outlines->lslices_offset_bboxes, m_outlines->grid_lslice, travel, result_pl, travel_intersection_count);
 
     return result_pl;
 }
 
 // ************************************* AvoidCrossingPerimeters::init_layer() *****************************************
 
-void AvoidCrossingPerimeters::init_layer(const Layer &layer)
+AvoidCrossingPerimeters::LayerOutlines::LayerOutlines(const Layer &layer) : layer(&layer)
 {
-    m_internal.clear();
-    m_external.clear();
-
-    m_lslices_offset.clear();
-    m_lslices_offset_bboxes.clear();
     for (auto coeff : {0.6f, 0.5f, 0.45f}) {
-        m_lslices_offset = offset_ex(layer.lslices, -get_external_perimeter_width(layer) * coeff);
-        if (!m_lslices_offset.empty()) break;
-    }    
-    m_lslices_offset_bboxes.reserve(m_lslices_offset.size());
-    for (const auto &ex_polygon : m_lslices_offset) m_lslices_offset_bboxes.emplace_back(get_extents(ex_polygon));
+        lslices_offset = offset_ex(layer.lslices, -get_external_perimeter_width(layer) * coeff);
+        if (!lslices_offset.empty()) break;
+    }
+    lslices_offset_bboxes.reserve(lslices_offset.size());
+    for (const auto &ex_polygon : lslices_offset) lslices_offset_bboxes.emplace_back(get_extents(ex_polygon));
 
     BoundingBox bbox_slice(get_extents(layer.lslices));
     bbox_slice.offset(SCALED_EPSILON);
 
-    m_grid_lslice.set_bbox(bbox_slice);
+    grid_lslice.set_bbox(bbox_slice);
     //FIXME 1mm grid?
-    m_grid_lslice.create(m_lslices_offset, coord_t(scale_(1.)));
+    grid_lslice.create(lslices_offset, coord_t(scale_(1.)));
+
+    internal = to_polygons(get_boundary(layer, get_perimeter_spacing(layer)));
+    external = get_boundary_external(layer);
+}
+
+AvoidCrossingPerimeters::LayerOutlinesPtr AvoidCrossingPerimeters::outlines_of(const Layer &layer) const
+{
+    if (m_outlines->layer == &layer)
+        return m_outlines;
+    for (const LayerOutlinesPtr &outlines : m_precomputed_layers)
+        if (outlines->layer == &layer)
+            return outlines;
+    return std::make_shared<const LayerOutlines>(layer);
+}
+
+void AvoidCrossingPerimeters::init_layer(const Layer &layer)
+{
+    m_internal.clear();
+    m_external.clear();
+    m_outlines = outlines_of(layer);
 }
 
 #if 0

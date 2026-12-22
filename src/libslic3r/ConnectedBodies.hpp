@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -34,12 +35,20 @@ public:
     // The island holding the point as above, else the nearest one whose box holds it, with the squared distance to it; -1
     // for none.
     std::pair<int, double> find(const Point &point, bool strict = false) const;
+    // Neither call is safe to run at once with another on the same locator: they index the outlines they test.
     const std::vector<BoundingBox> &boxes() const { return m_boxes; }
 
 private:
+    class EdgeBands;
+
+    // Whether the outline of the island holds the point, as ExPolygon::contains() has it.
+    bool outline_contains(size_t island, const Point &point) const;
+
     const ExPolygons        *m_islands;
     std::vector<BoundingBox> m_boxes;
     std::vector<bool>        m_alone;
+    // The edges of each island tested so far, sorted by height.
+    mutable std::vector<std::shared_ptr<const EdgeBands>> m_edges;
 };
 
 using MeshInPlace = std::pair<const indexed_triangle_set *, Transform3d>;

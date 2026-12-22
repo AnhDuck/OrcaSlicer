@@ -5232,8 +5232,9 @@ size_t GCode::get_nozzle_config_index(int filament_id) const
 namespace {
 struct PrecomputedLayer
 {
-    size_t                                    index{size_t(-1)}; // size_t(-1) for the empty layer after the last
-    std::vector<PrecomputedOverhangLayer>     overhang_layers;
+    size_t                                                 index{size_t(-1)}; // size_t(-1) for the empty layer after the last
+    std::vector<PrecomputedOverhangLayer>                  overhang_layers;
+    std::vector<AvoidCrossingPerimeters::LayerOutlinesPtr> travel_outlines;
 };
 } // namespace
 
@@ -5388,10 +5389,20 @@ std::vector<PrecomputedOverhangLayer> precompute_overhang_layers(const std::vect
     return out;
 }
 
-// Hands out the index of each layer to process_layers(), then computes the layers' overhang data in parallel.
+static std::vector<AvoidCrossingPerimeters::LayerOutlinesPtr> precompute_travel_outlines(const std::vector<GCode::LayerToPrint> &layers)
+{
+    std::vector<AvoidCrossingPerimeters::LayerOutlinesPtr> out;
+    for (const GCode::LayerToPrint &layer : layers)
+        for (const Layer *l : { static_cast<const Layer *>(layer.object_layer), static_cast<const Layer *>(layer.support_layer) })
+            if (l != nullptr && l->has_extrusions())
+                out.emplace_back(std::make_shared<const AvoidCrossingPerimeters::LayerOutlines>(*l));
+    return out;
+}
+
+// Hands out the index of each layer to process_layers(), then computes the layers' overhang and travel data in parallel.
 template<typename LayersAt>
 static auto precomputed_layers_source(size_t &next_index, size_t layer_count, bool nop_layer, bool overhang_fan,
-                                      bool metadata, bool allow_arcs, LayersAt layers_at)
+                                      bool metadata, bool allow_arcs, bool travel_outlines, LayersAt layers_at)
 {
     return tbb::make_filter<void, PrecomputedLayer>(slic3r_tbb_filtermode::serial_in_order,
                [&next_index, layer_count, nop_layer](tbb::flow_control &fc) -> PrecomputedLayer {
@@ -5405,9 +5416,12 @@ static auto precomputed_layers_source(size_t &next_index, size_t layer_count, bo
                    return {};
                }) &
            tbb::make_filter<PrecomputedLayer, PrecomputedLayer>(slic3r_tbb_filtermode::parallel,
-               [layers_at, overhang_fan, metadata, allow_arcs](PrecomputedLayer layer) -> PrecomputedLayer {
-                   if (layer.index != size_t(-1))
+               [layers_at, overhang_fan, metadata, allow_arcs, travel_outlines](PrecomputedLayer layer) -> PrecomputedLayer {
+                   if (layer.index != size_t(-1)) {
                        layer.overhang_layers = precompute_overhang_layers(layers_at(layer.index), overhang_fan, metadata, allow_arcs);
+                       if (travel_outlines)
+                           layer.travel_outlines = precompute_travel_outlines(layers_at(layer.index));
+                   }
                    return layer;
                });
 }
@@ -5432,6 +5446,7 @@ void GCode::process_layers(
     size_t layer_to_print_idx = 0;
     const auto source = precomputed_layers_source(layer_to_print_idx, layers_to_print.size(), m_pressure_equalizer != nullptr,
         overhang_fan_enabled(print.config(), m_enable_cooling_markers), print.config().gcode_overhangs, !should_disable_arc_fitting(),
+        print.config().reduce_crossing_wall,
         [&layers_to_print](size_t index) -> const std::vector<LayerToPrint> & { return layers_to_print[index].second; });
     const auto generator = tbb::make_filter<PrecomputedLayer, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [this, &print, &tool_ordering, &print_object_instances_ordering, &layers_to_print](PrecomputedLayer precomputed) -> LayerResult {
@@ -5451,6 +5466,7 @@ void GCode::process_layers(
             check_placeholder_parser_failed();
             print.throw_if_canceled();
             m_extrusion_quality_estimator.set_precomputed_layers(std::move(precomputed.overhang_layers));
+            m_avoid_crossing_perimeters.set_precomputed_layers(std::move(precomputed.travel_outlines));
             return this->process_layer(print, layer.second, layer_tools, &layer == &layers_to_print.back(), &print_object_instances_ordering, tool_ordering.get_most_used_extruder(), size_t(-1));
         });
     const auto spiral_mode = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
@@ -5516,8 +5532,9 @@ void GCode::process_layers(
         tbb::parallel_pipeline(12, source & generator & pressure_equalizer & cooling & fan_mover & pa_processor_filter & output);
     else
     	tbb::parallel_pipeline(12, source & generator & cooling & fan_mover & pa_processor_filter & output);
-    // The estimator's precomputed data points into this print's layers.
+    // The precomputed data points into this print's layers.
     m_extrusion_quality_estimator.set_precomputed_layers({});
+    m_avoid_crossing_perimeters.set_precomputed_layers({});
 
 }
 
@@ -5537,6 +5554,7 @@ void GCode::process_layers(
     size_t layer_to_print_idx = 0;
     const auto source = precomputed_layers_source(layer_to_print_idx, layers_to_print.size(), m_pressure_equalizer != nullptr,
         overhang_fan_enabled(print.config(), m_enable_cooling_markers), print.config().gcode_overhangs, !should_disable_arc_fitting(),
+        print.config().reduce_crossing_wall,
         [&layers_to_print](size_t index) { return std::vector<LayerToPrint>{layers_to_print[index]}; });
     const auto generator = tbb::make_filter<PrecomputedLayer, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [this, &print, &tool_ordering, &layers_to_print, single_object_idx, prime_extruder](PrecomputedLayer precomputed) -> LayerResult {
@@ -5548,6 +5566,7 @@ void GCode::process_layers(
             check_placeholder_parser_failed();
             print.throw_if_canceled();
             m_extrusion_quality_estimator.set_precomputed_layers(std::move(precomputed.overhang_layers));
+            m_avoid_crossing_perimeters.set_precomputed_layers(std::move(precomputed.travel_outlines));
             return this->process_layer(print, { std::move(layer) }, tool_ordering.tools_for_layer(layer.print_z()), &layer == &layers_to_print.back(), nullptr, tool_ordering.get_most_used_extruder(), single_object_idx, prime_extruder);
         });
     const auto spiral_mode = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
@@ -5610,8 +5629,9 @@ void GCode::process_layers(
         tbb::parallel_pipeline(12, source & generator & pressure_equalizer & cooling & fan_mover & pa_processor_filter & output);
     else
     	tbb::parallel_pipeline(12, source & generator & cooling & fan_mover & pa_processor_filter & output);
-    // The estimator's precomputed data points into this print's layers.
+    // The precomputed data points into this print's layers.
     m_extrusion_quality_estimator.set_precomputed_layers({});
+    m_avoid_crossing_perimeters.set_precomputed_layers({});
 }
 
 std::string GCode::placeholder_parser_process(const std::string &name, const std::string &templ, unsigned int current_filament_id, const DynamicConfig *config_override)
