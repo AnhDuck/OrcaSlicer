@@ -27,6 +27,7 @@
 #include <math.h>
 #include <memory>
 #include <numeric>
+#include <unordered_map>
 #include <unordered_set>
 #include <boost/range/adaptor/reversed.hpp>
 #include <vector>
@@ -139,6 +140,104 @@ struct FirstIntersectionVisitor
     const Slic3r::Point  *pt_current = nullptr;
     const Slic3r::Point  *pt_next    = nullptr;
     bool                  intersect  = false;
+};
+
+// Answers the same question as FirstIntersectionVisitor for many line segments tested against the same grid.
+// The contour segments of a visited cell are boxed by small runs, which mostly follow each other on a contour,
+// so that a run away from the tested line is left out at once.
+class RepeatedIntersectionVisitor
+{
+public:
+    explicit RepeatedIntersectionVisitor(const EdgeGrid::Grid &grid) : grid(grid) {}
+
+    void set_line(const Point &from, const Point &to)
+    {
+        this->from       = from;
+        this->to         = to;
+        const Vec2d a    = from.cast<double>();
+        const Vec2d b    = to.cast<double>();
+        this->direction  = b - a;
+        this->middle     = 0.5 * (a + b);
+        this->half_size  = 0.5 * this->direction.cwiseAbs();
+    }
+
+    bool operator()(coord_t iy, coord_t ix)
+    {
+        const auto [cell_begin, cell_end] = grid.cell_data_range(iy, ix);
+        this->intersect = false;
+        if (cell_begin == cell_end)
+            return true;
+        auto [it_first_run, inserted] = cell_runs.try_emplace(size_t(iy) * grid.cols() + size_t(ix), runs.size());
+        if (inserted)
+            for (auto it = cell_begin; it != cell_end;) {
+                auto it_end = it + std::min<ptrdiff_t>(RunLength, cell_end - it);
+                runs.emplace_back(make_run(it, it_end));
+                it = it_end;
+            }
+        const Run *run = runs.data() + it_first_run->second;
+        for (auto it = cell_begin; it != cell_end; ++ run) {
+            auto it_end = it + std::min<ptrdiff_t>(RunLength, cell_end - it);
+            if (this->may_intersect(*run))
+                for (; it != it_end; ++ it) {
+                    auto segment = grid.segment(*it);
+                    if (Geometry::segments_intersect(segment.first, segment.second, from, to)) {
+                        this->intersect = true;
+                        return false;
+                    }
+                }
+            it = it_end;
+        }
+        // Continue traversing the grid along the edge.
+        return true;
+    }
+
+    bool intersect = false;
+
+private:
+    static constexpr ptrdiff_t RunLength = 8;
+
+    // Bounding box of a run of segments.
+    struct Run
+    {
+        Vec2d middle;
+        Vec2d half_size;
+    };
+
+    template<typename Iterator> Run make_run(Iterator begin, Iterator end) const
+    {
+        BoundingBox bbox;
+        for (auto it = begin; it != end; ++ it) {
+            auto segment = grid.segment(*it);
+            if (segment.first == segment.second)
+                // segments_intersect() compares a zero length segment by a single axis only, thus always ask it.
+                return { Vec2d::Zero(), Vec2d::Constant(std::numeric_limits<double>::infinity()) };
+            bbox.merge(segment.first);
+            bbox.merge(segment.second);
+        }
+        const Vec2d a = bbox.min.cast<double>();
+        const Vec2d b = bbox.max.cast<double>();
+        return { 0.5 * (a + b), 0.5 * (b - a) };
+    }
+
+    // False only if the box is apart from the line by more than a scaled unit, which is far above the rounding errors.
+    bool may_intersect(const Run &run) const
+    {
+        const Vec2d d = run.middle - middle;
+        if (std::abs(d.x()) > run.half_size.x() + half_size.x() + 1. || std::abs(d.y()) > run.half_size.y() + half_size.y() + 1.)
+            return false;
+        const double side = direction.x() * d.y() - direction.y() * d.x();
+        return ! (std::abs(side) > std::abs(direction.x()) * (run.half_size.y() + 1.) + std::abs(direction.y()) * (run.half_size.x() + 1.));
+    }
+
+    const EdgeGrid::Grid              &grid;
+    Point                              from;
+    Point                              to;
+    Vec2d                              direction { Vec2d::Zero() };
+    Vec2d                              middle    { Vec2d::Zero() };
+    Vec2d                              half_size { Vec2d::Zero() };
+    std::vector<Run>                   runs;
+    // Index of the first run of a cell visited already.
+    std::unordered_map<size_t, size_t> cell_runs;
 };
 
 // Visitor to create a list of closet lines to a defined point.
@@ -457,7 +556,7 @@ Polyline ConvertBBoxToPolyline(const BoundingBoxf &bbox)
 // Straighten the travel path as long as it does not collide with the contours stored in edge_grid.
 static std::vector<TravelPoint> simplify_travel(const AvoidCrossingPerimeters::Boundary &boundary, const std::vector<TravelPoint> &travel)
 {
-    FirstIntersectionVisitor visitor(boundary.grid);
+    RepeatedIntersectionVisitor visitor(boundary.grid);
     std::vector<TravelPoint> simplified_path;
     simplified_path.reserve(travel.size());
     simplified_path.emplace_back(travel.front());
@@ -467,8 +566,6 @@ static std::vector<TravelPoint> simplify_travel(const AvoidCrossingPerimeters::B
     for (size_t point_idx = 1; point_idx < travel.size(); ++point_idx) {
         const Point &current_point = travel[point_idx - 1].point;
         TravelPoint  next          = travel[point_idx];
-
-        visitor.pt_current = &current_point;
 
         if (!next.do_not_remove)
             for (size_t point_idx_2 = point_idx + 1; point_idx_2 < travel.size(); ++point_idx_2) {
@@ -484,8 +581,8 @@ static std::vector<TravelPoint> simplify_travel(const AvoidCrossingPerimeters::B
                     continue;
                 }
 
-                visitor.pt_next = &travel[point_idx_2].point;
-                boundary.grid.visit_cells_intersecting_line(*visitor.pt_current, *visitor.pt_next, visitor);
+                visitor.set_line(current_point, travel[point_idx_2].point);
+                boundary.grid.visit_cells_intersecting_line(current_point, travel[point_idx_2].point, visitor);
                 // Check if deleting point causes crossing a boundary
                 if (!visitor.intersect) {
                     next      = travel[point_idx_2];

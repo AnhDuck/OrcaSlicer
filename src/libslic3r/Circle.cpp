@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cassert>
 #include <cstddef>
+#include <limits>
 #include <utility>
 #include <math.h>
 #include "Point.hpp"
@@ -59,6 +60,48 @@ bool Circle::try_create_circle(const Point& p1, const Point& p2, const Point& p3
     return true;
 }
 
+// Squared deviations of the inner points and of the points of the segments closest to the center, summed.
+// Fails when one of them is over the tolerance, or when the sum reaches the limit.
+// The circles tried on the same points mostly miss at the same place, thus last_miss is looked at first and updated:
+// index of a point, or the number of points plus the index of a segment.
+static bool sum_squared_deviation(const Circle& circle, const Points& points, const double tolerance, const double limit, size_t& last_miss, double& total_deviation)
+{
+    auto deviation_from_circle = [&circle](const Point& point) {
+        const Point temp = point - circle.center;
+        return std::fabs(sqrt((double)temp.x() * (double)temp.x() + (double)temp.y() * (double)temp.y()) - circle.radius);
+    };
+    const size_t count = points.size();
+    auto deviation_at = [&](const size_t place) {
+        if (place < count)
+            return deviation_from_circle(points[place]);
+        Point closest_point;
+        return Circle::get_closest_perpendicular_point(points[place - count], points[place - count + 1], circle.center, closest_point) ?
+            deviation_from_circle(closest_point) : 0.;
+    };
+
+    total_deviation = 0;
+    // BBS: skip the first and last points since they are on the circle
+    if (last_miss > 0 && deviation_at(last_miss) > tolerance)
+        return false;
+    auto add = [&](const size_t place) {
+        const double deviation = deviation_at(place);
+        total_deviation += deviation * deviation;
+        if (deviation > tolerance) {
+            last_miss = place;
+            return false;
+        }
+        return total_deviation < limit;
+    };
+    for (size_t index = 1; index + 1 < count; ++ index)
+        if (! add(index))
+            return false;
+    //BBS: check the point perpendicular from the segment to the circle's center
+    for (size_t index = 0; index + 1 < count; ++ index)
+        if (! add(count + index))
+            return false;
+    return true;
+}
+
 bool Circle::try_create_circle(const Points& points, const double max_radius, const double tolerance, Circle& new_circle)
 {
     size_t count = points.size();
@@ -77,23 +120,22 @@ bool Circle::try_create_circle(const Points& points, const double max_radius, co
 
     // BBS: Find the circle with the least deviation, if one exists.
     Circle test_circle;
-    double least_deviation;
+    double least_deviation = std::numeric_limits<double>::infinity();
+    size_t last_miss = 0;
     bool found_circle = false;
     double current_deviation;
-    for (int index = 1; index < count - 1; index++)
+    for (size_t index = 1; index + 1 < count; index++)
     {
         if (index == middle_index)
             // BBS: We already checked this one, and it failed. don't need to do again
             continue;
 
-        if (Circle::try_create_circle(points[0], points[index], points[count - 1], max_radius, test_circle) && test_circle.get_deviation_sum_squared(points, tolerance, current_deviation))
+        if (Circle::try_create_circle(points[0], points[index], points[count - 1], max_radius, test_circle)
+            && sum_squared_deviation(test_circle, points, tolerance, least_deviation, last_miss, current_deviation))
         {
-            if (!found_circle || current_deviation < least_deviation)
-            {
-                found_circle = true;
-                least_deviation = current_deviation;
-                new_circle = test_circle;
-            }
+            found_circle = true;
+            least_deviation = current_deviation;
+            new_circle = test_circle;
         }
     }
     return found_circle;
@@ -165,36 +207,8 @@ bool Circle::get_closest_perpendicular_point(const Point& p1, const Point& p2, c
 
 bool Circle::get_deviation_sum_squared(const Points& points, const double tolerance, double& total_deviation)
 {
-    total_deviation = 0;
-    Point temp;
-    double distance_from_center,  deviation;
-    // BBS: skip the first and last points since they are on the circle
-    for (int index = 1; index < points.size() - 1; index++)
-    {
-        //BBS: make sure the length from the center of our circle to the test point is 
-        // at or below our max distance.
-        temp = points[index] - center;
-        distance_from_center = sqrt((double)temp.x() * (double)temp.x() + (double)temp.y() * (double)temp.y());
-        deviation = std::fabs(distance_from_center - radius);
-        total_deviation += deviation * deviation;
-        if (deviation > tolerance)
-            return false;
-
-    }
-    Point closest_point;
-    //BBS: check the point perpendicular from the segment to the circle's center
-    for (int index = 0; index < points.size() - 1; index++)
-    {
-        if (get_closest_perpendicular_point(points[index], points[(size_t)index + 1], center, closest_point)) {
-            temp = closest_point - center;
-            distance_from_center = sqrt((double)temp.x() * (double)temp.x() + (double)temp.y() * (double)temp.y());
-            deviation = std::fabs(distance_from_center - radius);
-            total_deviation += deviation * deviation;
-            if (deviation > tolerance)
-                return false;
-        }
-    }
-    return true;
+    size_t last_miss = 0;
+    return sum_squared_deviation(*this, points, tolerance, std::numeric_limits<double>::infinity(), last_miss, total_deviation);
 }
 
 //BBS: only support calculate on X-Y plane, Z is useless
