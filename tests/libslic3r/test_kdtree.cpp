@@ -70,3 +70,23 @@ TEST_CASE("A radius search returns every point within the radius and no other", 
     REQUIRE(! expected.empty());
     REQUIRE(visited == expected);
 }
+
+TEST_CASE("The closest point is the one a full visit finds, also among equally far points", "[KDTree]") {
+    std::mt19937                       rng(7);
+    // Whole coordinates in a small box give many equal distances and coinciding points.
+    std::uniform_int_distribution<int> coord(0, 12);
+    const size_t                       count = GENERATE(1, 2, 3, 10, 300);
+    std::vector<Vec2d> points(count);
+    for (Vec2d &p : points)
+        p = Vec2d(coord(rng), coord(rng));
+
+    auto coordinate = [&points](size_t idx, size_t dimension) { return points[idx](int(dimension)); };
+    KDTreeIndirect<2, double, decltype(coordinate)> tree(coordinate, points.size());
+
+    for (int i = 0; i < 500; ++ i) {
+        const Vec2d  center(0.5 * coord(rng), 0.5 * coord(rng));
+        const size_t hidden = i % 5;
+        auto         filter = [hidden](size_t idx) { return idx % 5 != hidden; };
+        REQUIRE(find_closest_point(tree, center, filter) == find_closest_points<1>(tree, center, filter)[0]);
+    }
+}
