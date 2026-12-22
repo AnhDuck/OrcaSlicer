@@ -875,26 +875,34 @@ WallToolPaths::ExtrusionLineSet WallToolPaths::getRegionOrder(const std::vector<
         const LineLoc       &lineloc_here = pair.second;
         const ExtrusionLine *here         = lineloc_here.line;
         Point                loc_here     = pair.second.j.p;
-        std::vector<LineLoc> nearby_verts = grid.getNearby(loc_here, searching_radius);
-        for (const LineLoc &lineloc_nearby : nearby_verts) {
+        // The vertices of a line follow each other, thus the same requirement is mostly found many times in a row.
+        std::pair<const ExtrusionLine *, const ExtrusionLine *> last_requirement { nullptr, nullptr };
+        auto require = [&order_requirements, &last_requirement](const ExtrusionLine *before, const ExtrusionLine *after) {
+            if (const std::pair<const ExtrusionLine *, const ExtrusionLine *> requirement { before, after }; requirement != last_requirement) {
+                order_requirements.emplace(requirement);
+                last_requirement = requirement;
+            }
+        };
+        grid.processNearby(loc_here, searching_radius, [&](const LineLoc &lineloc_nearby) {
             const ExtrusionLine *nearby = lineloc_nearby.line;
             if (nearby == here)
-                continue;
+                return true;
             if (nearby->inset_idx == here->inset_idx)
-                continue;
+                return true;
             if (nearby->inset_idx > here->inset_idx + 1)
-                continue; // not directly adjacent
+                return true; // not directly adjacent
             if (here->inset_idx > nearby->inset_idx + 1)
-                continue; // not directly adjacent
+                return true; // not directly adjacent
             if (!shorter_then(loc_here - lineloc_nearby.j.p, (lineloc_here.j.w + lineloc_nearby.j.w) / 2 * diagonal_extension))
-                continue; // points are too far away from each other
+                return true; // points are too far away from each other
             if ((nearby->inset_idx < here->inset_idx) == outer_to_inner) {
-                order_requirements.emplace(std::make_pair(nearby, here));
+                require(nearby, here);
             } else {
                 assert((nearby->inset_idx > here->inset_idx) == outer_to_inner);
-                order_requirements.emplace(std::make_pair(here, nearby));
+                require(here, nearby);
             }
-        }
+            return true;
+        });
     }
     return order_requirements;
 }
