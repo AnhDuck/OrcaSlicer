@@ -1002,7 +1002,7 @@ private:
     size_t               m_added_lines_counter{0};
     // map of gcode line ids from original to final
     // used to update m_result.moves[].gcode_id
-    std::vector<std::pair<size_t, size_t>> m_gcode_lines_map;
+    std::vector<std::pair<unsigned int, unsigned int>> m_gcode_lines_map;
 
     size_t m_times_cache_id{0};
 
@@ -1021,15 +1021,21 @@ public:
         // return: number of internal G1 lines (from G2/G3 splitting) processed
         unsigned int update(const std::string& line, size_t lines_counter, size_t g1_lines_counter)
     {
-        unsigned int ret = 0;
-        m_gcode_lines_map.push_back({lines_counter, 0});
+        const bool is_arc  = GCodeReader::GCodeLine::cmd_is(line, "G2") || GCodeReader::GCodeLine::cmd_is(line, "G3");
+        const bool is_move = is_arc || GCodeReader::GCodeLine::cmd_is(line, "G0") || GCodeReader::GCodeLine::cmd_is(line, "G1") ||
+                             GCodeReader::GCodeLine::cmd_is(line, "G28");
+        return this->update(is_move, is_arc, lines_counter, g1_lines_counter);
+    }
 
-        if (GCodeReader::GCodeLine::cmd_is(line, "G0") || GCodeReader::GCodeLine::cmd_is(line, "G1") ||
-            GCodeReader::GCodeLine::cmd_is(line, "G2") || GCodeReader::GCodeLine::cmd_is(line, "G3") ||
-            GCodeReader::GCodeLine::cmd_is(line, "G28"))
-            ++g1_lines_counter;
-        else
+    // The same for a line already classified: is_move for G0, G1, G2, G3 and G28, is_arc for G2 and G3
+    unsigned int update(bool is_move, bool is_arc, size_t lines_counter, size_t g1_lines_counter)
+    {
+        unsigned int ret = 0;
+        m_gcode_lines_map.emplace_back(static_cast<unsigned int>(lines_counter), 0u);
+
+        if (!is_move)
             return ret;
+        ++g1_lines_counter;
 
         auto init_it = m_machines[Normal].g1_times_cache.begin() + m_times_cache_id;
         auto it      = init_it;
@@ -1042,7 +1048,7 @@ public:
             return ret;
 
         // search for internal G1 lines
-        if (GCodeReader::GCodeLine::cmd_is(line, "G2") || GCodeReader::GCodeLine::cmd_is(line, "G3")) {
+        if (is_arc) {
             while (it != m_machines[Normal].g1_times_cache.end() && it->remaining_internal_g1_lines > 0) {
                 ++it;
                 ++m_times_cache_id;
@@ -1079,8 +1085,16 @@ public:
         ++m_added_lines_counter;
         if (!ignore_from_move) {
             assert(!m_gcode_lines_map.empty());
-            m_gcode_lines_map.back().second = m_added_lines_counter;
+            m_gcode_lines_map.back().second = static_cast<unsigned int>(m_added_lines_counter);
         }
+    }
+
+    // Pass a whole line straight to the writer. Only valid when writing by size, which keeps no line cache.
+    void append_line_by_size(std::string_view line)
+    {
+        assert(m_write_type == EWriteType::BySize && !line.empty() && !m_gcode_lines_map.empty());
+        m_writer.append(line);
+        m_gcode_lines_map.back().second = static_cast<unsigned int>(++m_added_lines_counter);
     }
 
     // Insert the gcode lines required by the command cmd by backtracing into the cache
@@ -1193,10 +1207,10 @@ public:
     {
         if (gcode_id == static_cast<unsigned int>(-1))
             return gcode_id;
-        auto it = std::lower_bound(m_gcode_lines_map.begin(), m_gcode_lines_map.end(), static_cast<size_t>(gcode_id),
-            [](const std::pair<size_t, size_t>& e, size_t v) { return e.first < v; });
-        if (it != m_gcode_lines_map.end() && it->first == static_cast<size_t>(gcode_id))
-            return static_cast<unsigned int>(it->second);
+        auto it = std::lower_bound(m_gcode_lines_map.begin(), m_gcode_lines_map.end(), gcode_id,
+            [](const std::pair<unsigned int, unsigned int>& e, unsigned int v) { return e.first < v; });
+        if (it != m_gcode_lines_map.end() && it->first == gcode_id)
+            return it->second;
         return gcode_id;
     }
 
@@ -1299,6 +1313,7 @@ void GCodeProcessor::run_post_process()
     }
 
     m_result.lines_ends.clear();
+    m_result.lines_ends.reserve(m_line_id);
     // m_result.lines_ends.emplace_back(std::vector<size_t>());
     GCodeFileWriter writer(out, out_path, m_result.lines_ends, "GCode processor post process export failed.\nIs the disk full?");
     ExportLines export_line(m_result.backtrace_enabled ? ExportLines::EWriteType::ByTime : ExportLines::EWriteType::BySize,
@@ -1811,6 +1826,26 @@ void GCodeProcessor::run_post_process()
         }
     };
 
+    // A plain G0-G3 line holds no placeholder or tag, so unless it needs the line cache or the usage blocks it is
+    // copied to the output as it is. Returns false for a line the general path below has to process.
+    const bool copy_plain_moves = !m_result.backtrace_enabled && !m_enable_pre_heating;
+    auto process_plain_move = [&](std::string_view line) {
+        if (line.size() < 4 || line[0] != 'G' || line[1] < '0' || line[1] > '3' || line[2] != ' ' ||
+            line.find_first_of(std::string_view("@\r\0", 3)) != std::string_view::npos)
+            return false;
+        const bool is_arc = line[1] >= '2';
+        ++line_id;
+        const unsigned int internal_g1_lines_counter = export_line.update(true, is_arc, line_id, g1_lines_counter);
+        export_line.append_line_by_size(line);
+        // add lines M73 where needed
+        if (is_arc) {
+            process_line_move(g1_lines_counter + internal_g1_lines_counter);
+            g1_lines_counter += (1 + internal_g1_lines_counter);
+        } else
+            process_line_move(g1_lines_counter++);
+        return true;
+    };
+
     {
         // Read the input stream 64kB at a time, extract lines and process them.
         std::vector<char> buffer(65536 * 10, 0);
@@ -1824,13 +1859,25 @@ void GCodeProcessor::run_post_process()
             auto it        = buffer.begin();
             auto it_bufend = buffer.begin() + cnt_read;
             while (it != it_bufend || (eof && ! gcode_line.empty())) {
+                if (copy_plain_moves && gcode_line.empty() && *it == 'G') {
+                    const char* line_begin = &*it;
+                    const size_t remaining = size_t(it_bufend - it);
+                    if (const void* eol = ::memchr(line_begin, '\n', remaining); eol != nullptr) {
+                        const size_t length = size_t(static_cast<const char*>(eol) - line_begin) + 1;
+                        if (process_plain_move(std::string_view(line_begin, length))) {
+                            it += length;
+                            continue;
+                        }
+                    }
+                }
                 // Find end of line.
                 bool eol    = false;
                 auto it_end = it;
                 for (; it_end != it_bufend && ! (eol = *it_end == '\r' || *it_end == '\n'); ++ it_end) ;
                 // End of line is indicated also if end of file was reached.
                 eol |= eof && it_end == it_bufend;
-                gcode_line.insert(gcode_line.end(), it, it_end);
+                if (it != it_end)
+                    gcode_line.append(&*it, size_t(it_end - it));
 
                 it = it_end;
                 // append EOL.
@@ -4297,6 +4344,11 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line, bool
     m_start_position = m_end_position;
 
     const std::string_view cmd = line.cmd();
+    // Nearly every line is a G1, so skip the command lookup for it.
+    if (cmd == "G1") {
+        process_G1(line);
+        return;
+    }
     if (m_flavor == gcfKlipper)
     {
         if (ascii_iequals(cmd, "SET_VELOCITY_LIMIT"))
@@ -4335,11 +4387,11 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line, bool
         const std::string_view comment(comment_begin, raw_end - comment_begin);
         if (comment.length() > 2 && comment.front() == ';')
         {
-            std::string comment_content(comment.substr(1)); // only format like ";V{cmd}" is valid
+            const std::string_view comment_content = comment.substr(1); // only format like ";V{cmd}" is valid
             if (comment_content[0] == 'V' || comment_content[0] == 'v') {
                 GCodeReader reader;
                 GCodeReader::GCodeLine new_line;
-                reader.parse_line(comment_content, [&new_line](const auto& greader, const auto& gline) {
+                reader.parse_line(std::string(comment_content), [&new_line](const auto& greader, const auto& gline) {
                     new_line = gline;
                     });
                 m_command_processor.process_comand(new_line.cmd(), new_line);
