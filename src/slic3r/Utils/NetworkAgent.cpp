@@ -1008,6 +1008,11 @@ bool NetworkAgent::supports_feature(const std::string& expected_agent_id, const 
     return m_printer_agent->supports_feature(dev_id, feature);
 }
 
+int NetworkAgent::max_filament_count(const std::string& expected_agent_id, const std::string& dev_id) const
+{
+    return owns_agent(expected_agent_id) ? m_printer_agent->max_filament_count(dev_id) : 0;
+}
+
 int NetworkAgent::command_ams_refresh_rfid(std::string dev_id, int ams_id, int slot_id, int sequence_id, bool lan_mode)
 {
     if (m_printer_agent)

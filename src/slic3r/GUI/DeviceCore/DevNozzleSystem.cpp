@@ -182,11 +182,13 @@ DevFirmwareVersionInfo DevNozzle::GetFirmwareInfo() const
 
 int DevNozzle::GetLogicExtruderId() const
 {
-    int total_ext_count = GetTotalExtruderCount();
-
-    // The logical extruder id is the tool's own id; a nozzle on the rack sits on no tool.
-    if (IsOnRack()) return INVALID_EXTRUDER_ID;
-    return m_nozzle_id;
+    // The rack feeds tool 0.
+    const int  tool = IsOnRack() ? MAIN_EXTRUDER_ID : m_nozzle_id;
+    const auto rack = m_nozzle_rack.lock();
+    // Only a two-tool preset orders its extruders apart from the tools.
+    if (!rack || GetTotalExtruderCount() != 2)
+        return tool;
+    return rack->GetNozzleSystem()->GetOwner()->get_preset_extruder_index(tool);
 }
 
 int DevNozzle::GetExtruderId() const

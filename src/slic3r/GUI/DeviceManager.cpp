@@ -4486,7 +4486,6 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                             is_enable_ams_np =  get_flag_bits(flag3, 9);
                             is_support_fila_change_abort = get_flag_bits(flag3, 13); // filament-change Stop button
                             is_support_ext_change_assist_old = get_flag_bits(flag3, 16); // A/P-series multi-color external change assist
-                            is_support_filament_32_colors = get_flag_bits(flag3, 17);
                         }
                     }
                     if (!key_field_only) {
@@ -7955,12 +7954,9 @@ bool MachineObject::is_vt_slot_id(const std::string& id) const
     return !id.empty() && get_vt_slot(id) != nullptr;
 }
 
-// Max filament color count for the send gate; 0 = no explicit upper bound.
 int MachineObject::get_max_filament_color_count() const
 {
-    if (is_support_filament_32_colors) return 32;
-    if (!is_series_x() && !is_series_o()) return 16;
-    return 0;
+    return m_agent ? m_agent->max_filament_count(printer_agent_id, get_dev_id()) : 0;
 }
 
 void MachineObject::parse_home_flag(int flag)

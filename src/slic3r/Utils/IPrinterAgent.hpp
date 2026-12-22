@@ -891,6 +891,10 @@ public:
     // Implementations must use cached state and must not perform network I/O.
     virtual std::vector<int> tool_display_order(const std::string&, int) const { return {}; }
 
+    // The most filaments a project sent to this printer may have; 0 when it sets no limit.
+    // Implementations must use cached state and must not perform network I/O.
+    virtual int max_filament_count(const std::string& /*dev_id*/) const { return 0; }
+
     /**
      * Get the current camera stream URL for this agent's active machine.
      * Only meaningful when get_camera_stream_mode() returns an HTTP, HTTPS, or RTSP mode.

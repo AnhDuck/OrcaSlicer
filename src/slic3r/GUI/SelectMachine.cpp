@@ -5393,12 +5393,9 @@ void SelectMachineDialog::update_show_status(MachineObject* obj_)
         show_status(PrintDialogStatus::PrintStatusNoSdcard);
         return;
     }
-    // Gate against the printer's real max filament-color count, floored at 16 so printers that
-    // report 0 (e.g. series X/O) keep that limit. The max is passed as a param so the %s message
-    // shows the actual count.
-    int max_color = obj_->get_max_filament_color_count();
-    if (max_color < 16) max_color = 16;
-    if (wxGetApp().preset_bundle->filament_presets.size() > (size_t)max_color && m_print_type != PrintFromType::FROM_SDCARD_VIEW) {
+    // The max is passed as a param so the %s message shows the actual count.
+    const int max_color = obj_->get_max_filament_color_count();
+    if (max_color > 0 && wxGetApp().preset_bundle->filament_presets.size() > (size_t)max_color && m_print_type != PrintFromType::FROM_SDCARD_VIEW) {
         show_status(PrintDialogStatus::PrintStatusColorQuantityExceed, {wxString::Format("%d", max_color)});
         return;
     }

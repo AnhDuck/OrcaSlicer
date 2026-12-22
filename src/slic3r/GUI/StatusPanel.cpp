@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <ctime>
 #include "slic3r/GUI/DeviceManager.hpp"
+#include "slic3r/GUI/DeviceCore/ToolDisplayOrder.hpp"
 #include "slic3r/GUI/DeviceCore/DevExtruderSystem.h"
 #include "slic3r/GUI/Widgets/ProgressBar.hpp"
 #include "libslic3r/calib.hpp"
@@ -5698,8 +5699,16 @@ void StatusPanel::on_nozzle_selected(wxCommandEvent &event)
             return;
         }
 
-        if (indexed_selector)
+        if (indexed_selector) {
             m_generic_nozzle_selector->Disable();
+        } else {
+            nozzle_id = display_side_tool(obj, display_index_of_switch_half(nozzle_id));
+            if (nozzle_id < 0) {
+                // Unresolved display order: do not send a command for a guessed tool.
+                m_nozzle_btn_panel->Enable();
+                return;
+            }
+        }
         if (obj->GetCtrl()->command_select_extruder(nozzle_id) != 0)
         {
             if (indexed_selector) {

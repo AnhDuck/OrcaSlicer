@@ -1273,11 +1273,10 @@ public:
     /*for more extruder*/
     bool                        is_enable_np{ false };
     bool                        is_enable_ams_np{ false };
-    bool                        is_support_filament_32_colors{ false };
     bool                        is_support_fila_change_abort{ false }; // filament-change Stop button
     bool                        is_support_ext_change_assist_old{ false }; // A/P-series multi-color external change assist
 
-    // Max filament color count for the send gate; returns 0 when there is no explicit upper bound.
+    // The most filaments a project sent to this printer may have, as its agent says; 0 when it sets no limit.
     int get_max_filament_color_count() const;
 
     /**

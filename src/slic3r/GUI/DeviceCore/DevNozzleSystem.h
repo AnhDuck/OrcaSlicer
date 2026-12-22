@@ -83,7 +83,7 @@ using DevAmsSlotId = std::pair<int, int>; // same as DevDefs.h
        bool AtLeftExtruder() const;
        bool AtRightExtruder() const;
 
-       int  GetLogicExtruderId() const;// warning: logical extruder id
+       int  GetLogicExtruderId() const;// warning: logical extruder id, the printer preset's extruder index
        int  GetExtruderId() const;// warning: physical extruder id
 
        /* holder nozzle */

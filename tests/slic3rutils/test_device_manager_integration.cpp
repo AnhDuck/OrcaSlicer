@@ -38,6 +38,7 @@
 #include <slic3r/GUI/DeviceCore/DevFilaAmsSetting.h>
 #include <slic3r/GUI/DeviceCore/DevMapping.h>
 #include <slic3r/GUI/DeviceCore/DevNozzleSystem.h>
+#include <slic3r/GUI/DeviceCore/ToolDisplayOrder.hpp>
 #include <slic3r/GUI/DeviceCore/DevChamber.h>
 #include <slic3r/GUI/DeviceCore/DevConfig.h>
 #include <slic3r/GUI/DeviceCore/DevCtrl.h>
@@ -80,6 +81,7 @@
 #include <ctime>
 #include <memory>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -123,6 +125,13 @@ public:
 
     // This test double represents a legacy agent, not OrcaPrinterAgent behavior.
     bool supports_command(const std::string&, const std::string&) const override { return true; }
+
+    int max_filament_count(const std::string& dev_id) const override
+    {
+        const auto limit = filament_limits.find(dev_id);
+        return limit == filament_limits.end() ? 0 : limit->second;
+    }
+    std::map<std::string, int> filament_limits;
 
     using OrcaPrinterAgent::deliver_to_sink;
 
@@ -2819,6 +2828,61 @@ TEST_CASE("A nozzle swap from a rack shows on the tool, and spares are listed ap
     rig.object->reset();
     CHECK(nozzles.GetExtNozzleCount() == 0);
     CHECK(nozzles.GetOpcpSpareNozzles().empty());
+}
+
+TEST_CASE("A two-tool printer's nozzles are grouped by the preset's extruder, rack nozzles with tool 0's", "[DeviceManager][OPCP]")
+{
+    StatusRig rig;
+    // With no preset, a two-tool printer takes the order of one whose tool 0 is the right extruder, 1.
+    rig.report(0, device_fields(opcp_tools(2), opcp_nozzles({{0, 0.4}, {1, 0.6}})));
+    const DevNozzleSystem& nozzles = *rig.object->GetNozzleSystem();
+    REQUIRE(nozzles.GetExtNozzleCount() == 2);
+    CHECK(nozzles.GetExtNozzle(0).GetLogicExtruderId() == 1);
+    CHECK(nozzles.GetExtNozzle(1).GetLogicExtruderId() == 0);
+
+    DevNozzle spare = nozzles.GetExtNozzle(1);
+    spare.SetOnRack(true);
+    CHECK(spare.GetLogicExtruderId() == 1);
+
+    for (const auto& group : nozzles.GetNozzleGroups())
+        CHECK(group.extruder_id == (group.diameter == "0.4" ? 1 : 0));
+}
+
+TEST_CASE("Any other number of tools groups its nozzles by tool", "[DeviceManager][OPCP]")
+{
+    StatusRig rig;
+    const int count = GENERATE(1, 3);
+    rig.report(0, device_fields(opcp_tools(count), opcp_nozzles({{0, 0.4}, {1, 0.4}, {2, 0.4}})));
+    REQUIRE(rig.object->GetExtderSystem()->GetTotalExtderCount() == count);
+    for (int tool = 0; tool < count; ++tool)
+        CHECK(rig.object->GetNozzleSystem()->GetExtNozzle(tool).GetLogicExtruderId() == tool);
+}
+
+TEST_CASE("The left/right switch selects the tool shown on the half clicked", "[DeviceManager][OPCP]")
+{
+    const auto [agent_id, left, right] = GENERATE(table<const char*, int, int>({{ORCA_PRINTER_AGENT_ID, 0, 1}, {BBL_PRINTER_AGENT_ID, 1, 0}}));
+    CAPTURE(agent_id);
+    StatusRig rig;
+    rig.report(0, device_fields(opcp_tools(2)));
+    // The rig's agent gives no order of its own, so the printer's recorded agent decides it.
+    rig.object->printer_agent_id = agent_id;
+    CHECK(rig.object->device_tool_for_display_index(display_index_of_switch_half(1)) == left);
+    CHECK(rig.object->device_tool_for_display_index(display_index_of_switch_half(0)) == right);
+}
+
+TEST_CASE("A printer has a filament limit only when its own agent sets one", "[DeviceManager][integration]")
+{
+    StatusRig rig;
+    // The printer's model sets none: this one is neither of Bambu's X nor O series.
+    rig.object->printer_type = "C12";
+    CHECK(rig.object->get_max_filament_color_count() == 0);
+
+    rig.agent->filament_limits[rig.object->get_dev_id()] = 20;
+    CHECK(rig.object->get_max_filament_color_count() == 20);
+
+    // Another agent's printer is not the live agent's to limit.
+    rig.object->printer_agent_id = "another-agent";
+    CHECK(rig.object->get_max_filament_color_count() == 0);
 }
 
 TEST_CASE("A tool without a nozzle, or whose hnow names no listed nozzle, shows its nozzle as unknown", "[DeviceManager][OPCP]")
