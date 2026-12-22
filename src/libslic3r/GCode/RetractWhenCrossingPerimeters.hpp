@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "../AABBTreeIndirect.hpp"
+#include "../BoundingBox.hpp"
 #include "libslic3r/libslic3r.h"
 
 namespace Slic3r {
@@ -23,6 +24,8 @@ private:
     const Layer                        *m_layer;
     // Internal islands only, referencing data owned by m_layer->regions()->surfaces().
     std::vector<const ExPolygon*>       m_internal_islands;
+    // For the contour and then the holes of each island, the boxes of its runs of RunLength edges, the last one shorter.
+    std::vector<std::vector<std::vector<BoundingBox>>> m_run_boxes;
     // Search structure over internal islands.
     using AABBTree = AABBTreeIndirect::Tree<2, coord_t>;
     AABBTree                            m_aabbtree_internal_islands;
