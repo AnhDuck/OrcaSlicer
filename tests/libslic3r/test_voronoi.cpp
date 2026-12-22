@@ -2171,3 +2171,35 @@ TEST_CASE("Intersecting Voronoi edges", "[Voronoi]")
 
 //    REQUIRE(!has_intersecting_edges(poly, vd));
 }
+
+TEST_CASE("Voronoi diagram is the one Boost's own number types give", "[Voronoi]")
+{
+    // Rings with walls that are nearly parallel, whose events need exact arithmetic, and coordinates up to those of a large bed.
+    std::mt19937 random(5);
+    for (const double radius : { 2., 60., 900. })
+        for (const int corners : { 5, 48, 300 }) {
+            std::uniform_int_distribution<coord_t> jitter(-3, 3);
+            Lines lines;
+            for (const double wall : { 0., 0.8 }) {
+                Points ring;
+                for (int i = 0; i < corners; ++i) {
+                    const double angle = 2. * PI * i / corners + 0.1;
+                    ring.emplace_back(scaled<coord_t>((radius - wall) * std::cos(angle)) + jitter(random), scaled<coord_t>((radius - wall) * std::sin(angle)) + jitter(random));
+                }
+                append(lines, to_lines(Polygon(ring)));
+            }
+
+            BoostVD expected;
+            boost::polygon::construct_voronoi(lines.begin(), lines.end(), &expected);
+            VD diagram;
+            diagram.construct_voronoi(lines.begin(), lines.end(), false);
+
+            REQUIRE(diagram.vertices().size() == expected.vertices().size());
+            REQUIRE(diagram.edges().size() == expected.edges().size());
+            REQUIRE(diagram.cells().size() == expected.cells().size());
+            CHECK(std::equal(expected.vertices().begin(), expected.vertices().end(), diagram.vertices().begin(),
+                             [](const auto &l, const auto &r) { return l.x() == r.x() && l.y() == r.y(); }));
+            CHECK(std::equal(expected.cells().begin(), expected.cells().end(), diagram.cells().begin(),
+                             [](const auto &l, const auto &r) { return l.source_index() == r.source_index() && l.source_category() == r.source_category(); }));
+        }
+}
