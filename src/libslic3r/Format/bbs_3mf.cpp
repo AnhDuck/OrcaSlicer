@@ -1266,6 +1266,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         std::vector<ObjectImporter*> m_object_importers;
 
         std::map<int, ModelVolume*> m_shared_meshes;
+        // Hulls of the geometries in m_current_objects, before they are centered.
+        std::map<Id, std::shared_ptr<const TriangleMesh>> m_convex_hulls;
 
         //BBS: plater related structures
         bool m_is_bbl_3mf { false };
@@ -1456,6 +1458,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         bool _handle_start_relationship(const char** attributes, unsigned int num_attributes);
 
         bool _generate_current_object_list(std::vector<Component> &sub_objects, Id object_id, IdToCurrentObjectMap& current_objects);
+        // Fill m_convex_hulls for the parts of the objects on a plate, or of all objects without one.
+        bool _generate_convex_hulls(const PlateData *plate_data);
         bool _generate_volumes_new(ModelObject& object, const std::vector<Component> &sub_objects, const ObjectMetadata::VolumeMetadataList& volumes, ConfigSubstitutionContext& config_substitutions);
         //bool _generate_volumes(ModelObject& object, const Geometry& geometry, const ObjectMetadata::VolumeMetadataList& volumes, ConfigSubstitutionContext& config_substitutions);
 
@@ -2241,6 +2245,9 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 current_plate_data = it->second;
             }
         }
+        if (!_generate_convex_hulls(current_plate_data))
+            return false;
+
         for (const IdToModelObjectMap::value_type& object : m_objects) {
             if (object.second >= int(m_model->objects.size())) {
                 add_error("invalid object, id: "+std::to_string(object.first.second));
@@ -5260,6 +5267,41 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         return true;
     }
 
+    bool _BBS_3MF_Importer::_generate_convex_hulls(const PlateData *plate_data)
+    {
+        m_convex_hulls.clear();
+
+        // Copies of a part are often stored as separate objects, so that only one of them is needed.
+        std::vector<std::pair<const std::vector<Vec3f> *, std::shared_ptr<const TriangleMesh>>> hulls;
+        std::vector<std::pair<Id, size_t>>                                                      parts;
+        for (const IdToModelObjectMap::value_type &object : m_objects) {
+            if (plate_data != nullptr && plate_data->obj_inst_map.count(object.first.second) == 0)
+                continue;
+            std::vector<Component> components;
+            if (!_generate_current_object_list(components, object.first, m_current_objects))
+                return false;
+            for (const Component &component : components) {
+                const std::vector<Vec3f> &vertices = m_current_objects.find(component.object_id)->second.geometry.vertices;
+                size_t i = std::find_if(hulls.begin(), hulls.end(), [&vertices](const auto &hull) { return *hull.first == vertices; }) - hulls.begin();
+                if (i == hulls.size())
+                    hulls.emplace_back(&vertices, nullptr);
+                parts.emplace_back(component.object_id, i);
+            }
+        }
+
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, hulls.size(), 1), [&hulls](const tbb::blocked_range<size_t> &range) {
+            for (size_t i = range.begin(); i < range.end(); ++i)
+                // Qhull cannot take a NaN vertex, _generate_volumes_new() reports it.
+                if (const std::vector<Vec3f> &vertices = *hulls[i].first; std::all_of(vertices.begin(), vertices.end(), [](const Vec3f &v) { return v.allFinite(); }))
+                    hulls[i].second = std::make_shared<const TriangleMesh>(its_convex_hull(vertices));
+        });
+
+        for (const auto &[id, i] : parts)
+            if (hulls[i].second)
+                m_convex_hulls.emplace(id, hulls[i].second);
+        return true;
+    }
+
     bool _BBS_3MF_Importer::_generate_volumes_new(ModelObject& object, const std::vector<Component> &sub_objects, const ObjectMetadata::VolumeMetadataList& volumes, ConfigSubstitutionContext& config_substitutions)
     {
         if (!object.volumes.empty()) {
@@ -5396,7 +5438,11 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 if (triangle_mesh.volume() < 0)
                     triangle_mesh.flip_triangles();
 
-                volume = object.add_volume(std::move(triangle_mesh));
+                // Flipping the triangles above does not change the hull, which is made of the vertices alone.
+                if (auto hull = m_convex_hulls.find(object_id); hull != m_convex_hulls.end())
+                    volume = object.add_volume(std::move(triangle_mesh), TriangleMesh(*hull->second));
+                else
+                    volume = object.add_volume(std::move(triangle_mesh));
 
                 if (shared_mesh_id != -1)
                     //for some cases the shared mesh is in other plate and not loaded in cli slicing
