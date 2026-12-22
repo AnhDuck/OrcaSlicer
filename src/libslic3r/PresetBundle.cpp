@@ -633,10 +633,19 @@ std::string PresetBundle::find_preset_vendor(const std::string &preset_name, Pre
     const std::vector<std::string> vendor_names(names.begin(), names.end());
     enum class InCache : char { NotCached, No, Yes };
     std::vector<InCache> in_cache(vendor_names.size(), InCache::NotCached);
+    // The first vendor in order wins, so they are taken in order, and none after one that was found to carry the preset.
+    std::atomic<size_t> next{ 0 }, first_found{ vendor_names.size() };
     tbb::parallel_for(tbb::blocked_range<size_t>(0, vendor_names.size(), 1), [&](const tbb::blocked_range<size_t> &range) {
-        for (size_t i = range.begin(); i < range.end(); ++ i)
-            if (const std::string &name = vendor_names[i]; ! fs::exists(system_dir / (name + ".json")))
+        for (size_t n = range.size(); n > 0; -- n) {
+            const size_t i = next ++;
+            if (i > first_found)
+                continue;
+            if (const std::string &name = vendor_names[i]; ! fs::exists(system_dir / (name + ".json"))) {
                 in_cache[i] = VendorCacheFile::carries_preset((system_dir / (name + ".opc")).string(), name, type, preset_name) ? InCache::Yes : InCache::No;
+                if (in_cache[i] == InCache::Yes)
+                    for (size_t found = first_found; i < found && ! first_found.compare_exchange_weak(found, i);) ;
+            }
+        }
     });
     for (size_t i = 0; i < vendor_names.size(); ++ i) {
         const std::string &vendor_name = vendor_names[i];

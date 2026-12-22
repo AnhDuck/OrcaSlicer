@@ -67,6 +67,7 @@
 #include <set>
 #include <memory>
 #include <optional>
+#include <atomic>
 #include <map>
 #include <list>
 #include <stdexcept>
@@ -1390,7 +1391,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         void _extract_project_embedded_presets_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::vector<Preset*>&project_presets, Model& model, Preset::Type type, bool use_json = true);
 
         void _extract_auxiliary_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, Model& model);
-        void _extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat);
+        void _extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::map<std::string, std::string>* deferred = nullptr);
         void _extract_embossed_svg_shape_file(const std::string &filename, mz_zip_archive &archive, const mz_zip_archive_file_stat &stat);
 
         // handlers to parse the .model file
@@ -2070,6 +2071,9 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         //     dont_load_config = true;
         // }
 
+        // Contents of the thumbnails by name. Creating the many small files is slow, so they are written together.
+        std::map<std::string, std::string> thumbnails;
+
         // we then loop again the entries to read other files stored in the archive
         for (mz_uint i = 0; i < num_entries; ++i) {
             if (mz_zip_reader_file_stat(&archive, i, &stat)) {
@@ -2205,7 +2209,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 }
                 else if (!dont_load_config && boost::algorithm::istarts_with(name, METADATA_DIR) && boost::algorithm::iends_with(name, THUMBNAIL_EXTENSION)) {
                     //BBS parsing pattern thumbnail and plate thumbnails
-                    _extract_file_from_archive(archive, stat);
+                    _extract_file_from_archive(archive, stat, &thumbnails);
                 }
                 else if (!dont_load_config && boost::algorithm::istarts_with(name, METADATA_DIR) && boost::algorithm::iends_with(name, CALIBRATION_INFO_EXTENSION)) {
                     //BBS parsing pattern config files
@@ -2218,6 +2222,25 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         }
 
         lock.close();
+
+        std::vector<const std::pair<const std::string, std::string>*> thumbnail_files;
+        for (const auto& thumbnail : thumbnails)
+            thumbnail_files.emplace_back(&thumbnail);
+        std::atomic<bool> thumbnails_written{ true };
+        tbb::parallel_for(size_t(0), thumbnail_files.size(), [&thumbnail_files, &thumbnails_written, &backup_path = m_backup_path](size_t i) {
+            const auto& [name, contents] = *thumbnail_files[i];
+            if (!is_path_within_root(name, boost::filesystem::path(backup_path))) {
+                BOOST_LOG_TRIVIAL(warning) << "3MF: path traversal detected in file: " << name << ", skipping";
+                return;
+            }
+            boost::nowide::ofstream file(backup_path + "/" + name, std::ios::binary | std::ios::trunc);
+            file.write(contents.data(), std::streamsize(contents.size()));
+            file.close();
+            if (!file)
+                thumbnails_written = false;
+        });
+        if (!thumbnails_written)
+            add_error("Error while extract file to temp directory");
 
         if (!m_is_bbl_3mf && !_is_published_3mf()) {
             // if the 3mf was not produced by OrcaSlicer and there is more than one instance,
@@ -3170,10 +3193,20 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         }
     }
 
-    void _BBS_3MF_Importer::_extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat)
+    // Writes the file to the backup folder, or adds its contents to the deferred files.
+    void _BBS_3MF_Importer::_extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::map<std::string, std::string>* deferred)
     {
         if (stat.m_uncomp_size > 0) {
             std::string src_file = decode_path(stat.m_filename);
+
+            if (deferred != nullptr) {
+                std::string contents(size_t(stat.m_uncomp_size), '\0');
+                if (mz_zip_reader_extract_to_mem(&archive, stat.m_file_index, contents.data(), contents.size(), 0))
+                    deferred->insert_or_assign(std::move(src_file), std::move(contents));
+                else
+                    add_error("Error while extract file to temp directory");
+                return;
+            }
 
             boost::filesystem::path backup_root(m_backup_path);
             if (!is_path_within_root(src_file, backup_root)) {
