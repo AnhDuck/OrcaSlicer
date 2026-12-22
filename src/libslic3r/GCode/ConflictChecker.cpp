@@ -1,4 +1,5 @@
 #include "ConflictChecker.hpp"
+#include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Line.hpp"
 #include "libslic3r/libslic3r.h"
@@ -15,11 +16,14 @@
 #include <optional>
 #include <cstddef>
 #include <algorithm>
+#include <boost/container_hash/hash.hpp>
+#include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 #include <tbb/concurrent_vector.h>
 
-#include <map>
 #include <functional>
+#include <iterator>
+#include <unordered_map>
 #include <atomic>
 #include <utility>
 #include <vector>
@@ -145,30 +149,27 @@ float LinesBucketQueue::getCurrBottomZ()
     return layerBottomZ;
 }
 
-LineWithIDs LinesBucketQueue::getCurLines() const
+PilesAtHeight LinesBucketQueue::getCurPiles() const
 {
-    LineWithIDs lines;
-    for (const LinesBucket &bucket : line_buckets) {
-        if (bucket.valid()) {
-            LineWithIDs tmpLines = bucket.curLines();
-            lines.insert(lines.end(), tmpLines.begin(), tmpLines.end());
-        }
-    }
-    return lines;
+    PilesAtHeight piles;
+    for (const LinesBucket &bucket : line_buckets)
+        if (bucket.valid())
+            piles.emplace_back(&bucket, bucket.curRange());
+    return piles;
 }
 
-void getExtrusionPathsFromEntity(const ExtrusionEntityCollection *entity, ExtrusionPaths &paths)
+void getExtrusionPathsFromEntity(const ExtrusionEntityCollection *entity, std::vector<const ExtrusionPath *> &paths)
 {
-    std::function<void(const ExtrusionEntityCollection *, ExtrusionPaths &)> getExtrusionPathImpl = [&](const ExtrusionEntityCollection *entity, ExtrusionPaths &paths) {
+    std::function<void(const ExtrusionEntityCollection *, std::vector<const ExtrusionPath *> &)> getExtrusionPathImpl = [&](const ExtrusionEntityCollection *entity, std::vector<const ExtrusionPath *> &paths) {
         for (auto entityPtr : entity->entities) {
             if (const ExtrusionEntityCollection *collection = dynamic_cast<ExtrusionEntityCollection *>(entityPtr)) {
                 getExtrusionPathImpl(collection, paths);
             } else if (const ExtrusionPath *path = dynamic_cast<ExtrusionPath *>(entityPtr)) {
-                paths.push_back(*path);
+                paths.push_back(path);
             } else if (const ExtrusionMultiPath *multipath = dynamic_cast<ExtrusionMultiPath *>(entityPtr)) {
-                for (const ExtrusionPath &path : multipath->paths) { paths.push_back(path); }
+                for (const ExtrusionPath &path : multipath->paths) { paths.push_back(&path); }
             } else if (const ExtrusionLoop *loop = dynamic_cast<ExtrusionLoop *>(entityPtr)) {
-                for (const ExtrusionPath &path : loop->paths) { paths.push_back(path); }
+                for (const ExtrusionPath &path : loop->paths) { paths.push_back(&path); }
             }
         }
     };
@@ -184,8 +185,8 @@ ExtrusionLayers getExtrusionPathsFromLayer(const LayerRegionPtrs layerRegionPtrs
         perimeters[i].layer    = regionPtr->layer();
         perimeters[i].bottom_z = regionPtr->layer()->bottom_z();
         perimeters[i].height   = regionPtr->layer()->height;
-        getExtrusionPathsFromEntity(&regionPtr->perimeters, perimeters[i].paths);
-        getExtrusionPathsFromEntity(&regionPtr->fills, perimeters[i].paths);
+        getExtrusionPathsFromEntity(&regionPtr->perimeters, perimeters[i].object_paths);
+        getExtrusionPathsFromEntity(&regionPtr->fills, perimeters[i].object_paths);
         ++i;
     }
     return perimeters;
@@ -194,7 +195,7 @@ ExtrusionLayers getExtrusionPathsFromLayer(const LayerRegionPtrs layerRegionPtrs
 ExtrusionLayer getExtrusionPathsFromSupportLayer(SupportLayer *supportLayer)
 {
     ExtrusionLayer el;
-    getExtrusionPathsFromEntity(&supportLayer->support_fills, el.paths);
+    getExtrusionPathsFromEntity(&supportLayer->support_fills, el.object_paths);
     el.layer    = supportLayer;
     el.bottom_z = supportLayer->bottom_z();
     el.height   = supportLayer->height;
@@ -207,7 +208,7 @@ ObjectExtrusions getAllLayersExtrusionPathsFromObject(PrintObject *obj)
 
     for (auto layerPtr : obj->layers()) {
         auto perimeters = getExtrusionPathsFromLayer(layerPtr->regions());
-        oe.perimeters.insert(oe.perimeters.end(), perimeters.begin(), perimeters.end());
+        oe.perimeters.insert(oe.perimeters.end(), std::make_move_iterator(perimeters.begin()), std::make_move_iterator(perimeters.end()));
     }
 
     for (auto supportLayerPtr : obj->support_layers()) { oe.support.push_back(getExtrusionPathsFromSupportLayer(supportLayerPtr)); }
@@ -215,21 +216,49 @@ ObjectExtrusions getAllLayersExtrusionPathsFromObject(PrintObject *obj)
     return oe;
 }
 
+// Bounding box of the lines of each object, grown by more than the size of a cell of the grid of find_inter_of_lines().
+static std::vector<std::pair<const void *, BoundingBox>> reach_of_objects(const LineWithIDs &lines)
+{
+    std::vector<std::pair<const void *, BoundingBox>> reach;
+    auto it = reach.end();
+    for (const LineWithID &line : lines) {
+        if (it == reach.end() || it->first != line._id) {
+            it = std::find_if(reach.begin(), reach.end(), [&line](const auto &r) { return r.first == line._id; });
+            if (it == reach.end())
+                it = reach.emplace(reach.end(), line._id, BoundingBox());
+        }
+        it->second.merge(line._line.a);
+        it->second.merge(line._line.b);
+    }
+    for (auto &r : reach)
+        r.second.offset(scale_(3.));
+    return reach;
+}
+
 ConflictComputeOpt ConflictChecker::find_inter_of_lines(const LineWithIDs &lines)
 {
     using namespace RasterizationImpl;
-    std::map<IndexPair, std::vector<int>> indexToLine;
+    // Only the lines within reach of another object can meet one of its lines.
+    const auto reach = reach_of_objects(lines);
+    auto       near_another_object = [&reach](const LineWithID &line) {
+        const BoundingBox bbox(Point(line._line.a.cwiseMin(line._line.b)), Point(line._line.a.cwiseMax(line._line.b)));
+        return std::any_of(reach.begin(), reach.end(), [&line, &bbox](const auto &r) { return r.first != line._id && r.second.overlap(bbox); });
+    };
 
-    for (int i = 0; i < lines.size(); ++i) {
+    std::unordered_map<IndexPair, std::vector<int>, boost::hash<IndexPair>> indexToLine;
+
+    for (int i = 0; i < int(lines.size()); ++i) {
         const LineWithID &l1      = lines[i];
+        if (! near_another_object(l1))
+            continue;
         auto              indexes = line_rasterization(l1._line);
         for (auto index : indexes) {
-            const auto &possibleIntersectIdxs = indexToLine[index];
+            std::vector<int> &possibleIntersectIdxs = indexToLine[index];
             for (auto possibleIntersectIdx : possibleIntersectIdxs) {
                 const LineWithID &l2 = lines[possibleIntersectIdx];
                 if (auto interRes = line_intersect(l1, l2); interRes.has_value()) { return interRes; }
             }
-            indexToLine[index].push_back(i);
+            possibleIntersectIdxs.push_back(i);
         }
     }
     return {};
@@ -277,20 +306,21 @@ ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectP
         }
     }
 
-    std::vector<LineWithIDs> layersLines;
-    std::vector<float>       bottomZs;
+    std::vector<PilesAtHeight> layersPiles;
+    std::vector<float>         bottomZs;
     while (conflictQueue.valid()) {
-        LineWithIDs lines = conflictQueue.getCurLines();
-        float curBottomZ = conflictQueue.getCurrBottomZ();
-        bottomZs.push_back(curBottomZ);
-        layersLines.push_back(std::move(lines));
+        layersPiles.push_back(conflictQueue.getCurPiles());
+        bottomZs.push_back(conflictQueue.getCurrBottomZ());
     }
 
     bool                                                          find = false;
     tbb::concurrent_vector<std::pair<ConflictComputeResult, float>> conflict;
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, layersLines.size()), [&](tbb::blocked_range<size_t> range) {
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, layersPiles.size()), [&](tbb::blocked_range<size_t> range) {
         for (size_t i = range.begin(); i < range.end(); i++) {
-            auto interRes = find_inter_of_lines(layersLines[i]);
+            LineWithIDs lines;
+            for (const auto &[bucket, range] : layersPiles[i])
+                bucket->append_lines(range, lines);
+            auto interRes = find_inter_of_lines(lines);
             if (interRes.has_value()) {
                 find = true;
                 conflict.emplace_back(interRes.value(), bottomZs[i]);

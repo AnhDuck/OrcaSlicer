@@ -34,7 +34,10 @@ using LineWithIDs = std::vector<LineWithID>;
 
 struct ExtrusionLayer
 {
-    ExtrusionPaths paths;
+    // Paths made for the check only, which are those of the wipe tower.
+    ExtrusionPaths                     paths;
+    // Paths of an object, which stay where they are.
+    std::vector<const ExtrusionPath *> object_paths;
     const Layer *  layer;
     float          bottom_z;
     float          height;
@@ -71,7 +74,7 @@ public:
     Point           _offset;
 
 public:
-    LinesBucket(ExtrusionLayers &&paths, const void* id, Point offset) : _piles(paths), _id(id), _offset(offset) {}
+    LinesBucket(ExtrusionLayers &&paths, const void* id, Point offset) : _piles(std::move(paths)), _id(id), _offset(offset) {}
     LinesBucket(LinesBucket &&) = default;
 
     std::pair<int, int> curRange() const
@@ -89,21 +92,20 @@ public:
         _curBottomZ = _curPileIdx == _piles.size() ? _piles.back().bottom_z : _piles[_curPileIdx].bottom_z;
     }
     float curBottomZ() const { return _curBottomZ; }
-    LineWithIDs curLines() const
+    // Append the lines of a range of piles, as given by curRange().
+    void append_lines(std::pair<int, int> range, LineWithIDs &lines) const
     {
-        auto [b, e] = curRange();
-        LineWithIDs lines;
-        for (int i = b; i < e; ++i) {
-            for (const ExtrusionPath &path : _piles[i].paths) {
-                if (path.is_force_no_extrusion() == false) {
-                    Polyline check_polyline = path.polyline.to_polyline();
-                    check_polyline.translate(_offset);
-                    Lines tmpLines = check_polyline.lines();
-                    for (const Line &line : tmpLines) { lines.emplace_back(line, _id, path.role()); }
-                }
-            }
+        auto append_path = [this, &lines](const ExtrusionPath &path) {
+            if (path.is_force_no_extrusion())
+                return;
+            const Points3 &points = path.polyline.points;
+            for (size_t i = 1; i < points.size(); ++i)
+                lines.emplace_back(Line(points[i - 1].to_point() + _offset, points[i].to_point() + _offset), _id, path.role());
+        };
+        for (int i = range.first; i < range.second; ++i) {
+            for (const ExtrusionPath &path : _piles[i].paths) append_path(path);
+            for (const ExtrusionPath *path : _piles[i].object_paths) append_path(*path);
         }
-        return lines;
     }
 
     friend bool operator>(const LinesBucket &left, const LinesBucket &right) { return left._curBottomZ > right._curBottomZ; }
@@ -116,6 +118,9 @@ struct LinesBucketPtrComp
     bool operator()(const LinesBucket *left, const LinesBucket *right) { return *left > *right; }
 };
 
+// Piles of the buckets at one height, whose lines are to be checked against each other.
+using PilesAtHeight = std::vector<std::pair<const LinesBucket *, std::pair<int, int>>>;
+
 class LinesBucketQueue
 {
 public:
@@ -126,10 +131,11 @@ public:
     void        emplace_back_bucket(ExtrusionLayers &&els, const void *objPtr, Point offset);
     bool        valid() const { return line_bucket_ptr_queue.empty() == false; }
     float       getCurrBottomZ();
-    LineWithIDs getCurLines() const;
+    // Valid until another bucket is added.
+    PilesAtHeight getCurPiles() const;
 };
 
-void getExtrusionPathsFromEntity(const ExtrusionEntityCollection *entity, ExtrusionPaths &paths);
+void getExtrusionPathsFromEntity(const ExtrusionEntityCollection *entity, std::vector<const ExtrusionPath *> &paths);
 
 ExtrusionLayers getExtrusionPathsFromLayer(const LayerRegionPtrs layerRegionPtrs);
 
