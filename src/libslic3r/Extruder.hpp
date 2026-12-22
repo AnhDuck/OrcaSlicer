@@ -11,14 +11,19 @@ class GCodeConfig;
 class Extruder
 {
 public:
+    // The axes that filaments sharing an extruder move together, by extruder id.
+    struct SharedAxes {
+        std::vector<double> E         = std::vector<double>(MAXIMUM_EXTRUDER_NUMBER, 0);
+        std::vector<double> retracted = std::vector<double>(MAXIMUM_EXTRUDER_NUMBER, 0);
+    };
+
     Extruder(unsigned int id, GCodeConfig *config, bool share_extruder);
     virtual ~Extruder() {}
 
     void   reset() {
         // BBS
         if (m_share_extruder) {
-            m_share_E = std::vector<double>(MAXIMUM_EXTRUDER_NUMBER, 0);
-            m_share_retracted = std::vector<double>(MAXIMUM_EXTRUDER_NUMBER, 0);
+            *m_shared = SharedAxes();
         } else {
             m_E             = 0;
             m_retracted     = 0;
@@ -27,6 +32,10 @@ public:
         m_absolute_E    = 0;
         m_E_rounding_carry = 0;
     }
+
+    // For a copy of the writer: reads the copy's config and moves axes of its own.
+    void rebind(GCodeConfig *config, SharedAxes *shared) { m_config = config; m_shared = shared; }
+    const SharedAxes& shared_axes() const { return *m_shared; }
 
     unsigned int id() const { return m_id; }
 
@@ -41,11 +50,11 @@ public:
     double extrude(double dE);
     double retract(double length, double restart_extra);
     double unretract();
-    double E() const { return m_share_extruder ? m_share_E[extruder_id()] : m_E; }
+    double E() const { return m_share_extruder ? m_shared->E[extruder_id()] : m_E; }
     // E() plus extra, as written to the G-code for the current move. high_precision is the precision of that move,
     // see GCodeWriter::high_precision().
     double E_to_emit(bool high_precision, double extra = 0.);
-    void   reset_E() { m_E = 0.; m_share_E[extruder_id()] = 0.; }
+    void   reset_E() { m_E = 0.; m_shared->E[extruder_id()] = 0.; }
     // e_per_mm is extrusion_per_mm = geometric volume * (filament flow ratio / cross-sectional area)  [Doesn't account for print_flow_ratio, or modifiers like bridge flow ratio etc.]
     double e_per_mm(double mm3_per_mm) const { return mm3_per_mm * m_e_per_mm3; }
     // e_per_mm3 is extrusion_per_mm3 = filament flow ratio / cross-sectional area    [Doesn't account for print_flow_ratio, or modifiers like bridge flow ratio etc.]
@@ -65,7 +74,7 @@ public:
     // Share-aware retracted-length readers (for extruders shared between filaments), consumed by GCodeWriter::get_extruder_retracted_length.
     bool   is_share_extruder() const { return m_share_extruder; }
     double get_single_retracted_length() const { return m_retracted; }
-    double get_share_retracted_length() const { return m_share_retracted[extruder_id()]; }
+    double get_share_retracted_length() const { return m_shared->retracted[extruder_id()]; }
     // Setters for the PlaceholderParser.
     // Set current extruder position. Only applicable with absolute extruder addressing.
     void   set_position(double e) { m_E = e; }
@@ -116,8 +125,8 @@ private:
     // BBS.
     // Create shared E and retraction data for single extruder multi-material machine
     bool          m_share_extruder;
-    static std::vector<double> m_share_E;
-    static std::vector<double> m_share_retracted;
+    SharedAxes   *m_shared{ &s_shared };
+    static SharedAxes s_shared;
 };
 
 // Sort Extruder objects by the extruder id by default.

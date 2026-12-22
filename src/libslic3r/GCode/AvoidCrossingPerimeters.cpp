@@ -1361,16 +1361,14 @@ void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, Polygons &&bound
     init_boundary_distances(boundary);
 }
 
-static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, Polygons &&boundary_polygons, const std::vector<Point>& merge_poins)
+static void init_boundary_in_box(AvoidCrossingPerimeters::Boundary *boundary, const Layer &layer, Polygons &&boundary_polygons, const BoundingBox &bbox)
 {
     boundary->clear();
     boundary->boundaries = std::move(boundary_polygons);
-
-    BoundingBox bbox(get_extents(boundary->boundaries));
-    for (const auto& merge_point : merge_poins) {
-        bbox.merge(merge_point);
+    if (!boundary->boundaries.empty()) {
+        boundary->layer     = &layer;
+        boundary->grid_bbox = bbox;
     }
-    bbox.offset(bbox.radius());
     boundary->bbox = BoundingBoxf(bbox.min.cast<double>(), bbox.max.cast<double>());
     boundary->grid.set_bbox(bbox);
     // FIXME 1mm grid?
@@ -1378,15 +1376,87 @@ static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, Polygons 
     init_boundary_distances(boundary);
 }
 
+static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, const Layer &layer, Polygons &&boundary_polygons, const std::vector<Point>& merge_poins)
+{
+    BoundingBox bbox(get_extents(boundary_polygons));
+    for (const auto& merge_point : merge_poins) {
+        bbox.merge(merge_point);
+    }
+    bbox.offset(bbox.radius());
+    init_boundary_in_box(boundary, layer, std::move(boundary_polygons), bbox);
+}
+
+static bool same_box(const BoundingBox &lhs, const BoundingBox &rhs)
+{
+    return lhs.defined == rhs.defined && (!lhs.defined || (lhs.min == rhs.min && lhs.max == rhs.max));
+}
+
+bool AvoidCrossingPerimeters::Question::operator==(const Question &rhs) const
+{
+    return start == rhs.start && end == rhs.end && layer == rhs.layer && outlines_layer == rhs.outlines_layer &&
+           boundary_layer == rhs.boundary_layer && external == rhs.external && z_lift == rhs.z_lift &&
+           detour_percent == rhs.detour_percent && max_detour == rhs.max_detour && origin == rhs.origin &&
+           same_box(boundary_bbox, rhs.boundary_bbox);
+}
+
+size_t AvoidCrossingPerimeters::QuestionHash::operator()(const Question &q) const noexcept
+{
+    size_t seed = 0;
+    for (const coord_t c : { q.start.x(), q.start.y(), q.end.x(), q.end.y() })
+        boost::hash_combine(seed, c);
+    return seed;
+}
+
 // Plan travel, which avoids perimeter crossings by following the boundaries of the layer.
 Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &point, bool *could_be_wipe_disabled)
 {
     // If use_external, then perform the path planning in the world coordinate system (correcting for the gcodegen offset).
     // Otherwise perform the path planning in the coordinate system of the active object.
-    bool        use_external  = m_use_external_mp || m_use_external_mp_once;
-    Point       scaled_origin = use_external ? Point::new_scale(gcodegen.origin()(0), gcodegen.origin()(1)) : Point(0, 0);
-    const Point start         = gcodegen.last_pos() + scaled_origin;
-    const Point end           = point + scaled_origin;
+    Question question;
+    question.external = m_use_external_mp || m_use_external_mp_once;
+    if (question.external)
+        question.origin = Point::new_scale(gcodegen.origin()(0), gcodegen.origin()(1));
+    question.start          = gcodegen.last_pos() + question.origin;
+    question.end            = point + question.origin;
+    question.layer          = gcodegen.layer();
+    question.outlines_layer = m_outlines->layer;
+    question.z_lift         = gcodegen.config().z_hop.get_at(gcodegen.writer().filament()->id()) > 0.;
+    question.max_detour     = gcodegen.config().max_travel_detour_distance.value;
+    question.detour_percent = gcodegen.config().max_travel_detour_distance.percent;
+    Boundary &boundary      = question.external ? m_external : m_internal;
+    question.boundary_layer = boundary.layer;
+    question.boundary_bbox  = boundary.grid_bbox;
+
+    if (m_answers != nullptr)
+        if (auto it = m_answers->find(question); it != m_answers->end()) {
+            const Answer &answer = it->second;
+            if (answer.boundary_layer != question.boundary_layer || !same_box(answer.boundary_bbox, question.boundary_bbox)) {
+                boundary.layer     = answer.boundary_layer;
+                boundary.grid_bbox = answer.boundary_bbox;
+                boundary.outdated  = true;
+            }
+            *could_be_wipe_disabled = answer.could_be_wipe_disabled;
+            return answer.travel;
+        }
+
+    if (boundary.outdated) {
+        const Layer      &layer    = *boundary.layer;
+        const BoundingBox bbox     = boundary.grid_bbox;
+        const auto        outlines = outlines_of(layer);
+        init_boundary_in_box(&boundary, layer, Polygons(question.external ? outlines->external : outlines->internal), bbox);
+    }
+    Polyline travel = this->plan_travel(gcodegen, question, could_be_wipe_disabled);
+    if (m_answers != nullptr && m_record)
+        m_answers->emplace(question, Answer{ travel, *could_be_wipe_disabled, boundary.layer, boundary.grid_bbox });
+    return travel;
+}
+
+Polyline AvoidCrossingPerimeters::plan_travel(const GCode &gcodegen, const Question &question, bool *could_be_wipe_disabled)
+{
+    const bool  use_external  = question.external;
+    const Point scaled_origin = question.origin;
+    const Point start         = question.start;
+    const Point end           = question.end;
     const Line  travel(start, end);
     Polyline result_pl;
     size_t   travel_intersection_count = 0;
@@ -1400,7 +1470,7 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
         // Initialize m_internal only when it is necessary.
         // Merge start and end points to its bbox if they are not in it.
         if (m_internal.boundaries.empty() || !(m_internal.bbox.contains(startf) && m_internal.bbox.contains(endf)))
-            init_boundary(&m_internal, Polygons(outlines_of(*gcodegen.layer())->internal), {start, end});
+            init_boundary(&m_internal, *gcodegen.layer(), Polygons(outlines_of(*gcodegen.layer())->internal), {start, end});
 
         if (!m_internal.boundaries.empty()) {
             travel_intersection_count = avoid_perimeters(m_internal, start, end, *gcodegen.layer(), result_pl);
@@ -1411,7 +1481,7 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
         // Initialize m_external only when exist any external travel for the current layer.
         // Merge start and end points to its bbox if they are not in it.
         if (m_external.boundaries.empty() || !(m_external.bbox.contains(startf) && m_external.bbox.contains(endf)))
-            init_boundary(&m_external, Polygons(outlines_of(*gcodegen.layer())->external), {start, end});
+            init_boundary(&m_external, *gcodegen.layer(), Polygons(outlines_of(*gcodegen.layer())->external), {start, end});
         
         // Trim the travel line by the bounding box.
         if (!m_external.boundaries.empty()) 

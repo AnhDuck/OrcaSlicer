@@ -105,6 +105,7 @@
 
 #include "SVG.hpp"
 
+#include <tbb/concurrent_queue.h>
 #include <tbb/parallel_for.h>
 #include <vector>
 #include "calib.hpp"
@@ -4519,11 +4520,11 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
 
     // Collect custom seam data from all objects.
     std::function<void(void)> throw_if_canceled_func = [&print]() { print.throw_if_canceled(); };
-    m_seam_placer.init(print, throw_if_canceled_func);
+    m_seam_placer->init(print, throw_if_canceled_func);
     // Precise Seam: init() only prepares its warning; issue it here, inside the active export step.
-    if (!m_seam_placer.precise_seam_warning().empty())
+    if (!m_seam_placer->precise_seam_warning().empty())
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
-                                      m_seam_placer.precise_seam_warning(),
+                                      m_seam_placer->precise_seam_warning(),
                                       PrintStateBase::SlicingPreciseSeamWarning);
 
     // BBS: get path for change filament
@@ -5097,7 +5098,7 @@ size_t GCode::get_filament_config_index(int filament_id) const
 {
     if (m_print)
         return m_filament_index_cache.get(filament_id, m_cur_layer_idx, m_print->config_index_generation(),
-                                          [&] { return m_print->get_filament_config_indx(filament_id, m_cur_layer_idx); });
+                                          [&] { return m_print->get_filament_config_indx(filament_id, m_cur_layer_idx, !m_looks_ahead); });
     // Orca: without a Print the filament-indexed arrays are unexpanded, so the
     // filament id itself is the only meaningful column.
     return filament_id;
@@ -5113,7 +5114,7 @@ size_t GCode::get_nozzle_config_index(int filament_id) const
 {
     if (m_print)
         return m_nozzle_index_cache.get(filament_id, m_cur_layer_idx, m_print->config_index_generation(),
-                                        [&] { return m_print->get_nozzle_config_index(filament_id, m_cur_layer_idx); });
+                                        [&] { return m_print->get_nozzle_config_index(filament_id, m_cur_layer_idx, !m_looks_ahead); });
     // Orca: same reasoning; degenerate to the filament's extruder column.
     return get_extruder_id(filament_id);
 }
@@ -5124,8 +5125,123 @@ struct PrecomputedLayer
     size_t                                                 index{size_t(-1)}; // size_t(-1) for the empty layer after the last
     std::vector<PrecomputedOverhangLayer>                  overhang_layers;
     std::vector<AvoidCrossingPerimeters::LayerOutlinesPtr> travel_outlines;
+    std::shared_ptr<void>                                  answers; // GCode::LayerAnswers, null for none
 };
 } // namespace
+
+void GCode::set_layer_answers(LayerAnswers *answers, bool record)
+{
+    m_avoid_crossing_perimeters.set_answers(answers ? &answers->travels : nullptr, record);
+    m_extrusion_quality_estimator.set_answers(answers ? &answers->overhangs : nullptr, record);
+    m_retract_when_crossing_perimeters.set_answers(answers ? &answers->inside_infill : nullptr, record);
+}
+
+bool GCode::can_look_ahead(const Print &print, const ToolOrdering &tool_ordering) const
+{
+    // Copies do not follow the spiral vase, a belt's writer, nor what calibrations change from layer to layer.
+    return !m_config.belt_printer.value && !m_spiral_vase && !m_writer.has_first_layer_point_test() &&
+        print.calib_mode() == CalibMode::Calib_None && m_writer.filament() != nullptr &&
+        std::all_of(tool_ordering.begin(), tool_ordering.end(), [](const LayerTools &layer_tools) { return layer_tools.mixed_sub_layer_groups.empty(); });
+}
+
+std::unique_ptr<GCode> GCode::copy_for_lookahead() const
+{
+    auto out = std::make_unique<GCode>();
+    out->m_looks_ahead = true;
+    out->m_leaves_wipe_tower_out             = m_leaves_wipe_tower_out || m_wipe_tower;
+    // Only read while the layers are generated.
+    out->m_seam_placer                       = m_seam_placer;
+    out->m_print                             = m_print;
+    out->m_curr_print                        = m_curr_print;
+    out->m_writer.look_ahead_from(m_writer);
+    out->m_config                            = m_config;
+    out->m_calib_config                      = m_calib_config;
+    out->m_origin                            = m_origin;
+    out->m_scaled_resolution                 = m_scaled_resolution;
+    out->m_objsWithBrim                      = m_objsWithBrim;
+    out->m_ooze_prevention                   = m_ooze_prevention;
+    out->m_wipe                              = m_wipe;
+    out->m_exclusion_volume_travel_avoidance = m_exclusion_volume_travel_avoidance;
+    out->m_avoid_crossing_perimeters.use_external_mp(m_avoid_crossing_perimeters.used_external_mp());
+    if (m_avoid_crossing_perimeters.used_external_mp_once())
+        out->m_avoid_crossing_perimeters.use_external_mp_once();
+    if (!m_avoid_crossing_perimeters.disabled_once())
+        out->m_avoid_crossing_perimeters.reset_once_modifiers();
+    out->m_enable_loop_clipping              = m_enable_loop_clipping;
+    out->m_resonance_avoidance               = m_resonance_avoidance;
+    out->m_enable_cooling_markers            = m_enable_cooling_markers;
+    out->m_enable_exclude_object             = m_enable_exclude_object;
+    out->m_label_objects_ids                 = m_label_objects_ids;
+    out->m_is_role_based_fan_on              = m_is_role_based_fan_on;
+    out->m_role_based_fan_marker_layer       = m_role_based_fan_marker_layer;
+    out->m_enable_extrusion_role_markers     = m_enable_extrusion_role_markers;
+    out->m_last_processor_extrusion_role     = m_last_processor_extrusion_role;
+    out->m_last_extrusion_role               = m_last_extrusion_role;
+    out->m_last_notgapfill_extrusion_role    = m_last_notgapfill_extrusion_role;
+    out->m_layer_count                       = m_layer_count;
+    out->m_layer_index                       = m_layer_index;
+    out->m_last_layer_z                      = m_last_layer_z;
+    out->m_max_layer_z                       = m_max_layer_z;
+    out->m_last_pos                          = m_last_pos;
+    out->m_last_pos_defined                  = m_last_pos_defined;
+    out->m_imex_parallel_mode                = m_imex_parallel_mode;
+    out->m_imex_head_filament_map            = m_imex_head_filament_map;
+    out->m_skirt_group_done                  = m_skirt_group_done;
+    out->m_brim_done                         = m_brim_done;
+    out->m_second_layer_things_done          = m_second_layer_things_done;
+    out->m_last_obj_copy                     = m_last_obj_copy;
+    out->m_printed_objects                   = m_printed_objects;
+    out->m_nominal_z                         = m_nominal_z;
+    out->m_need_change_layer_lift_z          = m_need_change_layer_lift_z;
+    out->m_start_gcode_filament              = m_start_gcode_filament;
+    out->m_cur_layer_idx                     = m_cur_layer_idx;
+    out->m_initial_layer_extruders           = m_initial_layer_extruders;
+    return out;
+}
+
+class GCode::Lookahead
+{
+public:
+    // Null if the print rules looking ahead out.
+    static std::shared_ptr<Lookahead> make(const GCode &generator, const Print &print, const ToolOrdering &tool_ordering)
+    {
+        return generator.can_look_ahead(print, tool_ordering) ? std::make_shared<Lookahead>(generator) : nullptr;
+    }
+
+    explicit Lookahead(const GCode &generator) : m_source(generator.copy_for_lookahead()) {}
+
+    // Runs `process(copy)` for the given layer and returns the answers it left behind, or none if it failed: the
+    // generator will meet the same failure and report it.
+    template<class Process> std::shared_ptr<void> run(PrecomputedLayer &layer, coordf_t previous_print_z, Process process)
+    {
+        std::unique_ptr<GCode> copy;
+        if (!m_idle.try_pop(copy))
+            copy = m_source->copy_for_lookahead();
+        auto answers = std::make_shared<LayerAnswers>();
+        try {
+            copy->m_layer_index  = m_source->m_layer_index + int(layer.index);
+            copy->m_last_layer_z = layer.index == 0 ? m_source->m_last_layer_z : float(previous_print_z);
+            // Of the layers before, which other copies may have done.
+            copy->m_skirt_group_done = m_source->m_skirt_group_done;
+            copy->m_extrusion_quality_estimator.set_precomputed_layers(std::move(layer.overhang_layers));
+            copy->m_avoid_crossing_perimeters.set_precomputed_layers(std::vector<AvoidCrossingPerimeters::LayerOutlinesPtr>(layer.travel_outlines));
+            copy->set_layer_answers(answers.get(), true);
+            process(*copy);
+        } catch (...) {
+            answers.reset();
+        }
+        layer.overhang_layers = copy->m_extrusion_quality_estimator.take_precomputed_layers();
+        copy->m_avoid_crossing_perimeters.set_precomputed_layers({});
+        copy->set_layer_answers(nullptr, false);
+        if (answers)
+            m_idle.push(std::move(copy));
+        return answers;
+    }
+
+private:
+    const std::unique_ptr<const GCode>           m_source;
+    tbb::concurrent_queue<std::unique_ptr<GCode>> m_idle;
+};
 
 // Whether process_layer() prepares the overhang estimator for `layer`. Any filament may print the layer, and
 // process_layer() prepares it before the layer's tool changes, so a region's overhang speed counts if it is enabled for
@@ -5166,8 +5282,8 @@ static std::vector<AvoidCrossingPerimeters::LayerOutlinesPtr> precompute_travel_
 }
 
 // Hands out the index of each layer to process_layers(), then computes the layers' overhang and travel data in parallel.
-template<typename LayersAt>
-static auto precomputed_layers_source(size_t &next_index, size_t layer_count, bool nop_layer, bool overhang_fan, bool travel_outlines, LayersAt layers_at)
+template<typename LayersAt, typename LookAhead>
+static auto precomputed_layers_source(size_t &next_index, size_t layer_count, bool nop_layer, bool overhang_fan, bool travel_outlines, LayersAt layers_at, LookAhead look_ahead)
 {
     return tbb::make_filter<void, PrecomputedLayer>(slic3r_tbb_filtermode::serial_in_order,
                [&next_index, layer_count, nop_layer](tbb::flow_control &fc) -> PrecomputedLayer {
@@ -5181,11 +5297,12 @@ static auto precomputed_layers_source(size_t &next_index, size_t layer_count, bo
                    return {};
                }) &
            tbb::make_filter<PrecomputedLayer, PrecomputedLayer>(slic3r_tbb_filtermode::parallel,
-               [layers_at, overhang_fan, travel_outlines](PrecomputedLayer layer) -> PrecomputedLayer {
+               [layers_at, overhang_fan, travel_outlines, look_ahead](PrecomputedLayer layer) -> PrecomputedLayer {
                    if (layer.index != size_t(-1)) {
                        layer.overhang_layers = precompute_overhang_layers(layers_at(layer.index), overhang_fan);
                        if (travel_outlines)
                            layer.travel_outlines = precompute_travel_outlines(layers_at(layer.index));
+                       look_ahead(layer);
                    }
                    return layer;
                });
@@ -5211,7 +5328,15 @@ void GCode::process_layers(
     size_t layer_to_print_idx = 0;
     const auto source = precomputed_layers_source(layer_to_print_idx, layers_to_print.size(), m_pressure_equalizer != nullptr,
         overhang_fan_enabled(print.config(), m_enable_cooling_markers), print.config().reduce_crossing_wall,
-        [&layers_to_print](size_t index) -> const std::vector<LayerToPrint> & { return layers_to_print[index].second; });
+        [&layers_to_print](size_t index) -> const std::vector<LayerToPrint> & { return layers_to_print[index].second; },
+        [&, lookahead = Lookahead::make(*this, print, tool_ordering)](PrecomputedLayer &layer) {
+            if (lookahead)
+                layer.answers = lookahead->run(layer, layer.index == 0 ? 0. : layers_to_print[layer.index - 1].first, [&](GCode &generator) {
+                    const auto &[print_z, layers] = layers_to_print[layer.index];
+                    generator.process_layer(print, layers, tool_ordering.tools_for_layer(print_z), layer.index + 1 == layers_to_print.size(),
+                                            &print_object_instances_ordering, tool_ordering.get_most_used_extruder(), size_t(-1));
+                });
+        });
     const auto generator = tbb::make_filter<PrecomputedLayer, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [this, &print, &tool_ordering, &print_object_instances_ordering, &layers_to_print](PrecomputedLayer precomputed) -> LayerResult {
             if (precomputed.index == size_t(-1))
@@ -5231,6 +5356,8 @@ void GCode::process_layers(
             print.throw_if_canceled();
             m_extrusion_quality_estimator.set_precomputed_layers(std::move(precomputed.overhang_layers));
             m_avoid_crossing_perimeters.set_precomputed_layers(std::move(precomputed.travel_outlines));
+            this->set_layer_answers(static_cast<LayerAnswers *>(precomputed.answers.get()), false);
+            const ScopeGuard drop_answers([this] { this->set_layer_answers(nullptr, false); });
             return this->process_layer(print, layer.second, layer_tools, &layer == &layers_to_print.back(), &print_object_instances_ordering, tool_ordering.get_most_used_extruder(), size_t(-1));
         });
     if (m_spiral_vase) {
@@ -5318,7 +5445,15 @@ void GCode::process_layers(
     size_t layer_to_print_idx = 0;
     const auto source = precomputed_layers_source(layer_to_print_idx, layers_to_print.size(), m_pressure_equalizer != nullptr,
         overhang_fan_enabled(print.config(), m_enable_cooling_markers), print.config().reduce_crossing_wall,
-        [&layers_to_print](size_t index) { return std::vector<LayerToPrint>{layers_to_print[index]}; });
+        [&layers_to_print](size_t index) { return std::vector<LayerToPrint>{layers_to_print[index]}; },
+        [&, lookahead = Lookahead::make(*this, print, tool_ordering)](PrecomputedLayer &layer) {
+            if (lookahead)
+                layer.answers = lookahead->run(layer, layer.index == 0 ? 0. : layers_to_print[layer.index - 1].print_z(), [&](GCode &generator) {
+                    const LayerToPrint &to_print = layers_to_print[layer.index];
+                    generator.process_layer(print, { to_print }, tool_ordering.tools_for_layer(to_print.print_z()), layer.index + 1 == layers_to_print.size(),
+                                            nullptr, tool_ordering.get_most_used_extruder(), single_object_idx, prime_extruder);
+                });
+        });
     const auto generator = tbb::make_filter<PrecomputedLayer, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [this, &print, &tool_ordering, &layers_to_print, single_object_idx, prime_extruder](PrecomputedLayer precomputed) -> LayerResult {
             if (precomputed.index == size_t(-1))
@@ -5330,6 +5465,8 @@ void GCode::process_layers(
             print.throw_if_canceled();
             m_extrusion_quality_estimator.set_precomputed_layers(std::move(precomputed.overhang_layers));
             m_avoid_crossing_perimeters.set_precomputed_layers(std::move(precomputed.travel_outlines));
+            this->set_layer_answers(static_cast<LayerAnswers *>(precomputed.answers.get()), false);
+            const ScopeGuard drop_answers([this] { this->set_layer_answers(nullptr, false); });
             return this->process_layer(print, { std::move(layer) }, tool_ordering.tools_for_layer(layer.print_z()), &layer == &layers_to_print.back(), nullptr, tool_ordering.get_most_used_extruder(), single_object_idx, prime_extruder);
         });
     if (m_spiral_vase) {
@@ -5399,6 +5536,8 @@ void GCode::process_layers(
 
 std::string GCode::placeholder_parser_process(const std::string &name, const std::string &templ, unsigned int current_filament_id, const DynamicConfig *config_override)
 {
+    if (m_looks_ahead)
+        return {};
     // Orca: Added CMake config option since debug is rarely used in current workflow.
     // Also changed from throwing error immediately to storing messages till slicing is completed
     // to raise all errors at the same time.
@@ -6761,7 +6900,8 @@ LayerResult GCode::process_layer(
     // smooth timelapse, and whenever the toggle is unset. When false every downstream hook (compute,
     // _extrude inline photo, process_layer case gates, template ternary) is inert, so the whole shipping
     // fleet that does not set farthest_point_timelapse is byte-identical to the pre-existing behavior.
-    m_farthest_point_timelapse.enabled = m_config.farthest_point_timelapse.value
+    // A photo in passing moves nothing, so a generator that looks ahead leaves it out.
+    m_farthest_point_timelapse.enabled = !m_looks_ahead && m_config.farthest_point_timelapse.value
         && m_config.timelapse_type.value == TimelapseType::tlTraditional
         && printer_structure != PrinterStructure::psI3;
     m_farthest_point_timelapse.most_used_extruder = most_used_extruder;
@@ -7628,7 +7768,7 @@ LayerResult GCode::process_layer(
         gcode += std::move(gcode_toolchange);
 
         // let analyzer tag generator aware of a role type change
-        if (layer_tools.has_wipe_tower && m_wipe_tower)
+        if (layer_tools.has_wipe_tower && (m_wipe_tower || m_leaves_wipe_tower_out))
             m_last_processor_extrusion_role = erWipeTower;
 
         // Belt printers: now that this pass's tool is selected, lay down any ordinary-layer
@@ -8601,7 +8741,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
     float seam_overhang = std::numeric_limits<float>::lowest();
     if (!m_config.spiral_mode && description == "perimeter") {
         assert(m_layer != nullptr);
-        m_seam_placer.place_seam(m_layer, loop, last_pos, seam_overhang);
+        m_seam_placer->place_seam(m_layer, loop, last_pos, seam_overhang);
     } else
         loop.split_at(last_pos, false);
 
@@ -9841,6 +9981,16 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
             }
     }
 
+    if (m_looks_ahead) {
+        // Nothing past this point looks anything up. Leave the state that the next travel depends on.
+        m_last_extrusion_role           = path.role();
+        m_last_processor_extrusion_role = path.role();
+        if (path.role() != ExtrusionRole::erGapFill)
+            m_last_notgapfill_extrusion_role = path.role();
+        this->set_last_pos(path.last_point());
+        return gcode;
+    }
+
     double F = speed * 60;  // convert mm/sec to mm/min
     
     // Orca: Dynamic PA
@@ -10977,7 +11127,7 @@ void GCode::update_layer_related_config(int layer_id){
 
 void GCode::update_placeholder_parser_with_variant_params()
 {
-    if (!m_print)
+    if (!m_print || m_looks_ahead)
         return;
 
     size_t num_filaments = m_config.filament_type.values.size();
@@ -11049,6 +11199,15 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
     int new_extruder_id = get_extruder_id(new_filament_id);
     if (!m_writer.need_toolchange(new_filament_id))
         return "";
+
+    if (m_looks_ahead) {
+        // The change itself ends with a travel from elsewhere, which cannot be foreseen. What follows can.
+        m_writer.toolchange(new_filament_id, -1);
+        if (Extruder *filament = m_writer.filament())
+            filament->set_config_index((int) get_filament_config_index((int) filament->id()));
+        m_wipe.reset_path();
+        return "";
+    }
 
     const std::optional<ToolchangePositionState> position_before_toolchange =
         this->capture_toolchange_position();

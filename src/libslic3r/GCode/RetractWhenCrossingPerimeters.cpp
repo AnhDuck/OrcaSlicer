@@ -7,6 +7,7 @@
 #include <vector>
 #include "libslic3r/AABBTreeIndirect.hpp"
 #include <cstddef>
+#include <boost/container_hash/hash.hpp>
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/libslic3r.h"
@@ -72,7 +73,30 @@ static Polygon clip_polygon_with_bbox(const Points &src, const std::vector<Bound
     return out;
 }
 
+size_t RetractWhenCrossingPerimeters::QuestionHash::operator()(const Question &q) const noexcept
+{
+    size_t seed = q.second.size();
+    for (const Point &p : q.second) {
+        boost::hash_combine(seed, p.x());
+        boost::hash_combine(seed, p.y());
+    }
+    return seed;
+}
+
 bool RetractWhenCrossingPerimeters::travel_inside_internal_regions(const Layer &layer, const Polyline &travel)
+{
+    if (m_answers == nullptr)
+        return this->test_travel(layer, travel);
+    Question question{ &layer, travel.points };
+    if (auto it = m_answers->find(question); it != m_answers->end())
+        return it->second;
+    const bool inside = this->test_travel(layer, travel);
+    if (m_record)
+        m_answers->emplace(std::move(question), inside);
+    return inside;
+}
+
+bool RetractWhenCrossingPerimeters::test_travel(const Layer &layer, const Polyline &travel)
 {
     if (m_layer != &layer) {
         // Update cache.
