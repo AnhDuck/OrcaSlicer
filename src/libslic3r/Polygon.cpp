@@ -737,32 +737,16 @@ bool overlaps(const Polygons& polys1, const Polygons& polys2)
 // Clipper1's PointInPolygon(): 1 inside, 0 outside, -1 on the boundary.
 static int point_in_polygon(const Point &pt, const Points &path)
 {
-    int result = 0;
-    size_t cnt = path.size();
-    if (cnt < 3) return 0;
-    Point ip = path[0];
-    for (size_t i = 1; i <= cnt; ++i) {
-        Point ipNext = (i == cnt ? path[0] : path[i]);
-        if (ipNext.y() == pt.y() && ((ipNext.x() == pt.x()) || (ip.y() == pt.y() && ((ipNext.x() > pt.x()) == (ip.x() < pt.x())))))
+    if (path.size() < 3)
+        return 0;
+    bool         inside = false;
+    const Point *from   = &path.back();
+    for (const Point &to : path) {
+        if (! point_in_polygon_edge(pt, *from, to, inside))
             return -1;
-        if ((ip.y() < pt.y()) != (ipNext.y() < pt.y())) {
-            if (ip.x() >= pt.x()) {
-                if (ipNext.x() > pt.x())
-                    result = 1 - result;
-                else {
-                    int64_t d = int64_t(ip.x() - pt.x()) * int64_t(ipNext.y() - pt.y()) - int64_t(ipNext.x() - pt.x()) * int64_t(ip.y() - pt.y());
-                    if (! d) return -1;
-                    if ((d > 0) == (ipNext.y() > ip.y())) result = 1 - result;
-                }
-            } else if (ipNext.x() > pt.x()) {
-                int64_t d = int64_t(ip.x() - pt.x()) * int64_t(ipNext.y() - pt.y()) - int64_t(ipNext.x() - pt.x()) * int64_t(ip.y() - pt.y());
-                if (! d) return -1;
-                if ((d > 0) == (ipNext.y() > ip.y())) result = 1 - result;
-            }
-        }
-        ip = ipNext;
+        from = &to;
     }
-    return result;
+    return inside ? 1 : 0;
 }
 
 bool contains(const Polygon &polygon, const Point &p, bool border_result)

@@ -6,6 +6,7 @@
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/BoundingBox.hpp"
+#include <memory>
 #include <vector>
 #include "libslic3r/MultiMaterialSegmentation.hpp"
 
@@ -27,6 +28,29 @@ public:
     void        disable_once()          { m_disabled_once = true; }
     bool        disabled_once() const   { return m_disabled_once; }
     void        reset_once_modifiers()  { m_use_external_mp_once = false; m_disabled_once = false; }
+
+    // What planning travels on a layer needs of its outlines. It depends on nothing but the sliced layers, so it can be
+    // computed ahead of the generator, on any thread.
+    struct LayerOutlines {
+        const Layer             *layer { nullptr };
+        // Lslices offseted by half an external perimeter width. Used for detection if line or polyline is inside of any polygon.
+        ExPolygons               lslices_offset;
+        std::vector<BoundingBox> lslices_offset_bboxes;
+        // Used for detection of line or polyline is inside of any polygon. It points into lslices_offset.
+        EdgeGrid::Grid           grid_lslice;
+        // The boundaries that travels inside and outside the object follow.
+        Polygons                 internal;
+        Polygons                 external;
+
+        LayerOutlines() = default;
+        explicit LayerOutlines(const Layer &layer);
+        LayerOutlines(const LayerOutlines &) = delete;
+        LayerOutlines &operator=(const LayerOutlines &) = delete;
+    };
+    using LayerOutlinesPtr = std::shared_ptr<const LayerOutlines>;
+
+    // The outlines of the layers about to be printed. Those of any other layer are computed when they are needed.
+    void        set_precomputed_layers(std::vector<LayerOutlinesPtr> &&layers) { m_precomputed_layers = std::move(layers); }
 
     void        init_layer(const Layer &layer);
 
@@ -63,11 +87,11 @@ private:
     // we enable it by default for the first travel move in print
     bool           m_disabled_once { true };
 
-    // Lslices offseted by half an external perimeter width. Used for detection if line or polyline is inside of any polygon.
-    ExPolygons               m_lslices_offset;
-    std::vector<BoundingBox> m_lslices_offset_bboxes;
-    // Used for detection of line or polyline is inside of any polygon.
-    EdgeGrid::Grid m_grid_lslice;
+    LayerOutlinesPtr outlines_of(const Layer &layer) const;
+
+    std::vector<LayerOutlinesPtr> m_precomputed_layers;
+    // Of the layer that init_layer() was last called for.
+    LayerOutlinesPtr m_outlines { std::make_shared<const LayerOutlines>() };
     // Store all needed data for travels inside object
     Boundary m_internal;
     // Store all needed data for travels outside object
