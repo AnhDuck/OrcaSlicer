@@ -1,0 +1,87 @@
+# Builds a portable Windows x64 package of this fork's fast-slicing branches.
+name: Fast slicing build
+
+on:
+  push:
+    branches: ['fast-slicing', 'fast-slicing-*']
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-slicing-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~4.3.0"
+      - uses: microsoft/setup-msbuild@v3
+      - name: Restore dependencies
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: deps/build/OrcaSlicer_dep
+          key: fast-deps-win-x64-clang-${{ hashFiles('deps/**') }}
+      - name: Build dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command perl -ErrorAction SilentlyContinue)) { choco install strawberryperl -y }
+          .\build_win.bat -d --arch x64 --deps-dir "$env:GITHUB_WORKSPACE/deps/build".Replace('\','/') -l -x
+          exit $LASTEXITCODE
+      - name: Save dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: deps/build/OrcaSlicer_dep
+          key: fast-deps-win-x64-clang-${{ hashFiles('deps/**') }}
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: fast-ccache-${{ github.run_id }}
+          restore-keys: fast-ccache-
+      - name: Build slicer
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ccache -ErrorAction SilentlyContinue)) { choco install ccache -y }
+          .\build_win.bat -s -i --arch x64 --build-dir build --deps-dir "$env:GITHUB_WORKSPACE/deps/build".Replace('\','/') -l -x --cache ccache
+          $code = $LASTEXITCODE
+          ccache -s
+          exit $code
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: fast-ccache-${{ github.run_id }}
+      - name: Collect debug symbols
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory pdb | Out-Null
+          Get-ChildItem build/src -Recurse -Include OrcaSlicer.pdb,orca-slicer.pdb,OrcaSlicer.map | Copy-Item -Destination pdb
+          Get-ChildItem pdb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OrcaSlicer-fast-win-x64
+          path: build/OrcaSlicer
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OrcaSlicer-fast-pdb
+          path: pdb
+          retention-days: 14
+          if-no-files-found: warn
