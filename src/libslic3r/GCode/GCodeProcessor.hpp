@@ -1256,6 +1256,18 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // For a support, the object instance only.
         using MassLocator = std::function<MassLocation(const Vec3d &point, bool support)>;
 
+        // An extrusion to weigh, in the frame of the stored moves with the bead's center half its height below the nozzle.
+        struct Deposit
+        {
+            ExtrusionRole role;
+            float         volume;
+            float         height;
+            double        mass;
+            size_t        layer;
+            Vec3d         start;
+            Vec3d         end;
+        };
+
     private:
         CommandProcessor m_command_processor;
         GCodeReader m_parser;
@@ -1293,6 +1305,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         SkipType m_skippable_type{SkipType::stNone};
         int m_object_label_id{-1};
         MassLocator m_mass_locator;
+        // Where process_buffer_deferring_deposits() leaves the deposits, null to weigh them at once.
+        std::vector<Deposit> *m_deferred_deposits{ nullptr };
         float m_print_z{0.0f};
         std::vector<float> m_remaining_volume;
         ExtruderTemps m_filament_nozzle_temp;
@@ -1510,6 +1524,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             m_result.moves.emplace_back(GCodeProcessorResult::MoveVertex());
         }
         void process_buffer(const std::string& buffer);
+        // The same, but leaves the extrusions to add_deposits(), which may run on another thread next to a later call.
+        std::vector<Deposit> process_buffer_deferring_deposits(const std::string &buffer);
+        void add_deposits(const std::vector<Deposit> &deposits);
+        // Makes room for the moves of the whole print once `progress` of it, 0 to 1, has been processed.
+        void reserve_moves(double progress);
         void finalize(bool post_process);
 
         double get_time(PrintEstimatedStatistics::ETimeMode mode) const;
@@ -1741,6 +1760,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         //BBS: different path_type is only used for arc move
         void store_move_vertex(EMoveType type, EMovePathType path_type = EMovePathType::Noop_move, bool internal_only = false);
         void add_object_mass(int filament_id, float volume);
+        void add_deposit(const Deposit &deposit);
         void finalize_object_masses();
 
         void set_extrusion_role(ExtrusionRole role);

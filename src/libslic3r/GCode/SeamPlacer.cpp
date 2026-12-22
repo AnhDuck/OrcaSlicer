@@ -2473,7 +2473,7 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
 }
 
 void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
-                            const Point &last_pos, float& overhang) const {
+                            const Point &last_pos, float& overhang, NearestSeams *nearest_seams, bool add_missing) const {
   using namespace SeamPlacerImpl;
   const PrintObject *po = layer->object();
   // Must not be called with supprot layer.
@@ -2483,7 +2483,7 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
   const size_t layer_index = layer->id() - po->slicing_parameters().raft_layers();
   const double unscaled_z = layer->slice_z;
 
-  auto get_next_loop_point = [loop](ExtrusionLoop::ClosestPathPoint current) {
+  auto get_next_loop_point = [&loop](ExtrusionLoop::ClosestPathPoint current) {
     current.segment_idx += 1;
     if (current.segment_idx >= loop.paths[current.path_idx].polyline.points.size()) {
       current.path_idx = next_idx_modulo(current.path_idx, loop.paths.size());
@@ -2526,11 +2526,18 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
     seam_position = perimeter.final_seam_position;
     seam_index = perimeter.seam_index;
   } else {
-    seam_index =
-        po->config().seam_position == spNearest ?
-                                                pick_nearest_seam_point_index(layer_perimeters.points, perimeter.start_index,
-                                                                              unscaled<float>(last_pos)) :
-                                                perimeter.seam_index;
+    if (po->config().seam_position == spNearest) {
+      const Vec2f position = unscaled<float>(last_pos);
+      const NearestSeams::key_type key{ &layer_perimeters.points[perimeter.start_index], position.x(), position.y() };
+      if (const auto it = nearest_seams ? nearest_seams->find(key) : NearestSeams::iterator(); nearest_seams && it != nearest_seams->end())
+        seam_index = it->second;
+      else {
+        seam_index = pick_nearest_seam_point_index(layer_perimeters.points, perimeter.start_index, position);
+        if (nearest_seams && add_missing)
+          nearest_seams->emplace(key, seam_index);
+      }
+    } else
+      seam_index = perimeter.seam_index;
     seam_position = layer_perimeters.points[seam_index].position;
   }
 

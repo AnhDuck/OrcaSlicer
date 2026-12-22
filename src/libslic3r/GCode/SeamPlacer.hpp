@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <functional>
+#include <map>
+#include <tuple>
 #include <limits>
 #include <optional>
 #include <unordered_map>
@@ -168,7 +170,12 @@ public:
   // change the Print: the caller issues the warning where a print step is active (G-code export).
   const std::string &precise_seam_warning() const { return m_precise_seam_warning; }
 
-  void place_seam(const Layer *layer, ExtrusionLoop &loop, const Point &last_pos, float& overhang) const;
+  // The nearest seam of a perimeter, by the perimeter's first candidate and the nozzle's position.
+  using NearestSeams = std::map<std::tuple<const SeamPlacerImpl::SeamCandidate*, float, float>, size_t>;
+
+  // Looks the nearest seam up in `nearest_seams` if given, and adds it when missing if `add_missing`.
+  void place_seam(const Layer *layer, ExtrusionLoop &loop, const Point &last_pos, float& overhang,
+                  NearestSeams *nearest_seams = nullptr, bool add_missing = false) const;
 private:
   std::string m_precise_seam_warning;
 
