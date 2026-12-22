@@ -589,7 +589,8 @@ private:
     // step left it pending.
     void generate_belt_brim();
     void estimate_curled_extrusions();
-    void simplify_extrusion_path();
+    // The layers of all objects are simplified side by side.
+    static void simplify_extrusion_paths(const std::vector<PrintObject*> &objects);
 
     /**
      * @brief Determines the unprintable filaments for each extruder based on its printable area.

@@ -629,10 +629,20 @@ std::string PresetBundle::find_preset_vendor(const std::string &preset_name, Pre
 
     // A vendor is named by its profile or, where the build ships preset caches
     // instead of the raw profile JSONs, by its cache alone.
-    for (const std::string& vendor_name : vendor_names_in(system_dir)) {
+    const std::set<std::string> names = vendor_names_in(system_dir);
+    const std::vector<std::string> vendor_names(names.begin(), names.end());
+    enum class InCache : char { NotCached, No, Yes };
+    std::vector<InCache> in_cache(vendor_names.size(), InCache::NotCached);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, vendor_names.size(), 1), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t i = range.begin(); i < range.end(); ++ i)
+            if (const std::string &name = vendor_names[i]; ! fs::exists(system_dir / (name + ".json")))
+                in_cache[i] = VendorCacheFile::carries_preset((system_dir / (name + ".opc")).string(), name, type, preset_name) ? InCache::Yes : InCache::No;
+    });
+    for (size_t i = 0; i < vendor_names.size(); ++ i) {
+        const std::string &vendor_name = vendor_names[i];
         const fs::path vendor_json = system_dir / (vendor_name + ".json");
-        if (! fs::exists(vendor_json)) {
-            if (VendorCacheFile::carries_preset((system_dir / (vendor_name + ".opc")).string(), vendor_name, type, preset_name)) {
+        if (in_cache[i] != InCache::NotCached) {
+            if (in_cache[i] == InCache::Yes) {
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Found preset " << preset_name
                                         << " in vendor cache " << vendor_name;
                 return vendor_name;

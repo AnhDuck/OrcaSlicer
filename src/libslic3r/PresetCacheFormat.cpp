@@ -432,8 +432,8 @@ void load_entries(cereal::BinaryInputArchive& ar,
     }
 }
 
-// Read a raw cache body: verify magic, size, CRC.
-bool read_cache_blob(const std::string& path, std::string& out_blob)
+// Read a raw cache body: verify magic, size, CRC. False too for a body that does not contain `needle`.
+bool read_cache_blob(const std::string& path, std::string& out_blob, std::string_view needle = {})
 {
     try {
         boost::nowide::ifstream ifs(path, std::ios::binary);
@@ -456,6 +456,8 @@ bool read_cache_blob(const std::string& path, std::string& out_blob)
         ifs.seekg(sizeof(fhdr), std::ios::beg);
         out_blob.assign(fhdr.data_size, '\0');
         if (!ifs.read(&out_blob[0], static_cast<std::streamsize>(fhdr.data_size)))
+            return false;
+        if (std::string_view(out_blob).find(needle) == std::string_view::npos)
             return false;
         boost::crc_32_type crc;
         crc.process_bytes(out_blob.data(), out_blob.size());
@@ -630,7 +632,8 @@ bool VendorCacheFile::carries_preset(const std::string& path, const std::string&
                                      Preset::Type type, const std::string& preset_name)
 {
     std::string blob;
-    if (! read_cache_blob(path, blob))
+    // Names are stored as they are, and most vendors do not mention the preset at all.
+    if (! read_cache_blob(path, blob, preset_name))
         return false;
     try {
         boost::iostreams::stream<boost::iostreams::array_source> body(blob.data(), blob.size());

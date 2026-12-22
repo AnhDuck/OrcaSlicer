@@ -4020,11 +4020,19 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         }
     }
     //BBS
+    auto simplifies = [&](PrintObject *obj) {
+        return use_cache ? re_slicing_objects.count(obj) != 0 : need_slicing_objects.count(obj) != 0;
+    };
+    // A hook runs on an object before the next one is simplified.
+    if (use_cache || !m_pipeline_plugin_active) {
+        std::vector<PrintObject*> objects;
+        std::copy_if(m_objects.begin(), m_objects.end(), std::back_inserter(objects), simplifies);
+        PrintObject::simplify_extrusion_paths(objects);
+    }
     for (PrintObject *obj : m_objects) {
-        if (((!use_cache)&&(need_slicing_objects.count(obj) != 0))
-            || (use_cache &&(re_slicing_objects.count(obj) != 0))){
+        if (simplifies(obj)) {
             const bool was_done = obj->is_step_done(posSimplifyPath);
-            obj->simplify_extrusion_path();
+            PrintObject::simplify_extrusion_paths({ obj });
             // Unlike every other seam (all inside the `if (!use_cache)` block above), this loop is
             // shared with the use_cache path (re_slicing_objects), so `!use_cache` must be checked
             // explicitly here to keep hooks from ever firing on cache-loaded (plugin-final) objects.

@@ -757,6 +757,45 @@ TEST_CASE("Overhang data computed for another layer is not used", "[ExtrusionPro
     check_identical(estimate_walls(precomputed, cage.object, *cage.layer), expected);
 }
 
+TEST_CASE("Walls estimated by a generator that looked ahead are looked up only for the same question", "[ExtrusionProcessor]")
+{
+    const SlicedCage cage;
+    const Layer     *one_below = cage.layer->lower_layer;
+    REQUIRE(one_below != nullptr);
+    REQUIRE(one_below->lower_layer != nullptr);
+
+    ExtrusionQualityEstimator plain;
+    plain.prepare_for_new_layer(cage.object, cage.layer);
+    const Walls expected = estimate_walls(plain, cage.object, *cage.layer);
+    ExtrusionQualityEstimator two_below;
+    two_below.prepare_for_new_layer(cage.object, one_below);
+    const Walls other = estimate_walls(two_below, cage.object, *cage.layer);
+    REQUIRE(any_difference(other, expected));
+
+    ExtrusionQualityEstimator::Answers answers;
+    ExtrusionQualityEstimator ahead;
+    ahead.set_answers(&answers, true);
+    ahead.prepare_for_new_layer(cage.object, cage.layer);
+    check_identical(estimate_walls(ahead, cage.object, *cage.layer), expected);
+    REQUIRE_FALSE(answers.empty());
+
+    // The same walls over the same layer are looked up, over another layer they are measured.
+    const size_t answered = answers.size();
+    ExtrusionQualityEstimator generator;
+    generator.set_answers(&answers, false);
+    generator.prepare_for_new_layer(cage.object, cage.layer);
+    check_identical(estimate_walls(generator, cage.object, *cage.layer), expected);
+    generator.prepare_for_new_layer(cage.object, one_below);
+    check_identical(estimate_walls(generator, cage.object, *cage.layer), other);
+    CHECK(answers.size() == answered);
+
+    // Proves that the answers are used.
+    for (auto &[question, points] : answers)
+        points.clear();
+    generator.prepare_for_new_layer(cage.object, cage.layer);
+    CHECK(any_difference(estimate_walls(generator, cage.object, *cage.layer), expected));
+}
+
 // The curled edges that slow a wall down come from the layer below it too, not from a layer prepared before.
 TEST_CASE("Walls are slowed for the curled edges of the layer below them whichever layer was prepared before", "[ExtrusionProcessor][Regression]")
 {

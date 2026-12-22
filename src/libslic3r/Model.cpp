@@ -3804,6 +3804,14 @@ bool ModelInstance::intersects_bed_exclude_region(const BedExcludeRegion &region
             continue;
 
         const Transform3d volume_matrix = instance_matrix * volume->get_matrix();
+        // A volume clear of the prism can neither cross nor enclose it.
+        const BoundingBoxf3 volume_box = volume->mesh().bounding_box().transformed(volume_matrix);
+        if (volume_box.min.z() > z_max + EPSILON || volume_box.max.z() < z_min - EPSILON ||
+            std::none_of(footprints.begin(), footprints.end(), [&volume_box](const ExclusionPrismFootprintTriangle &footprint) {
+                return volume_box.max.x() >= footprint.min.x() - EPSILON && volume_box.min.x() <= footprint.max.x() + EPSILON &&
+                       volume_box.max.y() >= footprint.min.y() - EPSILON && volume_box.min.y() <= footprint.max.y() + EPSILON;
+            }))
+            continue;
         bool volume_surface_intersects = false;
         for (const stl_triangle_vertex_indices &face : its.indices) {
             const Vec3d p0 = volume_matrix * its.vertices[face[0]].cast<double>();

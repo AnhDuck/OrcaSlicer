@@ -1055,60 +1055,44 @@ void PrintObject::estimate_curled_extrusions()
     }
 }
 
-void PrintObject::simplify_extrusion_path()
+void PrintObject::simplify_extrusion_paths(const std::vector<PrintObject*> &objects)
 {
-    if (this->set_started(posSimplifyPath)) {
-        m_print->set_status(75, L("Optimizing toolpath"));
-        BOOST_LOG_TRIVIAL(debug) << "Simplify extrusion path of object in parallel - start";
-        //BBS: infill and walls
-        tbb::parallel_for(
-            tbb::blocked_range<size_t>(0, m_layers.size()),
-            [this](const tbb::blocked_range<size_t>& range) {
-                for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
-                    m_print->throw_if_canceled();
-                    m_layers[layer_idx]->simplify_wall_extrusion_path();
-                }
+    auto simplify = [&objects](PrintObjectStep step, auto collect) {
+        std::vector<PrintObject*>                                started;
+        std::vector<std::pair<Print*, std::function<void()>>> tasks;
+        for (PrintObject *object : objects)
+            if (object->set_started(step)) {
+                object->m_print->set_status(75, L("Optimizing toolpath"));
+                started.emplace_back(object);
+                collect(*object, tasks);
             }
-        );
-        m_print->throw_if_canceled();
-        BOOST_LOG_TRIVIAL(debug) << "Simplify wall extrusion path of object in parallel - end";
-        this->set_done(posSimplifyPath);
-    }
-
-    if (this->set_started(posSimplifyInfill)) {
-        m_print->set_status(75, L("Optimizing toolpath"));
-        BOOST_LOG_TRIVIAL(debug) << "Simplify infill extrusion path of object in parallel - start";
-        //BBS: infills
-        tbb::parallel_for(
-            tbb::blocked_range<size_t>(0, m_layers.size()),
-            [this](const tbb::blocked_range<size_t>& range) {
-                for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++layer_idx) {
-                    m_print->throw_if_canceled();
-                    m_layers[layer_idx]->simplify_infill_extrusion_path();
-                }
+        BOOST_LOG_TRIVIAL(debug) << "Simplify extrusion paths of objects in parallel - start";
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, tasks.size(), 1), [&tasks](const tbb::blocked_range<size_t> &range) {
+            for (size_t i = range.begin(); i < range.end(); ++ i) {
+                tasks[i].first->throw_if_canceled();
+                tasks[i].second();
             }
-        );
-        m_print->throw_if_canceled();
-        BOOST_LOG_TRIVIAL(debug) << "Simplify infill extrusion path of object in parallel - end";
-        this->set_done(posSimplifyInfill);
-    }
-
-    if (this->set_started(posSimplifySupportPath)) {
-        m_print->set_status(75, L("Optimizing toolpath"));
-        BOOST_LOG_TRIVIAL(debug) << "Simplify extrusion path of support in parallel - start";
-        tbb::parallel_for(
-            tbb::blocked_range<size_t>(0, m_support_layers.size()),
-            [this](const tbb::blocked_range<size_t>& range) {
-                for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
-                    m_print->throw_if_canceled();
-                    m_support_layers[layer_idx]->simplify_support_extrusion_path();
-                }
-            }
-        );
-        m_print->throw_if_canceled();
-        BOOST_LOG_TRIVIAL(debug) << "Simplify extrusion path of support in parallel - end";
-        this->set_done(posSimplifySupportPath);
-    }
+        });
+        BOOST_LOG_TRIVIAL(debug) << "Simplify extrusion paths of objects in parallel - end";
+        for (PrintObject *object : started) {
+            object->m_print->throw_if_canceled();
+            object->set_done(step);
+        }
+    };
+    //BBS: infill and walls
+    simplify(posSimplifyPath, [](PrintObject &object, auto &tasks) {
+        for (Layer *layer : object.m_layers)
+            tasks.emplace_back(object.m_print, [layer] { layer->simplify_wall_extrusion_path(); });
+    });
+    //BBS: infills
+    simplify(posSimplifyInfill, [](PrintObject &object, auto &tasks) {
+        for (Layer *layer : object.m_layers)
+            tasks.emplace_back(object.m_print, [layer] { layer->simplify_infill_extrusion_path(); });
+    });
+    simplify(posSimplifySupportPath, [](PrintObject &object, auto &tasks) {
+        for (SupportLayer *layer : object.m_support_layers)
+            tasks.emplace_back(object.m_print, [layer] { layer->simplify_support_extrusion_path(); });
+    });
 }
 
 // Orca: Separated body of the island containing a point of a layer, else of the island outline nearest within 1 mm, or -1.
