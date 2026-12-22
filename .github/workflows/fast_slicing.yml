@@ -47,7 +47,8 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: deps/build/OrcaSlicer_dep
-          key: fast-deps-win-x64-clang-${{ hashFiles('deps/**') }}
+          # Hashing deps/ again here would walk the finished build tree and time out.
+          key: ${{ steps.deps.outputs.cache-primary-key }}
       - name: Restore compiler cache
         uses: actions/cache/restore@v6
         with:
