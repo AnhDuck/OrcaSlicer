@@ -3399,8 +3399,6 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             const ModelVolume &model_volume2 = *model_obj2->volumes[index];
             if (model_volume1.type() != model_volume2.type())
                 return false;
-            if (model_volume1.mesh_ptr() != model_volume2.mesh_ptr())
-                return false;
             if (!(model_volume1.get_transformation() == model_volume2.get_transformation()))
                 return false;
             has_extruder1 = model_volume1.config.has("extruder");
@@ -3417,6 +3415,11 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             if (!model_volume1.fuzzy_skin_facets.equals(model_volume2.fuzzy_skin_facets))
                 return false;
             if (model_volume1.config.get() != model_volume2.config.get())
+                return false;
+            // Copies loaded from a project hold meshes of their own.
+            if (model_volume1.mesh_ptr() != model_volume2.mesh_ptr()
+                && (model_volume1.mesh().its.indices != model_volume2.mesh().its.indices
+                    || model_volume1.mesh().its.vertices != model_volume2.mesh().its.vertices))
                 return false;
         }
         //if (!object1->config().equals(object2->config()))
@@ -3502,6 +3505,26 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 run_pipeline_hook(sstep, obj);
         };
 
+        // Runs a step for all objects at once, so that the few layers one object still waits for do not hold up the others.
+        // Objects made from one model object take turns, because they share what its volumes cache, and so do all objects
+        // while a plugin follows their steps.
+        std::vector<std::vector<PrintObject*>> objects_by_model;
+        for (PrintObject *obj : m_objects) {
+            auto it = m_pipeline_plugin_active && !objects_by_model.empty() ? objects_by_model.begin() :
+                std::find_if(objects_by_model.begin(), objects_by_model.end(),
+                             [obj](const std::vector<PrintObject*> &objects) { return objects.front()->model_object() == obj->model_object(); });
+            if (it == objects_by_model.end())
+                objects_by_model.push_back({ obj });
+            else
+                it->push_back(obj);
+        }
+        auto for_each_object = [&objects_by_model](auto run_step) {
+            tbb::parallel_for(size_t(0), objects_by_model.size(), [&objects_by_model, &run_step](size_t i) {
+                for (PrintObject *obj : objects_by_model[i])
+                    run_step(obj);
+            });
+        };
+
         // SlicingPipeline: dedicated slice loop so the Slice boundary is hookable before perimeters.
         for (PrintObject *obj : m_objects) {
             if (need_slicing_objects.count(obj) != 0) {
@@ -3523,7 +3546,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 if (obj->set_started(posSlice)) obj->set_done(posSlice);   // shared/duplicate — no hook
             }
         }
-        for (PrintObject *obj : m_objects) {
+        for_each_object([&need_slicing_objects, &hook_after](PrintObject *obj) {
             if (need_slicing_objects.count(obj) != 0) {
                 const bool was_done = obj->is_step_done(posPerimeters);
                 obj->make_perimeters();   // slice() inside is a no-op: posSlice already DONE
@@ -3531,8 +3554,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             } else {
                 if (obj->set_started(posPerimeters)) obj->set_done(posPerimeters);
             }
-        }
-        for (PrintObject *obj : m_objects) {
+        });
+        for_each_object([&need_slicing_objects, &hook_after](PrintObject *obj) {
             if (need_slicing_objects.count(obj) != 0) {
                 const bool was_done = obj->is_step_done(posEstimateCurledExtrusions);
                 obj->estimate_curled_extrusions();
@@ -3542,8 +3565,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 if (obj->set_started(posEstimateCurledExtrusions))
                     obj->set_done(posEstimateCurledExtrusions);
             }
-        }
-        for (PrintObject *obj : m_objects) {
+        });
+        for_each_object([&need_slicing_objects, &hook_after](PrintObject *obj) {
             if (need_slicing_objects.count(obj) != 0) {
                 // split prepare_infill (fill-surface prep) from infill (make_fills) so a
                 // plugin can mutate fill surfaces at the PrepareInfill seam and have make_fills
@@ -3563,8 +3586,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 if (obj->set_started(posInfill))
                     obj->set_done(posInfill);
             }
-        }
-        for (PrintObject *obj : m_objects) {
+        });
+        for_each_object([&need_slicing_objects, &hook_after](PrintObject *obj) {
             if (need_slicing_objects.count(obj) != 0) {
                 const bool was_done = obj->is_step_done(posIroning);
                 obj->ironing();
@@ -3574,7 +3597,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 if (obj->set_started(posIroning))
                     obj->set_done(posIroning);
             }
-        }
+        });
 
         // Z-Contouring
         for (PrintObject *obj : m_objects) {
