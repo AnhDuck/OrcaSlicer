@@ -9151,11 +9151,15 @@ void GCode::GCodeOutputStream::write(const char *what)
 {
     if (what != nullptr) {
         const char* gcode = what;
-        // writes string to file
-        fwrite(gcode, 1, ::strlen(gcode), this->f);
-        //FIXME don't allocate a string, maybe process a batch of lines?
-        m_processor.process_buffer(std::string(gcode));
+        this->write(std::string(gcode));
     }
+}
+
+void GCode::GCodeOutputStream::write(const std::string &what)
+{
+    // writes string to file, up to the first null character as process_buffer() does
+    fwrite(what.c_str(), 1, ::strlen(what.c_str()), this->f);
+    m_processor.process_buffer(what);
 }
 
 void GCode::GCodeOutputStream::writeln(const std::string &what)
