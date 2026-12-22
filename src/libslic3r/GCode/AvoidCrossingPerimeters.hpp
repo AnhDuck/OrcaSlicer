@@ -3,6 +3,7 @@
 
 #include "../ExPolygon.hpp"
 #include "../EdgeGrid.hpp"
+#include "../ConnectedBodies.hpp"
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/BoundingBox.hpp"
@@ -36,6 +37,8 @@ public:
         // Lslices offseted by half an external perimeter width. Used for detection if line or polyline is inside of any polygon.
         ExPolygons               lslices_offset;
         std::vector<BoundingBox> lslices_offset_bboxes;
+        // Tells whether an outline of lslices_offset holds a point. Only for the thread that plans the travels.
+        std::unique_ptr<IslandLocator> lslices_offset_locator { std::make_unique<IslandLocator>(lslices_offset, 0, false) };
         // Used for detection of line or polyline is inside of any polygon. It points into lslices_offset.
         EdgeGrid::Grid           grid_lslice;
         // The boundaries that travels inside and outside the object follow.

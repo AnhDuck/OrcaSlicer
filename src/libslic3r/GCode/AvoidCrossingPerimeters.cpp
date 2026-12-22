@@ -161,6 +161,27 @@ public:
         this->half_size  = 0.5 * this->direction.cwiseAbs();
     }
 
+    // Does the segment that stopped the last line stop this one as well? If it is certain, spares a walk through the grid.
+    bool blocked_as_before()
+    {
+        if (blocker_from == blocker_to || ! grid.bbox().contains(from) || ! grid.bbox().contains(to) || ! Geometry::segments_intersect(blocker_from, blocker_to, from, to))
+            return false;
+        // The walk would find the segment if both pass through the inside of the cell where they cross.
+        const Vec2d  segment = (blocker_to - blocker_from).cast<double>();
+        const Vec2d  offset  = (blocker_from - from).cast<double>();
+        const double denom   = cross2(direction, segment);
+        // Leave out lines so close to parallel that the crossing is not known to a scaled unit.
+        if (std::abs(denom) < 1e-14 * direction.squaredNorm() * segment.norm() || std::abs(denom) < 1e-14 * direction.norm() * segment.norm() * offset.norm())
+            return false;
+        const Vec2d crossing = (from - grid.bbox().min).cast<double>() + direction * (cross2(offset, segment) / denom);
+        auto        inside   = [cell = double(grid.resolution())](double x) {
+            const double in_cell = x - std::floor(x / cell) * cell;
+            return in_cell > 4. && in_cell < cell - 4.;
+        };
+        this->intersect = inside(crossing.x()) && inside(crossing.y());
+        return this->intersect;
+    }
+
     bool operator()(coord_t iy, coord_t ix)
     {
         const auto [cell_begin, cell_end] = grid.cell_data_range(iy, ix);
@@ -182,6 +203,8 @@ public:
                     auto segment = grid.segment(*it);
                     if (Geometry::segments_intersect(segment.first, segment.second, from, to)) {
                         this->intersect = true;
+                        blocker_from    = segment.first;
+                        blocker_to      = segment.second;
                         return false;
                     }
                 }
@@ -232,6 +255,9 @@ private:
     const EdgeGrid::Grid              &grid;
     Point                              from;
     Point                              to;
+    // The segment that stopped a line last.
+    Point                              blocker_from { 0, 0 };
+    Point                              blocker_to   { 0, 0 };
     Vec2d                              direction { Vec2d::Zero() };
     Vec2d                              middle    { Vec2d::Zero() };
     Vec2d                              half_size { Vec2d::Zero() };
@@ -582,7 +608,8 @@ static std::vector<TravelPoint> simplify_travel(const AvoidCrossingPerimeters::B
                 }
 
                 visitor.set_line(current_point, travel[point_idx_2].point);
-                boundary.grid.visit_cells_intersecting_line(current_point, travel[point_idx_2].point, visitor);
+                if (!visitor.blocked_as_before())
+                    boundary.grid.visit_cells_intersecting_line(current_point, travel[point_idx_2].point, visitor);
                 // Check if deleting point causes crossing a boundary
                 if (!visitor.intersect) {
                     next      = travel[point_idx_2];
@@ -835,6 +862,7 @@ static size_t avoid_perimeters(const AvoidCrossingPerimeters::Boundary &boundary
 // FIXME Lukas H.: Maybe similar approach could also be used for ExPolygon::contains()
 static bool any_expolygon_contains(const ExPolygons               &ex_polygons,
                                    const std::vector<BoundingBox> &ex_polygons_bboxes,
+                                   const IslandLocator             &locator,
                                    const EdgeGrid::Grid            &grid_lslice,
                                    const Line                      &travel)
 {
@@ -849,7 +877,7 @@ static bool any_expolygon_contains(const ExPolygons               &ex_polygons,
     if (!visitor.intersect) {
         for (const ExPolygon &ex_polygon : ex_polygons) {
             const BoundingBox &bbox = ex_polygons_bboxes[&ex_polygon - &ex_polygons.front()];
-            if (bbox.contains(travel.a) && bbox.contains(travel.b) && ex_polygon.contains(travel.a))
+            if (bbox.contains(travel.a) && bbox.contains(travel.b) && locator.holds(&ex_polygon - &ex_polygons.front(), travel.a, true))
                 return true;
         }
     }
@@ -858,7 +886,7 @@ static bool any_expolygon_contains(const ExPolygons               &ex_polygons,
 
 // Check if anyone of ExPolygons contains whole travel.
 // called by need_wipe()
-static bool any_expolygon_contains(const ExPolygons &ex_polygons, const std::vector<BoundingBox> &ex_polygons_bboxes, const EdgeGrid::Grid &grid_lslice, const Polyline &travel)
+static bool any_expolygon_contains(const ExPolygons &ex_polygons, const std::vector<BoundingBox> &ex_polygons_bboxes, const IslandLocator &locator, const EdgeGrid::Grid &grid_lslice, const Polyline &travel)
 {
     assert(ex_polygons.size() == ex_polygons_bboxes.size());
     if(std::any_of(travel.points.begin(), travel.points.end(), [&grid_lslice](const Point &point) { return !grid_lslice.bbox().contains(point); }))
@@ -878,7 +906,7 @@ static bool any_expolygon_contains(const ExPolygons &ex_polygons, const std::vec
         for (const ExPolygon &ex_polygon : ex_polygons) {
             const BoundingBox &bbox = ex_polygons_bboxes[&ex_polygon - &ex_polygons.front()];
             if (std::all_of(travel.points.begin(), travel.points.end(), [&bbox](const Point &point) { return bbox.contains(point); }) &&
-                ex_polygon.contains(travel.points.front()))
+                locator.holds(&ex_polygon - &ex_polygons.front(), travel.points.front(), true))
                 return true;
         }
     }
@@ -888,6 +916,7 @@ static bool any_expolygon_contains(const ExPolygons &ex_polygons, const std::vec
 static bool need_wipe(const GCode                    &gcodegen,
                       const ExPolygons               &lslices_offset,
                       const std::vector<BoundingBox> &lslices_offset_bboxes,
+                      const IslandLocator            &lslices_offset_locator,
                       const EdgeGrid::Grid           &grid_lslices_offset,
                       const Line                     &original_travel,
                       const Polyline                 &result_travel,
@@ -902,16 +931,16 @@ static bool need_wipe(const GCode                    &gcodegen,
         // The original layer is intersected with defined boundaries. Then it is necessary to make a detailed test.
         // If the z-lift is enabled, then a wipe is needed when the original travel leads above the holes.
         if (z_lift_enabled) {
-            if (any_expolygon_contains(lslices_offset, lslices_offset_bboxes, grid_lslices_offset, original_travel)) {
+            if (any_expolygon_contains(lslices_offset, lslices_offset_bboxes, lslices_offset_locator, grid_lslices_offset, original_travel)) {
                 // Check if original_travel and result_travel are not same.
                 // If both are the same, then it is possible to skip testing of result_travel
                 wipe_needed = !(result_travel.size() > 2 && result_travel.first_point() == original_travel.a && result_travel.last_point() == original_travel.b) &&
-                              !any_expolygon_contains(lslices_offset, lslices_offset_bboxes, grid_lslices_offset, result_travel);
+                              !any_expolygon_contains(lslices_offset, lslices_offset_bboxes, lslices_offset_locator, grid_lslices_offset, result_travel);
             } else {
                 wipe_needed = true;
             }
         } else {
-            wipe_needed = !any_expolygon_contains(lslices_offset, lslices_offset_bboxes, grid_lslices_offset, result_travel);
+            wipe_needed = !any_expolygon_contains(lslices_offset, lslices_offset_bboxes, lslices_offset_locator, grid_lslices_offset, result_travel);
         }
     }
 
@@ -1367,7 +1396,7 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
     const ExPolygons               &lslices          = gcodegen.layer()->lslices;
     const std::vector<BoundingBox> &lslices_bboxes   = gcodegen.layer()->lslices_bboxes;
     bool                            is_support_layer = (dynamic_cast<const SupportLayer *>(gcodegen.layer()) != nullptr);
-    if (!use_external && (is_support_layer || (!m_outlines->lslices_offset.empty() && !any_expolygon_contains(m_outlines->lslices_offset, m_outlines->lslices_offset_bboxes, m_outlines->grid_lslice, travel)))) {
+    if (!use_external && (is_support_layer || (!m_outlines->lslices_offset.empty() && !any_expolygon_contains(m_outlines->lslices_offset, m_outlines->lslices_offset_bboxes, *m_outlines->lslices_offset_locator, m_outlines->grid_lslice, travel)))) {
         // Initialize m_internal only when it is necessary.
         // Merge start and end points to its bbox if they are not in it.
         if (m_internal.boundaries.empty() || !(m_internal.bbox.contains(startf) && m_internal.bbox.contains(endf)))
@@ -1420,7 +1449,7 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
     } else if (max_detour_length_exceeded) {
         *could_be_wipe_disabled = false;
     } else
-        *could_be_wipe_disabled = !need_wipe(gcodegen, m_outlines->lslices_offset, m_outlines->lslices_offset_bboxes, m_outlines->grid_lslice, travel, result_pl, travel_intersection_count);
+        *could_be_wipe_disabled = !need_wipe(gcodegen, m_outlines->lslices_offset, m_outlines->lslices_offset_bboxes, *m_outlines->lslices_offset_locator, m_outlines->grid_lslice, travel, result_pl, travel_intersection_count);
 
     return result_pl;
 }
@@ -1435,6 +1464,7 @@ AvoidCrossingPerimeters::LayerOutlines::LayerOutlines(const Layer &layer) : laye
     }
     lslices_offset_bboxes.reserve(lslices_offset.size());
     for (const auto &ex_polygon : lslices_offset) lslices_offset_bboxes.emplace_back(get_extents(ex_polygon));
+    lslices_offset_locator = std::make_unique<IslandLocator>(lslices_offset, 0, false);
 
     BoundingBox bbox_slice(get_extents(layer.lslices));
     bbox_slice.offset(SCALED_EPSILON);
