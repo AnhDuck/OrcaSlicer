@@ -63,6 +63,10 @@ jobs:
           $code = $LASTEXITCODE
           ccache -s
           exit $code
+      # Releases ship these instead of the preset JSONs, which take a second to parse on every start.
+      - name: Build system preset cache
+        shell: cmd
+        run: scripts\build_preset_cache.bat build build\OrcaSlicer\resources\profiles
       - name: Save compiler cache
         if: always()
         uses: actions/cache/save@v6
