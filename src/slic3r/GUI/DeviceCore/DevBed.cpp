@@ -16,4 +16,13 @@ void DevBed::ParseV1_0(const json &print_json, DevBed *system)
     }
 }
 
+void DevBed::ParseV2_0(const json &print_json, DevBed *system)
+{
+    if (print_json.contains("bed_temp") && print_json["bed_temp"].is_number()) {
+        int bed_temp_bits = print_json["bed_temp"].get<int>();
+        system->bed_temp        = system->m_owner->get_flag_bits(bed_temp_bits, 0, 16);
+        system->bed_temp_target = system->m_owner->get_flag_bits(bed_temp_bits, 16, 16);
+    }
+}
+
 } // namespace Slic3r

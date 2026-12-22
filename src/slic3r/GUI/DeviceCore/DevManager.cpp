@@ -1582,6 +1582,11 @@ namespace Slic3r
         };
     }
 
+    void DeviceManager::reload_printer_settings()
+    {
+        for (auto obj : this->userMachineList) { obj.second->reload_printer_settings(); };
+    }
+
 
     DeviceManagerRefresher::DeviceManagerRefresher(DeviceManager* manger) : wxObject()
     {

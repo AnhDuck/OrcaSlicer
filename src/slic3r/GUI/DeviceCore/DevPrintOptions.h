@@ -132,18 +132,23 @@ public:
     static void Parse(DevPrintOptions* opts, const nlohmann::json& print_json);
 
     //V1 stands for parse_json; V2 stands for parse_new_json
+    static void ParseDetectionV1_0(DevPrintOptions *opts, MachineObject *obj, const nlohmann::json &print_json);
+    static void ParseDetectionV1_1(DevPrintOptions *opts, MachineObject *obj, const nlohmann::json &print_json, bool enable);
+    static void ParseDetectionV1_2(DevPrintOptions *opts, MachineObject *obj, const nlohmann::json &print_json);
 
+    static void ParseDetectionV2_0(DevPrintOptions *opts, std::string cfg);
+    static void ParseDetectionV2_1(DevPrintOptions *opts, std::string cfg);
 
     // An OPCP printer's print snapshots, from status ipcam.cap_pic (OPCP 08, Camera control
     // commands), in the values Bambu's cfg bits give: 2 on, 1 off. Without the field the printer
     // takes no snapshots and the switch is not offered.
     static void ParseOpcpSnapshot(DevPrintOptions *opts, const nlohmann::json &print_json);
 
-    // An OPCP printer's additional options and detectors, not in the OPCP specification yet: status
+    // An OPCP printer's print options and detectors: status
     // print_options.idle_heating_protect and nozzle_blob_detect_mode, xcam's plate_offset_detector,
     // foreign_object_detector and displacement_detector, and the manifest flags that offer them.
-    static void ParseOpcpAdditionalOptions(DevPrintOptions *opts, const nlohmann::json &print_json);
-    static void ParseOpcpAdditionalFlags(DevPrintOptions *opts, const nlohmann::json &flags);
+    static void ParseOpcpOptions(DevPrintOptions *opts, const nlohmann::json &print_json);
+    static void ParseOpcpOptionFlags(DevPrintOptions *opts, const nlohmann::json &flags);
 };
 
 } // namespace Slic3r

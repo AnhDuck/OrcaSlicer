@@ -1848,20 +1848,20 @@ struct PublishedCommand
 // A printer's capability manifest, as its reply to get_capabilities.
 void report_capabilities(MachineObject& m, const std::string& capabilities)
 {
-    REQUIRE(m.parse_report("lan", R"({"info":{"command":"get_capabilities","result":0,"capabilities":)" + capabilities + "}}") == 0);
+    REQUIRE(m.parse_opcp_json("lan", R"({"info":{"command":"get_capabilities","result":0,"capabilities":)" + capabilities + "}}") == 0);
 }
 
 // A print error the printer reports as a fault.
 void report_fault(MachineObject& m, uint32_t code)
 {
-    REQUIRE(m.parse_report("lan", R"({"print":{"command":"push_status","msg":0,"sequence_id":"31000","print_error":)" + std::to_string(code) + "}}") == 0);
+    REQUIRE(m.parse_opcp_json("lan", R"({"print":{"command":"push_status","msg":0,"sequence_id":"31000","print_error":)" + std::to_string(code) + "}}") == 0);
 }
 
 // A box of four lanes on tool 0, which may dry from 45 to 80 degrees.
 void report_dryer_unit(MachineObject& m)
 {
     report_capabilities(m, R"({"topology":{"tools":[{"id":"T0"}],"material_units":[{"ams_id":1,"model":"Box","lane_count":4,"feeds":["T0"],"dryer":true,"dry_temp_min":45,"dry_temp_max":80,"rfid":false}]}})");
-    REQUIRE(m.parse_report("lan", R"({"print":{"command":"push_status","msg":0,"sequence_id":"31000","ams":{"ams":[{"id":"1","tray":[{"id":"0"},{"id":"1"},{"id":"2"},{"id":"3"}]}]}}})") == 0);
+    REQUIRE(m.parse_opcp_json("lan", R"({"print":{"command":"push_status","msg":0,"sequence_id":"31000","ams":{"ams":[{"id":"1","tray":[{"id":"0"},{"id":"1"},{"id":"2"},{"id":"3"}]}]}}})") == 0);
 }
 
 } // namespace
@@ -1921,7 +1921,7 @@ TEST_CASE("Each device-layer command publishes its established JSON", "[DeviceMa
         {"close_air_filt", [](MachineObject& m) { return m.command_purification_disable(); }, R"(1 {"print":{"command":"close_air_filt","sequence_id":"#"}})"},
         {"set_door_stat", [](MachineObject& m) { m.command_set_door_open_check(MachineObject::DOOR_OPEN_CHECK_ENABLE_WARNING); return 0; }, R"(0 {"system":{"command":"set_door_stat","config":1,"sequence_id":"#"}})"},
         {"print_cache_set", [](MachineObject& m) { m.command_set_save_remote_print_file_to_storage(!m.get_save_remote_print_file_to_storage()); return 0; }, R"(0 {"system":{"command":"print_cache_set","config":true,"sequence_id":"#"}})"},
-        {"ledctrl", [](MachineObject& m) { m.GetLamp()->CtrlSetChamberLight(LIGHT::LIGHT_EFFECT_ON); return 0; }, R"(0 {"system":{"command":"ledctrl","interval_time":1000,"led_mode":"on","led_node":"chamber_light","led_off_time":500,"led_on_time":500,"loop_times":1,"sequence_id":"#"}})" "\n" R"(0 {"system":{"command":"ledctrl","interval_time":1000,"led_mode":"on","led_node":"chamber_light2","led_off_time":500,"led_on_time":500,"loop_times":1,"sequence_id":"#"}})", [](MachineObject& m) { REQUIRE(m.parse_report("lan", R"({"print":{"command":"push_status","msg":0,"sequence_id":"31000","lights_report":[{"node":"chamber_light","mode":"off"},{"node":"chamber_light2","mode":"off"}]}})") == 0); }},
+        {"ledctrl", [](MachineObject& m) { m.GetLamp()->CtrlSetChamberLight(LIGHT::LIGHT_EFFECT_ON); return 0; }, R"(0 {"system":{"command":"ledctrl","interval_time":1000,"led_mode":"on","led_node":"chamber_light","led_off_time":500,"led_on_time":500,"loop_times":1,"sequence_id":"#"}})" "\n" R"(0 {"system":{"command":"ledctrl","interval_time":1000,"led_mode":"on","led_node":"chamber_light2","led_off_time":500,"led_on_time":500,"loop_times":1,"sequence_id":"#"}})", [](MachineObject& m) { REQUIRE(m.parse_opcp_json("lan", R"({"print":{"command":"push_status","msg":0,"sequence_id":"31000","lights_report":[{"node":"chamber_light","mode":"off"},{"node":"chamber_light2","mode":"off"}]}})") == 0); }},
         {"select_extruder", [](MachineObject& m) { return m.GetCtrl()->command_select_extruder(1); }, R"(1 {"print":{"command":"select_extruder","extruder_index":1,"sequence_id":"#"}})"},
         {"chamber set_ctt", [](MachineObject& m) { return m.GetChamber()->CtrlSetChamberTemp(40); }, R"(1 {"print":{"command":"set_ctt","ctt_val":40,"sequence_id":"#"}})"},
         {"ams_reset", [](MachineObject& m) { return m.GetFilaSystem()->CtrlAmsReset(); }, R"(0 {"print":{"command":"ams_reset","sequence_id":"#"}})"},
@@ -1989,35 +1989,35 @@ TEST_CASE("A non-Bambu printer error report updates the dialog's code and text",
     p.printer.printer_agent_id = "integration-agent";
 
     // A first error sets the code and stores the extra text.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":"first detail"}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":"first detail"}})", false);
     CHECK(p.printer.print_error == 1342177281u);
     CHECK(p.printer.m_opcp_error_message == "first detail");
 
     // Repeating the same code with new detail updates the text.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":"second detail"}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":"second detail"}})", false);
     CHECK(p.printer.print_error == 1342177281u);
     CHECK(p.printer.m_opcp_error_message == "second detail");
 
     // A new code clears the old text until the new report supplies its own.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177282}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177282}})", false);
     CHECK(p.printer.print_error == 1342177282u);
     CHECK(p.printer.m_opcp_error_message.empty());
 
     // A full snapshot without the field clears a previously shown detail for the same code.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177282,"message":"third detail"}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177282,"message":"third detail"}})", false);
     REQUIRE(p.printer.m_opcp_error_message == "third detail");
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177282}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177282}})", false);
     CHECK(p.printer.m_opcp_error_message.empty());
 
     // A non-string detail is not presented as diagnostic text.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":7}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":7}})", false);
     CHECK(p.printer.print_error == 1342177281u);
     CHECK(p.printer.m_opcp_error_message.empty());
 
     // Zero clears both the code and its text.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":"stale detail"}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":"stale detail"}})", false);
     REQUIRE(p.printer.m_opcp_error_message == "stale detail");
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":0,"message":"stale detail"}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":0,"message":"stale detail"}})", false);
     CHECK(p.printer.print_error == 0u);
     CHECK(p.printer.m_opcp_error_message.empty());
 }
@@ -2028,45 +2028,45 @@ TEST_CASE("A non-numeric printer error report keeps a visible text identity", "[
     p.printer.printer_agent_id = "integration-agent";
 
     // A string identity is not folded into a numeric code.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":"E-42","message":"door open"}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":"E-42","message":"door open"}})", false);
     CHECK(p.printer.print_error == 0u);
     CHECK(p.printer.m_print_error_raw == "E-42");
     CHECK(p.printer.m_opcp_error_message == "door open");
     CHECK(p.printer.has_print_error());
 
     // Repeating the same identity with new detail updates the text.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":"E-42","message":"door still open"}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":"E-42","message":"door still open"}})", false);
     CHECK(p.printer.print_error == 0u);
     CHECK(p.printer.m_print_error_raw == "E-42");
     CHECK(p.printer.m_opcp_error_message == "door still open");
 
     // A new identity clears the old detail until its own report supplies one.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":"E-43"}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":"E-43"}})", false);
     CHECK(p.printer.m_print_error_raw == "E-43");
     CHECK(p.printer.m_opcp_error_message.empty());
 
     // An empty string is still an identity, not "no error".
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":""}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":""}})", false);
     CHECK(p.printer.m_print_error_raw == "\"\"");
     CHECK(p.printer.has_print_error());
 
     // An invalid numeric identity is shown verbatim too.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":-1}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":-1}})", false);
     CHECK(p.printer.print_error == 0u);
     CHECK(p.printer.m_print_error_raw == "-1");
 
     // A structured identity is shown as its compact JSON rather than discarded.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":{"code":"E-9"}}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":{"code":"E-9"}}})", false);
     CHECK(p.printer.m_print_error_raw == R"({"code":"E-9"})");
 
     // A valid numeric code returns to the numeric path and drops the raw identity.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":"numeric detail"}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":"numeric detail"}})", false);
     CHECK(p.printer.print_error == 1342177281u);
     CHECK(p.printer.m_print_error_raw.empty());
     CHECK(p.printer.m_opcp_error_message == "numeric detail");
 
     // Zero clears the identity.
-    p.printer.parse_json("", R"({"print":{"command":"push_status","msg":0,"print_error":0,"message":"stale"}})", false);
+    p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":0,"print_error":0,"message":"stale"}})", false);
     CHECK(p.printer.print_error == 0u);
     CHECK(p.printer.m_print_error_raw.empty());
     CHECK_FALSE(p.printer.has_print_error());
@@ -2082,7 +2082,7 @@ TEST_CASE("A rejected status diff does not publish a text error identity", "[Dev
     p.printer.m_opcp_error_message = "kept detail";
 
     // No full snapshot has been seen, so the diff cannot be merged and is rejected.
-    const int result = p.printer.parse_json(
+    const int result = p.printer.parse_opcp_json(
         "", R"({"print":{"command":"push_status","msg":1,"print_error":"rejected","message":"rejected detail","err2":{"img_id":"rejected-img"}}})", false);
 
     CHECK(result == -1);
@@ -2098,13 +2098,13 @@ TEST_CASE("An accepted status diff moves between numeric and text error identiti
     ConnectedPrinter p("RUNNING");
     p.printer.printer_agent_id = "integration-agent";
 
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":"numeric detail"}})", false) == 0);
     REQUIRE(p.printer.print_error == 1342177281u);
     REQUIRE(p.printer.m_opcp_error_message == "numeric detail");
 
     // A diff can replace the code with a text identity and its own message.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":1,"print_error":"E-7","message":"text detail"}})", false) == 0);
     CHECK(p.printer.print_error == 0u);
     CHECK(p.printer.m_print_error_raw == "E-7");
@@ -2112,21 +2112,21 @@ TEST_CASE("An accepted status diff moves between numeric and text error identiti
 
     // A later numeric diff with its own message returns to the numeric path
     // without dropping that message.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":1,"print_error":1342177282,"message":"numeric diff detail"}})", false) == 0);
     CHECK(p.printer.print_error == 1342177282u);
     CHECK(p.printer.m_print_error_raw.empty());
     CHECK(p.printer.m_opcp_error_message == "numeric diff detail");
 
     // A numeric diff that changes the code without a message clears the old text.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":1,"print_error":1342177283}})", false) == 0);
     CHECK(p.printer.print_error == 1342177283u);
     CHECK(p.printer.m_print_error_raw.empty());
     CHECK(p.printer.m_opcp_error_message.empty());
 
     // Zero clears the error.
-    REQUIRE(p.printer.parse_json("", R"({"print":{"command":"push_status","msg":1,"print_error":0}})", false) == 0);
+    REQUIRE(p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":1,"print_error":0}})", false) == 0);
     CHECK(p.printer.print_error == 0u);
     CHECK(p.printer.m_print_error_raw.empty());
     CHECK_FALSE(p.printer.has_print_error());
@@ -2183,52 +2183,52 @@ TEST_CASE("A changed printer error replaces its own failure snapshot",
     p.printer.printer_agent_id = "integration-agent";
 
     // A full snapshot attaches its captured frame.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":0,"print_error":100,"err2":{"img_id":"A"}}})", false) == 0);
     REQUIRE(p.printer.print_error == 100u);
     REQUIRE(p.printer.m_print_error_img_id == "A");
 
     // The same identity without a new frame keeps the previous one.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":0,"print_error":100}})", false) == 0);
     CHECK(p.printer.m_print_error_img_id == "A");
 
     // A diff with a new code but no frame must not inherit the old frame.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":1,"print_error":200}})", false) == 0);
     CHECK(p.printer.print_error == 200u);
     CHECK(p.printer.m_print_error_img_id.empty());
 
     // A same-identity diff may attach its own fresh frame.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":1,"print_error":200,"err2":{"img_id":"B"}}})", false) == 0);
     CHECK(p.printer.m_print_error_img_id == "B");
 
     // A same-identity diff without a frame keeps it.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":1,"print_error":200}})", false) == 0);
     CHECK(p.printer.m_print_error_img_id == "B");
 
     // A raw identity change without a frame clears the old frame.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":1,"print_error":"E-9"}})", false) == 0);
     CHECK(p.printer.m_print_error_raw == "E-9");
     CHECK(p.printer.m_print_error_img_id.empty());
 
     // A same-identity diff may attach a fresh frame for the raw error.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":1,"print_error":"E-9","err2":{"img_id":"C"}}})", false) == 0);
     CHECK(p.printer.m_print_error_img_id == "C");
 
     // A full snapshot with a new numeric identity replaces the frame.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":0,"print_error":300,"err2":{"img_id":"D"}}})", false) == 0);
     CHECK(p.printer.print_error == 300u);
     CHECK(p.printer.m_print_error_raw.empty());
     CHECK(p.printer.m_print_error_img_id == "D");
 
     // A full snapshot with a new identity and no frame also clears it.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":0,"print_error":400}})", false) == 0);
     CHECK(p.printer.print_error == 400u);
     CHECK(p.printer.m_print_error_img_id.empty());
@@ -2243,7 +2243,7 @@ TEST_CASE("A rejected status diff leaves the shown printer error text unchanged"
 
     // No full snapshot has been seen, so the diff cannot be merged and is rejected.
     // Its raw new code and text must not be saved.
-    const int result = p.printer.parse_json(
+    const int result = p.printer.parse_opcp_json(
         "", R"({"print":{"command":"push_status","msg":1,"print_error":1342177282,"message":"rejected detail"}})", false);
 
     CHECK(result == -1);
@@ -2256,17 +2256,17 @@ TEST_CASE("An accepted status diff commits the printer error text from its raw f
     ConnectedPrinter p("RUNNING");
     p.printer.printer_agent_id = "integration-agent";
 
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":0,"print_error":1342177281,"message":"first detail"}})", false) == 0);
     REQUIRE(p.printer.m_opcp_error_message == "first detail");
 
     // A diff that omits the error keeps the text shown for the same code.
-    REQUIRE(p.printer.parse_json("", R"({"print":{"command":"push_status","msg":1,"mc_print_percent":55}})", false) == 0);
+    REQUIRE(p.printer.parse_opcp_json("", R"({"print":{"command":"push_status","msg":1,"mc_print_percent":55}})", false) == 0);
     CHECK(p.printer.print_error == 1342177281u);
     CHECK(p.printer.m_opcp_error_message == "first detail");
 
     // A diff that carries a new code and text commits both.
-    REQUIRE(p.printer.parse_json(
+    REQUIRE(p.printer.parse_opcp_json(
                 "", R"({"print":{"command":"push_status","msg":1,"print_error":1342177282,"message":"diff detail"}})", false) == 0);
     CHECK(p.printer.print_error == 1342177282u);
     CHECK(p.printer.m_opcp_error_message == "diff detail");
@@ -6632,10 +6632,10 @@ TEST_CASE("Only an unbound or another preset's LAN entry moves to the active pri
     CHECK(DeviceManager::local_machine_needs_rebind(machine, "snapmaker") == expected);
 }
 
-// Additional fields: status fields and manifest flags that are not in the OPCP specification yet, under
-// the names it will give them.
+// Status fields and manifest flags the device layer reads for the print options, the air duct, the
+// tool module, firmware and the running job.
 namespace {
-const char* const kAdditionalStatus = R"("gcode_state":"RUNNING","print_percent":42,"stg_remain_seconds":95,
+const char* const kOpcpOptionStatus = R"("gcode_state":"RUNNING","print_percent":42,"stg_remain_seconds":95,
     "filament_mapping":[{"filament_index":0,"ams_id":0,"slot_id":2,"extruder_id":0},
                         {"filament_index":2,"ams_id":255,"slot_id":0,"extruder_id":0}],
     "device":{"work_mode":"laser","tool_module":{"kind":"fan","mounted":true},
@@ -6650,14 +6650,14 @@ const char* const kAdditionalStatus = R"("gcode_state":"RUNNING","print_percent"
     "xcam":{"plate_offset_detector":true,"foreign_object_detector":false,"displacement_detector":true},
     "light_off_warning":true)";
 
-int additional_option(MachineObject* object, PrintOptionEnum option)
+int reported_option(MachineObject* object, PrintOptionEnum option)
 {
     const PrintOptionData* data = object->GetPrintOptions()->GetDetectionOption(option);
     REQUIRE(data != nullptr);
     return data->current_detect_value;
 }
 
-bool additional_option_offered(MachineObject* object, PrintOptionEnum option)
+bool reported_option_offered(MachineObject* object, PrintOptionEnum option)
 {
     const PrintOptionData* data = object->GetPrintOptions()->GetDetectionOption(option);
     REQUIRE(data != nullptr);
@@ -6665,10 +6665,10 @@ bool additional_option_offered(MachineObject* object, PrintOptionEnum option)
 }
 } // namespace
 
-TEST_CASE("An OPCP printer's additional fields reach the device model", "[DeviceManager][integration]")
+TEST_CASE("An OPCP printer's status fields reach the device model", "[DeviceManager][integration]")
 {
     StatusRig rig;
-    rig.report(0, kAdditionalStatus);
+    rig.report(0, kOpcpOptionStatus);
     MachineObject* object = rig.object;
 
     CHECK(object->get_stage_remaining_seconds() == 95);
@@ -6710,17 +6710,17 @@ TEST_CASE("An OPCP printer's additional fields reach the device model", "[Device
     CHECK(object->upgrade_consistency_request);
 
     CHECK(object->GetPrintOptions()->GetIdelHeatingProtectEenabled() == 1);
-    CHECK(additional_option(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection) == 2);
-    CHECK(additional_option(object, PrintOptionEnum::Buildplate_Align_Detection) == 1);
-    CHECK(additional_option(object, PrintOptionEnum::FOD_Check_Detection) == 0);
-    CHECK(additional_option(object, PrintOptionEnum::Displacement_Detection) == 1);
+    CHECK(reported_option(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection) == 2);
+    CHECK(reported_option(object, PrintOptionEnum::Buildplate_Align_Detection) == 1);
+    CHECK(reported_option(object, PrintOptionEnum::FOD_Check_Detection) == 0);
+    CHECK(reported_option(object, PrintOptionEnum::Displacement_Detection) == 1);
     CHECK(object->GetLamp()->HasLampCloseRecheck());
 }
 
-TEST_CASE("An OPCP status without the additional fields reports none of them", "[DeviceManager][integration]")
+TEST_CASE("An OPCP status without those fields reports none of them", "[DeviceManager][integration]")
 {
     StatusRig rig;
-    rig.report(0, kAdditionalStatus);
+    rig.report(0, kOpcpOptionStatus);
     rig.report(0, R"("gcode_state":"IDLE")");
     MachineObject* object = rig.object;
 
@@ -6740,7 +6740,7 @@ TEST_CASE("An OPCP status without the additional fields reports none of them", "
     CHECK(object->GetPrintOptions()->GetIdelHeatingProtectEenabled() == 1);
 }
 
-TEST_CASE("An additional field of the wrong type is skipped, not the report", "[DeviceManager][integration]")
+TEST_CASE("An OPCP status field of the wrong type is skipped, not the report", "[DeviceManager][integration]")
 {
     StatusRig rig;
     rig.report(0, R"("gcode_state":"RUNNING","print_percent":42,"stg_remain_seconds":"95","door_stat":7,"print_cache":1,
@@ -6764,12 +6764,12 @@ TEST_CASE("An additional field of the wrong type is skipped, not the report", "[
     CHECK_FALSE(object->GetFilaSystem()->GetAmsFirmwareSwitch().lock()->SupportSwitchFirmware());
     CHECK_FALSE(object->upgrade_consistency_request);
     CHECK(object->GetPrintOptions()->GetIdelHeatingProtectEenabled() == -1);
-    CHECK(additional_option(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection) == -1);
-    CHECK(additional_option(object, PrintOptionEnum::Buildplate_Align_Detection) == -1);
+    CHECK(reported_option(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection) == -1);
+    CHECK(reported_option(object, PrintOptionEnum::Buildplate_Align_Detection) == -1);
     CHECK_FALSE(object->GetLamp()->HasLampCloseRecheck());
 }
 
-TEST_CASE("An OPCP manifest's additional flags offer their options", "[DeviceManager][integration]")
+TEST_CASE("An OPCP manifest's option flags offer their options", "[DeviceManager][integration]")
 {
     StatusRig rig;
     MachineObject* object = rig.object;
@@ -6778,17 +6778,17 @@ TEST_CASE("An OPCP manifest's additional flags offer their options", "[DeviceMan
                               "support_foreign_object_detect":true,"support_displacement_detect":true}})");
     CHECK(object->is_support_idelheadingprotect_detection);
     CHECK(object->GetFan()->GetAirDuctData().IsSupportCoolingFilter());
-    CHECK(additional_option_offered(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection));
-    CHECK(additional_option_offered(object, PrintOptionEnum::Buildplate_Align_Detection));
-    CHECK(additional_option_offered(object, PrintOptionEnum::FOD_Check_Detection));
-    CHECK(additional_option_offered(object, PrintOptionEnum::Displacement_Detection));
+    CHECK(reported_option_offered(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection));
+    CHECK(reported_option_offered(object, PrintOptionEnum::Buildplate_Align_Detection));
+    CHECK(reported_option_offered(object, PrintOptionEnum::FOD_Check_Detection));
+    CHECK(reported_option_offered(object, PrintOptionEnum::Displacement_Detection));
 
     // A manifest is sent whole: one that leaves the flags out, or does not send them as booleans, offers none.
     rig.manifest(R"({"flags":{"support_idle_heating_protect":1,"support_plate_offset_detect":"true"}})");
     CHECK_FALSE(object->is_support_idelheadingprotect_detection);
     CHECK_FALSE(object->GetFan()->GetAirDuctData().IsSupportCoolingFilter());
-    CHECK_FALSE(additional_option_offered(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection));
-    CHECK_FALSE(additional_option_offered(object, PrintOptionEnum::Buildplate_Align_Detection));
-    CHECK_FALSE(additional_option_offered(object, PrintOptionEnum::FOD_Check_Detection));
-    CHECK_FALSE(additional_option_offered(object, PrintOptionEnum::Displacement_Detection));
+    CHECK_FALSE(reported_option_offered(object, PrintOptionEnum::Smart_Nozzle_Blob_Detection));
+    CHECK_FALSE(reported_option_offered(object, PrintOptionEnum::Buildplate_Align_Detection));
+    CHECK_FALSE(reported_option_offered(object, PrintOptionEnum::FOD_Check_Detection));
+    CHECK_FALSE(reported_option_offered(object, PrintOptionEnum::Displacement_Detection));
 }

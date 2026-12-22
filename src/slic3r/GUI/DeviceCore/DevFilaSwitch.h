@@ -60,6 +60,7 @@ public:
     CaliStatus GetCaliStatus() const { return m_cali_status; };
 
     void Reset();
+    void ParseFilaSwitchInfo(const nlohmann::json& print_jj);
 
 private:
     MachineObject* m_owner;

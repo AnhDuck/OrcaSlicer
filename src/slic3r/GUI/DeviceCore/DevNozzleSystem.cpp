@@ -463,6 +463,62 @@ static void s_parse_nozzle_type(const std::string& nozzle_type_str, DevNozzle& n
 }
 
 
+void DevNozzleSystemParser::ParseV1_0(const nlohmann::json& nozzletype_json,
+                                      const nlohmann::json& diameter_json,
+                                      DevNozzleSystem* system,
+                                      std::optional<int> flag_e3d)
+{
+    //Since both the old and new protocols push data.
+   // assert(system->m_ext_nozzles.size() < 2);
+    DevNozzle nozzle;
+    nozzle.SetRack(system->GetNozzleRack());
+    nozzle.m_nozzle_id = 0;
+    nozzle.m_nozzle_flow = NozzleFlowType::S_FLOW; // default flow type
+
+    {
+        float nozzle_diameter = 0.0f;
+        if (diameter_json.is_number_float())
+        {
+            nozzle_diameter = diameter_json.get<float>();
+        }
+        else if (diameter_json.is_string())
+        {
+            nozzle_diameter = DevUtil::string_to_float(diameter_json.get<std::string>());
+        }
+
+        if (nozzle_diameter == 0.0f)
+        {
+            nozzle.m_diameter = 0.0f;
+        }
+        else
+        {
+            nozzle.m_diameter = round(nozzle_diameter * 10) / 10;
+        }
+    }
+
+    {
+        if (nozzletype_json.is_string())
+        {
+            s_parse_nozzle_type(nozzletype_json.get<std::string>(), nozzle);
+        }
+    }
+
+    {
+        if (flag_e3d.has_value()) {
+            // 0: BBL S_FLOW; 1:E3D H_FLOW (only P)
+            if (flag_e3d.value() == 1) {
+                // note: E3D = E3D nozzle type + High Flow
+                nozzle.m_nozzle_flow = NozzleFlowType::H_FLOW;
+                nozzle.m_nozzle_type = NozzleType::ntE3D;
+            } else {
+                nozzle.m_nozzle_flow = NozzleFlowType::S_FLOW;
+            }
+        }
+    }
+
+    system->m_ext_nozzles[nozzle.m_nozzle_id] = nozzle;
+}
+
 bool DevNozzleSystemParser::ParseOpcp(const json& nozzle_json, DevNozzleSystem* system)
 {
     if (!nozzle_json.is_object())

@@ -90,7 +90,7 @@ public:
     // setters
     void Reset();
     void ParseFirmwareSwitch(const nlohmann::json& j);
-    // An OPCP printer's upgrade_state.unit_firmware, not in the OPCP specification yet; nullptr when it has none.
+    // An OPCP printer's upgrade_state.unit_firmware; nullptr when it has none.
     void ParseOpcpUnitFirmware(const nlohmann::json* unit_firmware);
 
 private:

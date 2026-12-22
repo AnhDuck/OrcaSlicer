@@ -36,5 +36,26 @@ void DevExtensionToolParser::ParseOpcpToolModule(const nlohmann::json* tool_modu
     if (const auto mounted_it = tool_module->find("mounted"); mounted_it != tool_module->end() && mounted_it->is_boolean())
         ext_tool->m_mount_3dp = mounted_it->get<bool>() ? DevExtensionTool::MOUNT_MOUNTED : DevExtensionTool::MOUNT_NOT_MOUNTED;
 }
+void DevExtensionToolParser::ParseV2_0(const nlohmann::json& extension_tool_json, std::weak_ptr<DevExtensionTool> extension_tool)
+{
+    if (auto ext_tool = extension_tool.lock())
+    {
+        DevJsonValParser::ParseVal(extension_tool_json, "mount_3d", ext_tool->m_mount_3dp, ext_tool->m_mount_3dp);
+        DevJsonValParser::ParseVal(extension_tool_json, "calib", ext_tool->m_calib, ext_tool->m_calib);
+
+        {
+            const std::string& type_str = DevJsonValParser::GetVal<std::string>(extension_tool_json, "type", "");
+            static std::map<std::string, DevExtensionTool::ToolType> s_type_map = {
+                {"CP00", DevExtensionTool::TOOL_TYPE_CUT_CP00},
+                {"LB00", DevExtensionTool::TOOL_TYPE_LASER_LB00},
+                {"F000", DevExtensionTool::TOOL_TYPE_FAN_F000}
+            };
+
+            auto iter = s_type_map.find(type_str);
+            iter != s_type_map.end() ? ext_tool->m_tool_type = iter->second : DevExtensionTool::TOOL_TYPE_EMPTY;
+        }
+    }
+}
+
 
 }

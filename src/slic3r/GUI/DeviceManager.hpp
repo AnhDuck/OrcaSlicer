@@ -88,6 +88,7 @@ struct PrinterErrorInfo;
 // Previous definitions
 class DevAms;
 class DevAmsTray;
+class DevAxis;      // Orca: adopt DeviceCore split
 class DevBed;
 class DevChamber;   // Orca: adopt DeviceCore split
 class DevConfig;
@@ -103,6 +104,7 @@ class DevLamp;
 class DevNozzleSystem;
 class DevNozzleMappingCtrl;
 class DeviceManager;
+class DevStatus;    // Orca: adopt DeviceCore split
 class DevStorage;
 class DevUpgrade;   // Orca: adopt DeviceCore split
 struct DevPrintTaskRatingInfo;
@@ -121,6 +123,10 @@ std::string resolve_filament_printer_model(const std::string& printer_type, Pres
 const Preset* resolve_filament_printer_preset(const std::string& printer_type, const std::string& nozzle_diameter_str,
                                               PresetBundle* preset_bundle);
 
+// Whether a reply from this agent should go through the common OPCP command-reply
+// handler. A Bambu reply that is not a valid OPCP reply stays on its legacy path;
+// every non-Bambu reply is routed so malformed OPCP replies are still reported.
+bool should_route_agent_command_reply(const std::string& printer_agent_id, const nlohmann::json& reply);
 
 constexpr bool is_opcp_notice(uint32_t code) noexcept
 {
@@ -179,7 +185,14 @@ private:
     DevBed *          m_bed;
     DevStorage*       m_storage;
 
+    /* Orca: adopt DeviceCore split — axis/calib/chamber/status/upgrade modules alongside
+       MachineObject's inline handling of these concerns, which stays authoritative here (Orca keeps
+       the inline model permanently; the split modules coexist with it via accessors). */
+    std::shared_ptr<DevAxis>    m_axis;
     std::shared_ptr<DevChamber> m_chamber;
+    DevCalib*                   m_calib{ nullptr };
+    DevStatus*                  m_status{ nullptr };
+    std::shared_ptr<DevUpgrade> m_upgrade;
 
     /*Ctrl*/
     DevCtrl* m_ctrl;
@@ -205,7 +218,16 @@ public:
     void set_agent(NetworkAgent* agent) { m_agent = agent; }
     NetworkAgent* get_agent() const { return m_agent; } // Orca: needed by DeviceCore modules
 
+    // Orca: these DeviceCore module accessors are unwired on the read side — axis/chamber/status
+    // are fed every MQTT push but no GUI consumer reads them yet, and for calib/upgrade the inline
+    // parse in DeviceManager.cpp remains authoritative. Do not wire DevUpgrade naively: its
+    // ParseUpgradeDisplayState would duplicate the inline block's dis_state==3 ->
+    // command_get_version CallAfter side effect.
+    std::shared_ptr<DevAxis>    GetAxis() const { return m_axis; }
     std::shared_ptr<DevChamber> GetChamber() const { return m_chamber; }
+    DevCalib*                   GetCalib() const { return m_calib; }
+    DevStatus*                  GetStatus() const { return m_status; }
+    std::weak_ptr<DevUpgrade>   GetUpgrade() const { return m_upgrade; }
 
 public:
     enum ActiveState {
@@ -311,6 +333,7 @@ public:
     bool is_series_o() const;
     bool can_use_emmc_print() const;
 
+    void reload_printer_settings();
     std::string get_printer_thumbnail_img_str() const;
 
     std::string dev_product_name;       // set by iot service, get /user/print
@@ -418,6 +441,10 @@ public:
     bool has_nozzle_flow_type_info{false};
 
     [[nodiscard]] bool is_nozzle_flow_type_supported() const;
+
+    // True when the printer is connected through the Orca printer agent, which speaks OPCP. Only
+    // parse_report reads it, to pick the parser.
+    [[nodiscard]] bool is_opcp() const;
 
     // The agent this printer belongs to: its own, or for a machine saved before agent ids existed, the
     // agent that connects it now. Empty when neither is known.
@@ -621,7 +648,6 @@ public:
     int                        pa_tab_whole_read { -1 };
     bool                       pa_tab_by_diameter { false };
     std::set<long>             pa_tab_diameters;
-    // full-table extrusion_cali_get (multi-extruder / nozzle rack): rows are filtered client-side by these, -1 = no filter
     std::vector<PACalibResult> pa_calib_tab;
     bool                       get_pa_calib_result { false };
     std::vector<PACalibResult> pa_calib_results;
@@ -678,6 +704,7 @@ public:
     std::size_t                  console_lines_logged = 0;
 
     void parse_state_changed_event();
+    void parse_home_flag(int flag);
     void parse_opcp_printer_state(const nlohmann::json& print);
     void parse_opcp_tools(const nlohmann::json& print);
     void parse_opcp_topology(const nlohmann::json& topology);
@@ -690,10 +717,10 @@ public:
     void parse_opcp_system_reply(const nlohmann::json& system);
     void parse_opcp_status(nlohmann::json& print, bool key_field_only);
     void parse_opcp_upgrade_state(nlohmann::json& print);
-    // Additional fields: status fields and manifest flags that are not in the OPCP specification yet. They
-    // sit in the same objects as the specified fields, under the names the specification will give them.
-    void parse_opcp_additional_fields(const nlohmann::json& print);
-    void parse_opcp_additional_flags(const nlohmann::json& flags);
+    // Custom fields and flags: ones outside the OPCP specification that a printer sends for behaviour
+    // of its own.
+    void parse_custom_opcp_fields(const nlohmann::json& print);
+    void parse_custom_opcp_flags(const nlohmann::json& flags);
     void parse_opcp_camera_state(nlohmann::json& print);
     void parse_opcp_print_reply(nlohmann::json& print, const std::string& command, bool key_field_only,
                                 OpcpReplyFeedback feedback);
@@ -824,6 +851,7 @@ public:
     bool is_support_1080dpi {false};
     bool is_support_cloud_print_only {false};
     bool is_support_command_ams_switch{false};
+    bool is_support_mqtt_alive {false};
     bool is_support_tunnel_mqtt{false};
     bool is_support_motor_noise_cali{false};
     bool is_support_wait_sending_finish{false};
@@ -839,10 +867,12 @@ public:
     int  opcp_nozzle_offset_calibration{0};
     bool is_support_agora{false};
     bool is_support_upgrade_kit{false};
+    bool is_support_filament_setting_inprinting{false};
     bool is_support_internal_timelapse { false };// fun[28], support timelapse without SD card
     bool m_support_mqtt_homing { false };// fun[32]
     bool is_support_brtc{false};                 // fun[31], support tcp and upload protocol
     bool is_support_ext_change_assist{false};
+    bool is_support_partskip{false};
     bool is_support_skip_objects{false}; // OPCP manifest support_skip_objects
     bool is_support_files_batch{false};  // OPCP manifest support_files_batch
     bool is_support_print_history_delete{false}; // OPCP manifest support_print_history_delete
@@ -1218,9 +1248,10 @@ public:
     int publish_json(const std::string& json_str, int qos = 0, int flag = 0) = delete;
     int cloud_publish_json(std::string json_str, int qos = 0, int flag = 0);
     int local_publish_json(std::string json_str, int qos = 0, int flag = 0);
-    // A printer's report or reply. Every agent delivers OPCP, so it is read as OPCP.
+    int parse_json(std::string tunnel, std::string payload, bool key_filed_only = false);
+    // A printer's report or reply: an OPCP printer's goes to parse_opcp_json, every other one to parse_json.
     int parse_report(std::string tunnel, std::string payload, bool key_field_only = false);
-    int parse_json(const std::string& tunnel, std::string payload, bool key_field_only = false);
+    int parse_opcp_json(const std::string& tunnel, std::string payload, bool key_field_only = false);
     int publish_gcode(std::string gcode_str);
     void update_device_cert_state(bool ready);
 
@@ -1240,6 +1271,8 @@ public:
     bool is_firmware_info_valid();
 
     /*for more extruder*/
+    bool                        is_enable_np{ false };
+    bool                        is_enable_ams_np{ false };
     bool                        is_support_filament_32_colors{ false };
     bool                        is_support_fila_change_abort{ false }; // filament-change Stop button
     bool                        is_support_ext_change_assist_old{ false }; // A/P-series multi-color external change assist
@@ -1282,6 +1315,8 @@ public:
     DevAmsTray get_tray(const std::string &ams_id, const std::string &tray_id) const;/*use contains_tray() check first*/
 
     /*for parse new info*/
+    bool check_enable_np(const nlohmann::json& print) const;
+    void parse_new_info(nlohmann::json print);
     void parse_new_info2(const nlohmann::json& info);
     void parse_opcp_manifest(const nlohmann::json& capabilities);
     int  get_flag_bits(std::string str, int start, int count = 1) const;

@@ -551,6 +551,7 @@ class DevFilaSystemParser
 public:
     static void ParseV1_0(const nlohmann::json& print_json, MachineObject* obj, DevFilaSystem* system, bool key_field_only);
 
+    static void ParseAgentFilament(const nlohmann::json& data, MachineObject* obj, DevFilaSystem* system);
 
     // Reads the units of an OPCP manifest's capabilities.topology (OPCP 06, Topology). Anything but an
     // object describes no unit.
