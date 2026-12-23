@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell|mcp__t3-code__(pull_request_.*|comment_on_issue|create_issue)",
+        "hooks": [{ "type": "command", "command": "python \"$CLAUDE_PROJECT_DIR/scripts/private_guard.py\" tool", "timeout": 30 }]
+      }
+    ]
+  }
+}
