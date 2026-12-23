@@ -1624,14 +1624,18 @@ TEST_CASE("Seams are picked on every loop of every object when init() places sev
 
 TEST_CASE("Objects that share their layers get the seams of the object that owns them", "[SeamPlacer]")
 {
-    std::vector<TriangleMesh> meshes;
-    for (size_t i = 0; i < 3; ++ i)
-        meshes.emplace_back(its_make_cube(10, 10, 1));
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict("seam_position", "random");
     Model model;
     Print print;
-    Test::init_print(std::move(meshes), print, model, config);
+    Test::init_print({TriangleMesh(its_make_cube(10, 10, 1))}, print, model, config);
+    // add_object() gives the copies extruder 1, and objects only share layers when their configs match.
+    ModelObject *first = model.objects.front();
+    first->config.set_key_value("extruder", new ConfigOptionInt(1));
+    for (int i = 1; i < 3; ++ i)
+        for (ModelInstance *instance : model.add_object(*first)->instances)
+            instance->set_offset(instance->get_offset() + Vec3d(20. * i, 0., 0.));
+    print.apply(model, config);
     REQUIRE(print.objects().size() == 3);
     print.process();
 

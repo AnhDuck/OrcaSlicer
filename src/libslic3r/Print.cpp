@@ -3615,40 +3615,6 @@ std::map<ObjectID, unsigned int> getObjectExtruderMap(const Print& print) {
     return objectExtruderMap;
 }
 
-// Options are equal when their numbers are within EPSILON, a difference that can still show in the slices.
-static bool options_exactly_equal(const ModelConfig &config1, const ModelConfig &config2)
-{
-    return std::equal(config1.get().cbegin(), config1.get().cend(), config2.get().cbegin(), config2.get().cend(),
-        [](const auto &option1, const auto &option2) {
-            return option1.first == option2.first && *option1.second == *option2.second && option1.second->hash() == option2.second->hash();
-        });
-}
-
-// Whether two objects that are the same, except that each has meshes of its own, get the same layers and support layers.
-static bool separate_meshes_slice_the_same(const PrintObject &object1, const PrintObject &object2)
-{
-    // As in PrintObject::set_instances(), these supports depend on where the object is on the bed.
-    if (object1.has_support_material() && (is_tree(object1.config().support_type.value) || has_bed_exclude_volumes(object1.print()->config())))
-        return false;
-    const ModelObject &model_object1 = *object1.model_object();
-    const ModelObject &model_object2 = *object2.model_object();
-    if (!options_exactly_equal(model_object1.config, model_object2.config))
-        return false;
-    for (size_t i = 0; i < model_object1.volumes.size(); ++i) {
-        const ModelVolume &volume1 = *model_object1.volumes[i];
-        const ModelVolume &volume2 = *model_object2.volumes[i];
-        if (volume1.get_matrix().matrix() != volume2.get_matrix().matrix() || !options_exactly_equal(volume1.config, volume2.config))
-            return false;
-        const indexed_triangle_set &its1 = volume1.mesh().its;
-        const indexed_triangle_set &its2 = volume2.mesh().its;
-        if (volume1.mesh_ptr() != volume2.mesh_ptr() && (its1.indices != its2.indices || its1.vertices != its2.vertices))
-            return false;
-    }
-    return std::equal(model_object1.layer_config_ranges.begin(), model_object1.layer_config_ranges.end(),
-        model_object2.layer_config_ranges.begin(), model_object2.layer_config_ranges.end(),
-        [](const auto &range1, const auto &range2) { return options_exactly_equal(range1.second, range2.second); });
-}
-
 // Slicing process, running at a background thread.
 void Print::process(long long *time_cost_with_cache, bool use_cache)
 {
@@ -3699,7 +3665,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         obj->clear_shared_object();
 
     //add the print_object share check logic
-    auto is_print_object_the_same = [this](const PrintObject* object1, const PrintObject* object2) -> bool{
+    auto is_print_object_the_same = [](const PrintObject* object1, const PrintObject* object2) -> bool{
         if (object1->trafo().matrix() != object2->trafo().matrix())
             return false;
         // Layers are stored relative to center_offset(), which comes from the first instance of each ModelObject, so it
@@ -3715,11 +3681,12 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         if ((has_extruder1 != has_extruder2)
             || (has_extruder1 && model_obj1->config.extruder() != model_obj2->config.extruder()))
             return false;
-        bool separate_meshes = false;
         for (int index = 0; index < model_obj1->volumes.size(); index++) {
             const ModelVolume &model_volume1 = *model_obj1->volumes[index];
             const ModelVolume &model_volume2 = *model_obj2->volumes[index];
             if (model_volume1.type() != model_volume2.type())
+                return false;
+            if (model_volume1.mesh_ptr() != model_volume2.mesh_ptr())
                 return false;
             if (!(model_volume1.get_transformation() == model_volume2.get_transformation()))
                 return false;
@@ -3741,7 +3708,6 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 return false;
             if (model_volume1.config.get() != model_volume2.config.get())
                 return false;
-            separate_meshes |= model_volume1.mesh_ptr() != model_volume2.mesh_ptr();
         }
         //if (!object1->config().equals(object2->config()))
         //    return false;
@@ -3758,8 +3724,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                    return range1.first == range2.first && range1.second.get() == range2.second.get();
                }))
             return false;
-        // Copies loaded from a project hold meshes of their own. A plugin gets to see each of those.
-        return !separate_meshes || (!m_pipeline_plugin_active && separate_meshes_slice_the_same(*object1, *object2));
+        return true;
     };
     int object_count = m_objects.size();
     std::set<PrintObject*> need_slicing_objects;
@@ -3841,16 +3806,6 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         else if (objects.size() > 1)
             parallel_for_first_error(objects.size(), 1, [&process, &objects](size_t i) { process(objects[i]); });
     };
-    // An object that starts to share keeps the layers it sliced itself until it takes over the shared ones. If the slicing
-    // stops before that, they go here: nothing else deletes the layers of an object that shares.
-    ScopeGuard delete_own_layers([this]() {
-        for (PrintObject *obj : m_objects)
-            if (PrintObject *shared_object = std::exchange(obj->m_shared_object, nullptr)) {
-                obj->clear_support_layers();
-                obj->clear_layers();
-                obj->m_shared_object = shared_object;
-            }
-    });
     // The seams need this after the steps below, which leave some cores idle.
     const auto seam_preparation = SeamPlacer::prepare_ahead(*this);
     if (!use_cache) {
@@ -4008,7 +3963,6 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         }
     }
 
-    delete_own_layers.reset();
     for (PrintObject *obj : m_objects)
     {
         if (need_slicing_objects.count(obj) == 0) {
