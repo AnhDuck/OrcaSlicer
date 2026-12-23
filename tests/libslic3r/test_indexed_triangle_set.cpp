@@ -690,3 +690,79 @@ TEST_CASE("A torus has its own segment counts around the ring and around the tub
     // The true torus holds 2 pi^2 r h^2; 21 segments around the tube lose about 1.5 % of it.
     CHECK_THAT(its_mass_properties(torus).volume, WithinRel(2. * PI * PI * r * h * h, 0.02));
 }
+
+namespace {
+// its_face_edge_ids() as it was with std::sort alone, whose order decides which of several triangles at an edge are neighbors.
+std::vector<Vec3i32> face_edge_ids_by_std_sort(const indexed_triangle_set &its)
+{
+    struct Edge {
+        int  low, high, face, face_edge;
+        bool same_vertices(const Edge &rhs) const { return low == rhs.low && high == rhs.high; }
+        bool operator<(const Edge &rhs) const { return low < rhs.low || (low == rhs.low && high < rhs.high); }
+    };
+    std::vector<Edge> edges;
+    for (int face = 0; face < int(its.indices.size()); ++ face)
+        for (int i = 0; i < 3; ++ i) {
+            const int a = its.indices[face][i], b = its.indices[face][(i + 1) % 3];
+            edges.push_back(a > b ? Edge{ b, a, face, - i - 1 } : Edge{ a, b, face, i + 1 });
+        }
+    std::sort(edges.begin(), edges.end());
+    std::vector<Vec3i32> out(its.indices.size(), Vec3i32(-1, -1, -1));
+    int                  id = 0;
+    for (size_t i = 0; i < edges.size(); ++ i) {
+        if (edges[i].face == -1)
+            continue;
+        size_t neighbor = 0;
+        // Neighbors with opposite edges come first.
+        for (bool opposite : { true, false })
+            for (size_t j = i + 1; neighbor == 0 && j < edges.size() && edges[i].same_vertices(edges[j]); ++ j)
+                if (edges[j].face != -1 && (! opposite || edges[i].face_edge * edges[j].face_edge < 0))
+                    neighbor = j;
+        out[edges[i].face](std::abs(edges[i].face_edge) - 1) = id;
+        if (neighbor != 0) {
+            out[edges[neighbor].face](std::abs(edges[neighbor].face_edge) - 1) = id;
+            edges[neighbor].face = -1;
+        }
+        ++ id;
+    }
+    return out;
+}
+} // namespace
+
+TEST_CASE("Triangle edges get the same ids as with std::sort", "[its]")
+{
+    indexed_triangle_set its;
+    const auto           check = [&its] { CHECK(its_face_edge_ids(its) == face_edge_ids_by_std_sort(its)); };
+    SECTION("closed mesh") {
+        its = its_make_sphere(10., PI / 60.);
+        check();
+    }
+    // The middle of each end has an edge to every vertex around it.
+    SECTION("fans of many triangles") {
+        its = its_make_cylinder(10., 20., PI / 300.);
+        check();
+    }
+    SECTION("open mesh") {
+        its = its_make_sphere(10., PI / 30.);
+        its.indices.erase(its.indices.begin(), its.indices.begin() + its.indices.size() / 3);
+        check();
+    }
+    SECTION("flipped triangles") {
+        its = its_make_sphere(10., PI / 30.);
+        for (size_t i = 0; i < its.indices.size(); i += 7)
+            std::swap(its.indices[i](0), its.indices[i](1));
+        check();
+    }
+    SECTION("many triangles at an edge") {
+        // Few vertices for many triangles, large enough for std::sort to mix up equal edges.
+        its.vertices.assign(40, Vec3f::Zero());
+        std::mt19937 random(1);
+        while (its.indices.size() < 2000) {
+            const Vec3i32 face(int(random() % 40), int(random() % 40), int(random() % 40));
+            if (face(0) != face(1) && face(1) != face(2) && face(2) != face(0))
+                its.indices.emplace_back(face);
+        }
+        check();
+    }
+    SECTION("no triangles") { check(); }
+}

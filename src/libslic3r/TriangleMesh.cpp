@@ -547,6 +547,37 @@ struct EdgeToFace {
     bool operator<(const EdgeToFace &other) const { return vertex_low < other.vertex_low || (vertex_low == other.vertex_low && vertex_high < other.vertex_high); }
 };
 
+// Sorts the edges in linear time. Returns false and leaves them alone if more than two of them join the same vertices: which
+// of these become neighbors depends on their order, and that of std::sort has to stay.
+static bool sort_edges_by_vertex(std::vector<EdgeToFace> &edges, size_t num_vertices)
+{
+    // Where the edges of each lower vertex start.
+    std::vector<uint32_t> starts(num_vertices + 1, 0);
+    for (const EdgeToFace &edge : edges) {
+        if (edge.vertex_low < 0 || size_t(edge.vertex_low) >= num_vertices)
+            return false;
+        ++ starts[size_t(edge.vertex_low) + 1];
+    }
+    for (size_t i = 1; i < starts.size(); ++ i)
+        starts[i] += starts[i - 1];
+
+    std::vector<EdgeToFace> sorted(edges.size());
+    std::vector<uint32_t>   next(starts.begin(), starts.end() - 1);
+    for (const EdgeToFace &edge : edges)
+        sorted[next[edge.vertex_low] ++] = edge;
+    for (size_t vertex = 0; vertex < num_vertices; ++ vertex) {
+        const auto begin = sorted.begin() + starts[vertex];
+        const auto end   = sorted.begin() + starts[vertex + 1];
+        // Most vertices have a few edges only, which std::sort sorts by insertion.
+        std::sort(begin, end);
+        for (auto it = begin; end - it > 2; ++ it)
+            if (*it == *(it + 2))
+                return false;
+    }
+    edges = std::move(sorted);
+    return true;
+}
+
 template<typename FaceFilter, typename ThrowOnCancelCallback>
 static std::vector<EdgeToFace> create_edge_map(
     const indexed_triangle_set &its, FaceFilter face_filter, ThrowOnCancelCallback throw_on_cancel)
@@ -571,7 +602,8 @@ static std::vector<EdgeToFace> create_edge_map(
                 }
             }
     throw_on_cancel();
-    std::sort(edges_map.begin(), edges_map.end());
+    if (! sort_edges_by_vertex(edges_map, its.vertices.size()))
+        std::sort(edges_map.begin(), edges_map.end());
 
     return edges_map;
 }
