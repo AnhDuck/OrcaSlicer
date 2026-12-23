@@ -1,7 +1,12 @@
 """What fast_sweep.judge() calls the same, random and different. Run: python -m unittest scripts.tests.test_fast_sweep"""
+import contextlib
+import io
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fast_sweep
@@ -46,6 +51,30 @@ class Judge(unittest.TestCase):
     def test_a_crash_of_the_official_program_excuses_nothing(self):
         self.check("different", [result(CRASH), result(0, "a"), result(0, "a")], result(0, "b"))
         self.check("different", [result(CRASH), result(0, "a"), result(0, "b")], result(0, "c"), self.FUZZY)
+
+
+class Slices(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def test_the_first_crash_of_the_official_program_is_not_forgotten(self):
+        project = self.folder / "cube.3mf"
+        project.write_bytes(b"cube")
+        official = iter([result(CRASH), result(0, "a"), result(0, "a"), result(0, "a")])
+        with mock.patch.object(fast_sweep, "slice_plate", lambda program, *_: next(official) if program == "official" else result(0, "a")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            different = fast_sweep.compare("official", "ours", "ours", [("cube", {"plate": "cube"}, project)], self.folder, 1, {})
+        self.assertEqual(different, ["cube"])
+
+    def test_an_empty_file_is_no_gcode(self):
+        def run(command, cwd, **_):
+            (cwd / "plate_1.gcode").touch()
+            return types.SimpleNamespace(returncode=0)
+
+        with mock.patch.object(fast_sweep.subprocess, "run", run):
+            self.assertEqual(fast_sweep.slice_plate("ours", "cube.3mf", self.folder / "out"), [0, None, "", None])
 
 
 if __name__ == "__main__":
