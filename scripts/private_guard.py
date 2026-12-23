@@ -123,7 +123,7 @@ def any_of(values):
 
 def spelled(term):
     """ "Elm Street" is also Elm-Street, elm_street, ElmStreet and Elm%20Street """
-    return "(?:" + "|".join(r"(?:[\s_+-]|%20)*".join(any_of({w}) if f == fold(term) else re.escape(w) for w in re.split(r"[\s_-]+", f) if w) for f in forms(term)) + ")"
+    return r"(?:[\s_+-]|%20)*".join(any_of({w}) for w in re.split(r"[\s_-]+", term) if w)
 
 
 def rules(computer):
@@ -307,7 +307,7 @@ def by_whom(where, names, mails, looking):
     """Someone else's name and address stay with their work. Ours must not be there, under whatever name."""
     exact = [rule for rule in looking if rule[0] != ANY_MAIL]
     bad = [f"{where}who made it: {w}" for w in sorted({w for x in (*names, *mails) for w in hits(x, exact)})]
-    if not re.search(r"@users\.noreply\.github\.com$|^noreply@(?:github|anthropic)\.com$", mails[-1]):
+    if any(name == names[-1] and not re.search(r"@users\.noreply\.github\.com$|^noreply@(?:github|anthropic)\.com$", mail) for name, mail in zip(names, mails)):
         bad.append(where + "it was made with a real e-mail address. Set GitHub's no-reply address: git config user.email ID+NAME@users.noreply.github.com")
     return bad
 
@@ -363,6 +363,9 @@ WRITES = {"pr": {"create", "new", "edit", "comment", "review", "close", "reopen"
 SIGNED = "pr merge", "pr update-branch", "pr revert"
 SIGNED_PATH = re.compile(r"(?:https://api\.github\.com)?/?repos/\S+?/(?:pulls/[^/\s]+/(?:merge|update-branch)|merges|contents/\S+|git/commits)$")
 SIGNED_QUERY = re.compile(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeBranch|updatePullRequestBranch|revertPullRequest|createCommitOnBranch)\b")
+# Options with a value that is not a file to upload
+WITH_TEXT = {"release": {"-t", "--title", "-n", "--notes", "--target", "--discussion-category", "--notes-start-tag", "-R", "--repo"},
+             "gist": {"-d", "--desc", "-f", "--filename", "-r", "--remove"}}
 UPLOADS = "release create", "release new", "release upload", "gist create", "gist new", "gist edit"
 SENDING_TOOLS = re.compile(r"^mcp__t3[-_]code__(?:pull_request_(?:create|update|respond|review|merge)|comment_on_issue|create_issue)$")
 LOCAL = {"cwd", "environmentId", "threadId", "projectId", "repository", "host"}       # what a tool does not publish
@@ -381,14 +384,15 @@ def gh_writes(args):
     if not rest:
         return None
     if rest[0] == "api":
-        method = next((m[1] or after for word, after in zip(args, [*args[1:], ""]) if (m := re.fullmatch(r"(?:-X|--method)=?(\w*)", word))), None)
-        sends = any(re.match(r"-[fF]|--(?:field|raw-field|input)\b", word) for word in args)
+        method = next((m[1] or after for word, after in zip(args, [*args[1:], ""]) if (m := re.fullmatch(r"(?:-i?X|--method)=?(\w*)", word))), None)
+        sends = any(option for option, _ in pieces(args, "api"))
         return "api" if (method or ("POST" if sends else "GET")).upper() not in ("GET", "HEAD") else None
     return " ".join(rest[:2]) if len(rest) > 1 and rest[1] in WRITES.get(rest[0], ()) else None
 
 
 def pieces(args, writes):
-    """[(option, its value)] for the options that name a file or a field, however they are joined, and (None, word) for the rest."""
+    """[(option, its value)] for the options that name a file or a field, however they are joined, ("text", value) for other options of an upload,
+    and (None, word) for the rest."""
     takes = {"-f", "-F", "--field", "--raw-field", "--input"} if writes == "api" else {"-F", "--body-file", "--notes-file", "-T", "--template"}
     switches = {"api": "i", "pr review": "acr"}.get(writes, "defw")          # may stand before another letter, as in -dF FILE
     words = iter(args)
@@ -396,6 +400,8 @@ def pieces(args, writes):
         short = re.match(rf"-[{switches}]*([fFT])=?(.*)$", word, re.S)
         if word in takes:
             yield word, next(words, "")
+        elif word in WITH_TEXT.get(writes.split()[0], ()):
+            yield "text", next(words, "")
         elif short and "-" + short[1] in takes:
             yield "-" + short[1], short[2] or next(words, "")
         elif joined := re.match(r"(--[\w-]+)=(.*)$", word, re.S):
@@ -428,6 +434,18 @@ def gh(args, looking, stdin):
                 what.add(f"a picture, model, log or binary file nobody looked at. If nothing in it is private, add this line to {SEEN}: {blob} {shown(Path(name).name, looking)}")
         for part in readable(data):
             text(part)
+        if writes == "api":
+            try:
+                said(json.loads(data))
+            except ValueError:
+                pass            # not JSON
+
+    def said(value):
+        """What JSON says: in its own spelling, a new line is a letter before the next word."""
+        for part in [*value, *value.values()] if isinstance(value, dict) else value if isinstance(value, list) else ():
+            said(part)
+        if isinstance(value, str):
+            text(value)
 
     for option, value in pieces(args, writes):
         if option in ("-f", "-F", "--field", "--raw-field") and writes == "api":
@@ -439,9 +457,12 @@ def gh(args, looking, stdin):
                 text(value)
         elif option in ("-T", "--template") and not Path(value).is_file():
             text(value)         # the name of one that is in the repository
+        elif option == "text":
+            text(value)
         elif option:
             file(value)
-        elif writes in UPLOADS and not value.startswith("-") and (found := [value] if Path(value).is_file() else glob.glob(value.partition("#")[0])):
+        elif writes in UPLOADS and not value.startswith("-") and (
+                found := [value] if Path(value).is_file() else [f for f in glob.glob(value.partition("#")[0]) if Path(f).is_file()]):
             text(value.partition("#")[2])
             for name in found:
                 file(name, upload=True)
@@ -453,7 +474,7 @@ def gh(args, looking, stdin):
             text(re.sub(r"^-\w=?", "", value))      # -bTEXT
     if writes in ("gist create", "gist new") and ("-" in args or not uploaded):
         file("-", upload=True)
-    if writes == "api" and "graphql" in args and any(SIGNED_QUERY.search(t) for t in texts):
+    if writes == "api" and {"graphql", "/graphql"} & set(args) and any(SIGNED_QUERY.search(t) for t in texts):
         return MERGE
     return f"This has {'; '.join(sorted(what))}. Everybody can read it on GitHub: write it without." if what else None
 
@@ -512,7 +533,8 @@ def unquoted(source, escape):
 def commands(source, escape):
     """(git or gh, its words) for each call in a shell command."""
     source = re.sub(re.escape(escape) + r"\r?\n", " ", source)
-    source = re.sub(r"<<-?\s*(['\"]?)(\w+)\1[\s\S]*?\n\s*\2(?=[\s)]|$)|@'\r?\n[\s\S]*?\n'@|@\"\r?\n[\s\S]*?\n\"@", " TEXT ", source)
+    source = re.sub(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n(?:[\s\S]*?\n)??[ \t]*\2(?=[\s)]|$)", r" \3 ", source)
+    source = re.sub(r"@'\r?\n[\s\S]*?\n'@|@\"\r?\n[\s\S]*?\n\"@", " TEXT ", source)
     for m in COMMAND.finditer(unquoted(source, escape)):
         yield m[1].lower(), re.sub(r"\d?>>?\s*\S+", " ", m[2]).split()
 
@@ -640,7 +662,7 @@ COMPUTER = real({"home": {"creep"}, "devices": {"laptop", "Pixel 7", "DESKTOP-1A
 LEAKS = real([
     "# Creep's PC runs this at night", "Creep\u2019s PC", 'say("Creep")', "Creep_notes.txt", "as Creep asked", "build in C:\\\\Use¦rs\\\\Creep\\\\scratch", "/c/Use¦rs/Creep/x", "C--Users-creep--t3-worktrees", "/ho¦me/creep/orca",
     "creep@laptop", "desktop-1a2b3c4", "Creeps-S24 is off limits", "http://192.168.7.31:8080", "host:100.8¦1.2.3", "[fd7a:115c:a1e0::1]:47990", "https://laptop.tail0a1b2c.ts.n¦et:8443/",
-    "Someone@¦quill.example", "mail somebody.else@¦gmail.com", "by quillfeather", "jos\u00e9-garc\u00eda.txt", "jose garcia", "JOS\u00c9 GARC\u00cdA", "Qu\u00edllfeather", "lives at 12 elm street", "12-Elm-Street", "12%20Elm%20Street", "gyro_bracket_v2.3mf", "GyroBracketV2", "por José García",
+    "Someone@¦quill.example", "mail somebody.else@¦gmail.com", "by quillfeather", "jos\u00e9-garc\u00eda.txt", "jose garcia", "Jos\u00e9 garc\u00eda", "jos\u00e9 Garc\u00eda", "JOS\u00c9 GARC\u00cdA", "Qu\u00edllfeather", "lives at 12 elm street", "12-Elm-Street", "12%20Elm%20Street", "gyro_bracket_v2.3mf", "GyroBracketV2", "por José García",
     "-----BEGIN PRI¦VATE KEY-----\n" + "MIIEvQIBADANBg" * 3, "ghp_" + "a1B2" * 9, "sk-ant-" + "a1B2" * 9,
     # by their form alone, also on GitHub
     "D:\\Use¦rs\\jsmith\\orca\\build", "/Use¦rs/jsmith/orca/build", "/ho¦me/jsmith/orca/", "box.tail9f8e7d.ts.n¦et", "http://100.9¦9.3.4/",
@@ -661,6 +683,7 @@ STOPPED = real([
     ("Bash", "git push --no-verify origin x"), ("Bash", "git commit -n -m x"), ("Bash", "git commit -anm x"), ("Bash", "git -c core.hooksPath=/dev/null push"), ("Bash", "git -C /tmp commit --no-verify"), ("Bash", "git config core.hooksPath x"),
     ("PowerShell", "$url = gh pr create -t x -b $body"), ("PowerShell", '& "C:\\Program Files\\GitHub CLI\\gh.exe" pr create -t x'), ("Bash", 'echo "$(gh pr create -t x -b "$body")"'), ("PowerShell", "$x = git push --no-verify"),
     ("Bash", "# don't\ngh pr comment 1 -b x"), ("Bash", 'pwsh -NoProfile -Command "gh pr comment 1 -b x"'), ("Bash", "echo 1 | xargs -n1 gh issue close"), ("Bash", "gh pr update-branch 1"),
+    ("Bash", "cat <<'EOF' | gh pr comment 1 -F -\nx\nEOF"), ("Bash", "cat > b.md <<'EOF' && gh pr comment 1 -F b.md\nx\nEOF"), ("Bash", "gh api repos/x/y/issues/1/comments -iF body=@-"),
     ("mcp__t3-code__pull_request_create", {"title": "a", "body": "Creep's plates"}), ("mcp__t3_code__pull_request_create", {"title": "a", "body": "Creep's plates"}),
     ("mcp__t3_code__comment_on_issue", {"comments": [{"body": "at 12 Elm Street"}]}), ("mcp__t3-code__pull_request_merge", {"number": 1}), ("mcp__t3-code__create_issue", {"body": "C:/Use¦rs/creep"}),
 ])
@@ -678,9 +701,10 @@ NOT_SENT = real([
     ["api", "x", "-f", "body=by Quillfeather"], ["api", "x", "--input", "FILE"], ["release", "upload", "v1", "FILE"], ["gist", "create", "FILE"], ["pr", "comment", "1", "-F", "-"], ["pr", "merge", "1"], ["pr", "comment", "1", "-FFILE"],
     ["api", "x", "--field=body=@FILE"], ["api", "x", "-Fbody=@FILE"], ["api", "x", "-Fbody=@-"], ["gist", "create", "--public", "-"], ["gist", "create"], ["pr", "create", "-dF", "FILE"], ["pr", "comment", "1", "-bCreep"],
     ["api", "-X", "PUT", "repos/x/y/pulls/7/merge"], ["api", "graphql", "-f", "query=mutation{mergePullRequest(input:{})}"], ["api", "-XPUT", "/repos/x/y/contents/a.txt", "-f", "message=a"], ["issue", "create", "-T", "FILE"],
+    ["api", "x", "--input", "JSON"], ["api", "graphql", "--input", "QUERY"], ["api", "x", "-iF", "body=@FILE"], ["gist", "create", "--filename", "CLEAN"], ["release", "create", "v1", "-t", "Creep"],
 ])
 SENT = real([["pr", "comment", "1", "-b", "Twice as fast"], ["pr", "view", "1"], ["api", "repos/x/y"], ["issue", "close", "3", "-R", "x/y"], ["api", "graphql", "-f", "query=query{viewer{login}}"], ["api", "x", "-F", "body=@CLEAN"], ["pr", "create", "-t", "a", "-F", "CLEAN"],
-             ["issue", "create", "--template", "bug_report.yml", "-t", "a"], ["pr", "create", "--help"], ["api", "repos/x/y/issues/1/comments", "-f", "body=see /merges and mergePullRequest"], ["api", "repos/x/y/pulls/7/merge"]])
+             ["issue", "create", "--template", "bug_report.yml", "-t", "a"], ["pr", "create", "--help"], ["release", "create", "v1", "--title", "scripts", "-n", "a", "CLEAN"], ["api", "repos/x/y/issues/1/comments", "-f", "body=see /merges and mergePullRequest"], ["api", "repos/x/y/pulls/7/merge"]])
 
 
 def test():
@@ -697,8 +721,13 @@ def test():
         Path(folder, "Creep").mkdir()
         clean = Path(folder, "Creep/clean.txt")
         clean.write_text("Twice as fast")
-        wrong += [f"sent: gh {args}" for args in NOT_SENT if not gh([a.replace("FILE", str(leak)) for a in args], lambda: looking, lambda: b"Creep's")]
-        wrong += [f"did not send: gh {args}" for args in SENT if gh([a.replace("CLEAN", str(clean)) for a in args], lambda: looking, lambda: b"")]
+        escaped, query = Path(folder, "a.json"), Path(folder, "q.json")
+        escaped.write_text(json.dumps({"comments": [{"body": "x\nQuillfeather"}]}))
+        query.write_text(json.dumps({"query": "mutation{\nmergePullRequest(input:{})}"}))
+        there = {"FILE": str(leak), "CLEAN": str(clean), "JSON": str(escaped), "QUERY": str(query)}
+        filled = lambda args: [re.sub("|".join(there), lambda m: there[m[0]], a) for a in args]
+        wrong += [f"sent: gh {args}" for args in NOT_SENT if not gh(filled(args), lambda: looking, lambda: b"Creep's")]
+        wrong += [f"did not send: gh {args}" for args in SENT if gh(filled(args), lambda: looking, lambda: b"")]
     with zipfile.ZipFile(made := io.BytesIO(), "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("Metadata/model.config", "<x designer='Quillfeather'/>" * 50)
     for what, data in {"in a project file": made.getvalue(), "in a program": b"\0\1" + real("C:/Use¦rs/creep/src/main.cpp").encode("utf-16-le") + b"\0", "in Windows text": "by Quillfeather".encode("utf-16")}.items():
@@ -716,7 +745,8 @@ def test():
     if not in_diff("", "", b":000000 160000 " + b"0" * 40 + b" " + b"1" * 40 + b" A\0libs/Quillfeather\0", looking):
         wrong.append("missed the name of another repository")
     nobody = "1+x@users.noreply.github.com"
-    if not by_whom("", ["Dev", "Robot"], [real("someone@¦quill.example"), nobody], looking) or by_whom("", ["Ann Other", "x"], [real("ann@¦gmail.com"), nobody], looking):
+    if not by_whom("", ["Dev", "Robot"], [real("someone@¦quill.example"), nobody], looking) or by_whom("", ["Ann Other", "x"], [real("ann@¦gmail.com"), nobody], looking) \
+            or not by_whom("", ["x", "x"], [real("ann@¦gmail.com"), nobody], looking):
         wrong.append("misjudges who made a commit")
     if shown("assets/Creep_notes/a.txt", looking) != "assets/…/a.txt":
         wrong.append("a refusal shows a personal folder name")
