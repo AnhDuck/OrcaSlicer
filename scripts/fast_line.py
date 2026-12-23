@@ -7,8 +7,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import fast_limits
-
 BUILDS = {"build", "quick", "deps", "test"}
 HEAVY = BUILDS | {"check", "sweep", "repeat", "compare", "profile"}
 WAITED = "FAST_LINE_WAITED"
@@ -34,7 +32,7 @@ def end_together():
 
 def start(job, names, size):
     """Start this same command again once there is memory for it, and return its exit code. None: do the job here.
-    size: how much a build compiles, because one file says nothing about the memory for a hundred."""
+    size: how much a build compiles and under which limit, because one file says nothing about the memory for a hundred."""
     if waited() or job not in HEAVY or os.name != "nt":
         return None
     line = Path(os.environ.get("RAMQ_HOME") or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ram-queue") / "ramq.py"
@@ -43,8 +41,8 @@ def start(job, names, size):
             sys.exit(f"fast.py: the PC's memory line is missing {line}. Run its ramq.py install again from the repository that keeps it.")
         return None
     end_together()
-    # By day a job may use less memory. The labels of builds change all the time, so only a build's targets count.
-    key = " ".join([job, *(sorted(names) if job in BUILDS else []), size, fast_limits.mode()])
+    # The labels of builds change all the time, so only a build's targets count.
+    key = " ".join([job, *(sorted(names) if job in BUILDS else []), size])
     return subprocess.run([sys.executable, str(line), "run", "--project", "OrcaSlicer", "--guess", "8,10" if job in BUILDS else "4,6",
                            "--label", " ".join(["OrcaSlicer", job, *names[:3]]), "--key", key,
                            "--", sys.executable, *sys.argv], env={**os.environ, WAITED: size}).returncode
