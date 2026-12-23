@@ -72,7 +72,6 @@
 
 #include <boost/algorithm/string.hpp>
 #include <boost/nowide/convert.hpp>
-#include <boost/nowide/cstdlib.hpp>
 
 // Spirit v2.5 allows you to suppress automatic generation
 // of predefined terminals to speed up complation. With
@@ -127,7 +126,20 @@ void PlaceholderParser::update_timestamp(DynamicConfig &config)
     time_t rawtime = fixed_time.value_or(0);
     if (!fixed_time)
         time(&rawtime);
-    struct tm* timeinfo = fixed_time ? gmtime(&rawtime) : localtime(&rawtime);
+    // Several threads make parsers at once, and gmtime() and localtime() return a buffer that they may share.
+    std::tm  buffer{};
+    std::tm *timeinfo = &buffer;
+#ifdef _WIN32
+    if (fixed_time)
+        gmtime_s(&buffer, &rawtime);
+    else
+        localtime_s(&buffer, &rawtime);
+#else
+    if (fixed_time)
+        gmtime_r(&rawtime, &buffer);
+    else
+        localtime_r(&rawtime, &buffer);
+#endif
 
     {
         std::ostringstream ss;
@@ -150,8 +162,10 @@ void PlaceholderParser::update_timestamp(DynamicConfig &config)
 
 void PlaceholderParser::update_user_name(DynamicConfig &config)
 {
-    const char* user = boost::nowide::getenv("USER") ? boost::nowide::getenv("USER") : boost::nowide::getenv("USERNAME") ? boost::nowide::getenv("USERNAME") : "unknown";
-    config.set_key_value("user", new ConfigOptionString(user));
+    std::optional<std::string> user = environment_variable("USER");
+    if (!user)
+        user = environment_variable("USERNAME");
+    config.set_key_value("user", new ConfigOptionString(user.value_or("unknown")));
 }
 
 static inline bool opts_equal(const DynamicConfig &config_old, const DynamicConfig &config_new, const std::string &opt_key)
