@@ -1747,7 +1747,7 @@ private:
     int     m_modified_count {0};
     //BBS
     ConflictResultOpt m_conflict_result;
-    FakeWipeTower     m_fake_wipe_tower;
+    FakeWipeTower     m_fake_wipe_tower {};
     bool              m_has_auto_filament_map_result{false};
     
     std::vector<std::set<int>> m_geometric_unprintable_filaments;

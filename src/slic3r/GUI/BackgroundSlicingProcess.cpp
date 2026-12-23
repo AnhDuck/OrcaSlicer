@@ -954,6 +954,7 @@ StringObjectException BackgroundSlicingProcess::validate(std::vector<StringObjec
 {
     assert(m_print != nullptr);
     assert(m_print == m_fff_print);
+    this->stop_ahead();
 
     m_fff_print->set_machine(Machine::from_bambu_flag(GUI::wxGetApp().preset_bundle->is_bbl_vendor()));
     return m_print->validate(warnings, collison_polygons, height_polygons);
