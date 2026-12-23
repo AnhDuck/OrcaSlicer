@@ -187,6 +187,13 @@ def check(label, rounds):
     return 1 if different else 0
 
 
+def refusal(log):
+    """The program's last messages above the level of information, without the times, threads and addresses that differ in every run."""
+    lines = [re.sub(r"^\[[^\]]*\]\s*\[0x[0-9a-f]+\]\s*", "", x.strip()) for x in log]
+    serious = [x for x in lines if x and "found error, exit" not in x and not re.match(r"\[(trace|debug|info)\s*\]", x)]
+    return " | ".join(re.sub(r"\b(0x)?[0-9A-Fa-f]{16}\b", "ADDRESS", x) for x in serious[-3:])
+
+
 def sweep(label, names):
     """Speed does not matter here, so a few slice at once. The official results are kept by the contents of the project."""
     import concurrent.futures
@@ -201,7 +208,7 @@ def sweep(label, names):
         result = run(program, path, 1, OUT / "sweep" / kind / name)
         log = (OUT / "sweep" / kind / name / "log.txt").read_text(errors="replace").splitlines()
         # A refused project must be refused for the same reason.
-        reason = "" if result["rc"] == 0 else next((x.strip() for x in reversed(log) if x.strip() and "found error, exit" not in x), "")
+        reason = "" if result["rc"] == 0 else refusal(log)
         return [result["rc"], result["hash"], reason]
 
     def one(project):

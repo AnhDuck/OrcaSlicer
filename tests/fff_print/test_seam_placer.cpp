@@ -1595,7 +1595,7 @@ TEST_CASE("Seams are picked on every loop of every object when init() places sev
     const size_t object_count = 16;
     std::vector<TriangleMesh> meshes;
     for (size_t i = 0; i < object_count; ++ i)
-        meshes.emplace_back(its_make_cube(10, 10, 1));
+        meshes.emplace_back(its_make_cube(10 + 0.1 * i, 10, 1)); // Equal objects would share the seams of one.
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict("seam_position", "random"); // Random needs no visibility ray tracing.
     Model model;
@@ -1620,4 +1620,38 @@ TEST_CASE("Seams are picked on every loop of every object when init() places sev
     }
     REQUIRE(loops >= object_count);
     CHECK(picked == loops);
+}
+
+TEST_CASE("Objects that share their layers get the seams of the object that owns them", "[SeamPlacer]")
+{
+    std::vector<TriangleMesh> meshes;
+    for (size_t i = 0; i < 3; ++ i)
+        meshes.emplace_back(its_make_cube(10, 10, 1));
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict("seam_position", "random");
+    Model model;
+    Print print;
+    Test::init_print(std::move(meshes), print, model, config);
+    REQUIRE(print.objects().size() == 3);
+    print.process();
+
+    SeamPlacer placer;
+    placer.init(print, [] {});
+
+    size_t sharing = 0;
+    for (const PrintObject *object : print.objects()) {
+        if (object->get_shared_object() != nullptr)
+            ++ sharing;
+        for (size_t layer_idx = 0; layer_idx < object->layers().size(); ++ layer_idx) {
+            // As place_seam() looks them up.
+            const Layer *layer = object->layers()[layer_idx];
+            const std::vector<PrintObjectSeamData::LayerSeams> &layers = placer.m_seam_per_object.at(layer->object()).layers;
+            REQUIRE(layers.size() == object->layers().size());
+            REQUIRE_FALSE(layers[layer_idx].perimeters.empty());
+            for (const SeamPlacerImpl::Perimeter &perimeter : layers[layer_idx].perimeters)
+                CHECK(perimeter.finalized);
+        }
+    }
+    // Proves that the case is covered.
+    CHECK(sharing == 2);
 }
