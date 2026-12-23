@@ -221,6 +221,7 @@ jobs:
             scripts
             tests/data
             resources/profiles/BBL
+            resources/profiles/OrcaFilamentLibrary
       - uses: actions/cache/restore@v6
         with:
           path: build/OrcaSlicer
