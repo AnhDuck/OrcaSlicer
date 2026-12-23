@@ -82,7 +82,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.which }}
-    needs: dependencies
+    needs: [private, dependencies]
     strategy:
       fail-fast: false
       matrix:

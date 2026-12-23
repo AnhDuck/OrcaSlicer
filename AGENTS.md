@@ -19,6 +19,8 @@ cmake --build . --config Release --target ALL_BUILD -- -m
 
 In this fork, build and measure with `python scripts/fast.py`, as one background command. Read `docs/enforcement-log.md` before changing a guard.
 
+This fork is public. Write on GitHub only with `python scripts/private_guard.py gh …`, which takes the arguments of `gh` and searches the texts and files for personal information first. Run `python scripts/private_guard.py install` once in a new clone.
+
 ## Testing
 
 Catch2 framework. Tests in `tests/`; see [tests/AGENTS.md](tests/AGENTS.md) for where a new test belongs and the conventions to follow.

@@ -4,6 +4,7 @@ passwords and private print projects.
   python scripts/private_guard.py install       # once per clone: git then asks here before every commit and push
   python scripts/private_guard.py commits REV…  # search these commits, given as for git rev-list; "--mine" for all that are not upstream's
   python scripts/private_guard.py files FILE…   # search files, also inside a .zip or .3mf
+  python scripts/private_guard.py gh ARGS…      # like gh, but searches the texts and files first. The only way for agents to write on GitHub
   python scripts/private_guard.py test          # real leaks and real false alarms
 
 What is personal is read from this computer and from ~/.agents/private-terms.txt, and is never shown or stored here. In that file each line
@@ -16,11 +17,11 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import unicodedata
 import zipfile
 from pathlib import Path
@@ -51,8 +52,11 @@ def git(*command, input=None, ok=(0,)):
 
 # ---- what is personal ----
 
-def fold(text):
-    """Without accents, which would hide a name."""
+def fold(text, only_names=False):
+    """Without accents, which would hide a name. Without its accents, a common word can equal a name, as in Vietnamese: those start small."""
+    if only_names:
+        text = re.sub(r"[^\W\d_]+", lambda word: word[0] if word[0][0].islower() else fold(word[0]), unicodedata.normalize("NFKC", text))
+        return text.replace("\u2019", "'")
     return re.sub("[\u0300-\u036f]", "", unicodedata.normalize("NFKD", text)).replace("\u2019", "'")
 
 
@@ -102,6 +106,7 @@ def this_computer():
     return {kind: {v for v in values if v} for kind, values in computer.items()}
 
 
+ANY_MAIL = "an e-mail address"
 START, END = r"(?<![^\W_])", r"(?![^\W_])"
 
 
@@ -123,10 +128,10 @@ def rules(computer):
         ("a sign-in link", r"\botpauth(?:-migration)?://\w|\btskey-[a-z]+-\w{8,}", ["otpauth", "tskey-"]),
         ("a Tailscale address", r"(?i)\btail[0-9a-f]{4,8}\.ts\.net\b(?<!tail1234\.ts\.net)", [".ts.net"]),
         ("a Tailscale address", r"(?<![\w.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![\w.]*\w)", ["100."]),
-        ("a home folder", rf"(?i)(?:\b[a-z]:|/mnt/[a-z]|(?<!\w)/[a-z])?[\\/]+users[\\/]+(?!(?:{NOBODY}){END})(?=[^\W_])[\w.-]+(?=[\\/])", ["users"]),
+        ("a home folder", rf"(?:(?i:\b[a-z]:|/mnt/[a-z]|(?<![\w.])/[a-z])[\\/]+(?i:users)|(?<![\w.)}}>*-])/Users)[\\/]+(?!(?i:{NOBODY}){END})(?=[^\W_])[\w.-]+(?=[\\/])", ["users"]),
         ("a home folder", rf"(?<![\w.])/home/(?!(?:{NOBODY}|pi|linuxbrew|build(?:er)?|orca\w*){END})[a-z][\w-]*(?=/)", ["/home/"]),
         # Not: made-up addresses, no-reply ones, git's own and icon@2x.png
-        ("an e-mail address", r"(?i)(?<![\w.%/:-])(?!(?:git@git(?:hub|lab)|(?:no-?reply|support)@(?:anthropic|github))\.com(?![\w-]))\w[\w.%+-]*@"
+        (ANY_MAIL, r"(?i)(?<![\w.%/:-])(?!(?:git@git(?:hub|lab)|(?:no-?reply|support)@(?:anthropic|github))\.com(?![\w-]))\w[\w.%+-]*@"
                               r"(?!users\.noreply\.github\.com|\d+(?:\.\d+)?x\b)(?!(?:[\w-]+\.)*(?:example\.(?:com|org|net)|example|test|invalid|local|localhost)(?![\w.-]*\w))"
                               r"(?:[a-z0-9-]+\.)+(?!(?:service|target|timer|socket|py|js|ts|h|hpp|cpp|c|json|yml|yaml|md|txt|html|css|png|svg|git)(?![\w-]))[a-z]{2,}(?![\w-])", ["@"]),
     ]
@@ -178,7 +183,7 @@ def readable(data, depth=0):
 
 def hits(text, looking):
     """{what is personal in it}"""
-    text = text if text.isascii() else fold(text)
+    text = text if text.isascii() else fold(text, only_names=True)
     small, found = text.lower(), set()
     if len(small) != len(text):         # a few letters get longer in small print
         text = small = "".join(c if len(c.lower()) == 1 else "?" for c in text)
@@ -257,8 +262,15 @@ def seen():
 
 def in_diff(where, diff, raw, looking):
     """What must not go out in one commit, or in the one about to be made."""
-    bad = []
-    for name, number, line in added(diff):
+    bad, block, last = [], [], None
+    keys = [rule for rule in looking if rule[0] == "a private key"]        # the one thing that is only recognized over several lines
+    for name, number, line in [*added(diff), (None, 0, "")]:
+        if last != (name, number - 1):
+            if hits("\n".join(block), keys):
+                bad.append(f"{where}{shown(last[0], looking)}:{last[1]}: a private key")
+            block = []
+        block.append(line.rstrip("\r"))
+        last = name, number
         what = hits(line, looking)
         if what and not published(line):
             bad += [f"{where}{shown(name, looking)}:{number}: {w}" for w in sorted(what)]
@@ -267,13 +279,16 @@ def in_diff(where, diff, raw, looking):
         sides = len(about) - len(about.lstrip(b":"))
         fields = about.lstrip(b":").decode().split()
         mode, blob, name = fields[sides], fields[2 * sides + 1], name.decode("utf-8", "replace")
-        if set(blob) == {"0"} or mode == "160000":
+        if set(blob) == {"0"}:
             continue            # removed
         bad += [f"{where}{shown(name, looking)}: its name has {w}" for w in sorted(hits(name, looking))]
+        if mode == "160000":
+            continue            # another repository
         data = git("cat-file", "blob", blob)
-        if (LOOK.search(name) or b"\0" in data[:8192]) and blob not in looked:
-            for w in sorted({w for part in readable(data) for w in hits(part, looking)}):
-                bad.append(f"{where}{shown(name, looking)}: {w}")
+        if not (LOOK.search(name) or b"\0" in data[:8192]):
+            continue
+        bad += [f"{where}{shown(name, looking)}: {w}" for w in sorted({w for part in readable(data) for w in hits(part, looking)})]
+        if blob not in looked:
             bad.append(f"{where}{shown(name, looking)}: a picture, model, log or binary file nobody looked at. Open it; if nothing in it is private, add this line to {SEEN}: {blob} {shown(name, looking)}")
     return bad
 
@@ -281,109 +296,173 @@ def in_diff(where, diff, raw, looking):
 DIFF = "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0"
 
 
-def in_commits(asked, looking, whole):
-    """whole: this computer's own commits, so whoever made them must be nobody."""
+def by_whom(where, names, mails, looking):
+    """Someone else's name and address stay with their work. Ours must not be there, under whatever name."""
+    exact = [rule for rule in looking if rule[0] != ANY_MAIL]
+    bad = [f"{where}who made it: {w}" for w in sorted({w for x in (*names, *mails) for w in hits(x, exact)})]
+    if not re.search(r"@users\.noreply\.github\.com$|^noreply@(?:github|anthropic)\.com$", mails[-1]):
+        bad.append(where + "it was made with a real e-mail address. Set GitHub's no-reply address: git config user.email ID+NAME@users.noreply.github.com")
+    return bad
+
+
+def in_commits(asked, looking):
     commits = git("rev-list", "--reverse", *asked).decode().split()
     bad = []
     for commit in commits:
         about = git("show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", commit).decode("utf-8", "replace")
         author, author_mail, committer, committer_mail, message = about.split("\0", 4)
         where = f"commit {commit[:9]}: "
-        if whole and not re.search(r"@users\.noreply\.github\.com$|^noreply@(?:github|anthropic)\.com$", committer_mail):
-            bad.append(where + "it was made with a real e-mail address. Set GitHub's no-reply address: git config user.email ID+NAME@users.noreply.github.com")
-        elif whole and committer == author and author_mail != committer_mail and "noreply" not in author_mail:
-            bad.append(where + "its author has a real e-mail address")
-        bad += [f"{where}who made it: {w}" for w in sorted(hits(f"{author}\n{committer}", looking))]
-        bad += [f"{where}its message has {w}" for w in sorted({w for line in message.splitlines() for w in hits(line, looking)})]
-        shape = ["diff-tree", "--root", "--no-commit-id", "-r", "--cc"]
-        bad += in_diff(where, git(*shape, "-p", *DIFF, commit).decode("utf-8", "replace"), git("diff-tree", "--root", "--no-commit-id", "-r", "-c", "--raw", "-z", "--no-renames", "--no-abbrev", commit), looking)
+        bad += by_whom(where, (author, committer), (author_mail, committer_mail), looking)
+        bad += [f"{where}its message has {w}" for w in sorted(hits(message, looking))]
+        shape = ["diff-tree", "--root", "--no-commit-id", "-r"]
+        bad += in_diff(where, git(*shape, "--cc", "-p", *DIFF, commit).decode("utf-8", "replace"),
+                       git(*shape, "-c", "--raw", "-z", "--no-renames", "--no-abbrev", commit), looking)
     return bad, f"{len(commits)} commit{'s' * (len(commits) != 1)}"
 
 
-# ---- what an agent is about to write on GitHub ----
+def in_push(remote, lines, looking):
+    """What git is about to send, one "<our ref> <our object> <their ref> <their object>" a line."""
+    bad, counts = [], []
+    # Published already: the official project, and what this very remote has
+    known = ["--not", "--remotes=upstream", *([f"--remotes={remote}"] if re.fullmatch(r"[\w.-]+", remote) else [])]
+    for line in lines:
+        _, new, theirs, _ = line.split()
+        if set(new) == {"0"}:
+            continue            # deleted there
+        bad += [f"the name of the branch or tag has {w}" for w in sorted(hits(theirs, looking))]
+        while git("cat-file", "-t", new).strip() == b"tag":
+            head, _, message = git("cat-file", "tag", new).decode("utf-8", "replace").partition("\n\n")
+            tagger = re.search(r"^tagger (.*) <(.*)>", head, re.M)
+            bad += by_whom("the tag: ", [tagger[1]], [tagger[2]], looking) if tagger else []
+            bad += [f"the tag's description has {w}" for w in sorted(hits(message, looking))]
+            new = head.split()[1]
+        more, count = in_commits([new, *known], looking)
+        bad += more
+        counts.append(count)
+    return bad, ", ".join(counts) or "nothing new"
+
+
+# ---- writing on GitHub ----
 
 MERGE = ("GitHub signs a merge made there with the full name on the owner's profile. Merge here and push, which also closes the pull request: "
          "git switch main && git merge --no-ff BRANCH && git push origin main")
-FILE_OPTIONS = {"--body-file", "-F", "--notes-file", "--input"}
-WRITERS = re.compile(r"\bgh(?:\.exe)?\s+(?:(?:pr|issue|release|gist|repo|discussion|label)\s+(?:create|edit|comment|review|close|merge|upload)|api)\b")
-SENDING_TOOLS = re.compile(r"pull_request_(?:create|update|respond|review|merge)|comment_on_issue|create_issue")
+THROUGH = ("What goes on GitHub is searched for personal information first. Run the same command as: python scripts/private_guard.py gh … "
+           "(all of gh's arguments work; one command a time)")
+SKIPS = "This skips the search for personal information. Commit and push without it; if the guard is wrong, correct scripts/private_guard.py."
+FILE_OPTIONS = {"-F", "--body-file", "--notes-file", "--input", "-T", "--template"}
+FIELDS = {"-f", "-F", "--field", "--raw-field"}
+WRITES = {"pr": {"create", "new", "edit", "comment", "review", "close", "reopen", "merge"}, "issue": {"create", "new", "edit", "comment", "close", "reopen"},
+          "release": {"create", "new", "edit", "upload"}, "gist": {"create", "new", "edit", "rename"}, "repo": {"create", "new", "edit", "rename"},
+          "discussion": {"create", "comment", "edit"}, "label": {"create", "edit"}, "project": {"create", "edit", "item-create", "item-edit"}}
+SENDING_TOOLS = re.compile(r"^mcp__t3[-_]code__(?:pull_request_(?:create|update|respond|review|merge)|comment_on_issue|create_issue)$")
+LOCAL = {"cwd", "environmentId", "threadId", "projectId", "repository", "host"}       # what a tool does not publish
 
 
-def words(command):
-    """The simple commands in it, each as a list of words; None if it cannot be read."""
-    try:
-        reader = shlex.shlex(command, posix=True, punctuation_chars=";|&()<>\n")
-        reader.whitespace, reader.whitespace_split, reader.commenters, reader.escape = " \t\r", True, "", ""
-        parts = [[]]
-        for word in reader:
-            if word and set(word) <= set(";|&()\n"):
-                parts.append([])
-            else:
-                parts[-1].append(word)
-        return parts
-    except ValueError:
+def gh_writes(args):
+    """"pr comment", "api" and so on, or None if these arguments of gh only read."""
+    rest, skip = [], False
+    for word in args:
+        if skip or word.startswith("-"):
+            skip = not skip and word in ("-R", "--repo", "--hostname")
+        else:
+            rest.append(word)
+    if not rest:
         return None
+    if rest[0] == "api":
+        method = next((m[1] or after for word, after in zip(args, [*args[1:], ""]) if (m := re.fullmatch(r"(?:-X|--method)=?(\w*)", word))), None)
+        sends = any(re.match(r"-[fF]|--(?:field|raw-field|input)\b", word) for word in args)
+        return "api" if (method or ("POST" if sends else "GET")).upper() not in ("GET", "HEAD") else None
+    return " ".join(rest[:2]) if len(rest) > 1 and rest[1] in WRITES.get(rest[0], ()) else None
 
 
-def is_place(text, cwd):
-    return bool(re.match(r"(?:[A-Za-z]:|~)?[\\/]", text)) and "\n" not in text and " " not in text.strip() and place(text, cwd).exists()
+def gh(args, looking, stdin):
+    """Why these arguments must not go to GitHub, or None. They are what the shell made of the command, so nothing in them is still to be worked out."""
+    writes = gh_writes(args)
+    if not writes:
+        return None
+    if writes == "pr merge":
+        return MERGE
+    what, before = set(), ""
+
+    def file(name, upload=False):
+        if name == "-":
+            data = stdin()
+        elif Path(name).is_file():
+            data = Path(name).read_bytes()
+        else:
+            raise Broken(f"there is no file {Path(name).name}")
+        if upload:
+            what.update(hits(Path(name).name, looking))
+            blob = git("hash-object", "--stdin", input=data).decode().strip()
+            if (LOOK.search(name) or b"\0" in data[:8192]) and blob not in seen():
+                what.add(f"a picture, model, log or binary file nobody looked at. If nothing in it is private, add this line to {SEEN}: {blob} {shown(Path(name).name, looking)}")
+        for part in readable(data):
+            what.update(hits(part, looking))
+
+    for word in args:
+        option, equals, value = word.partition("=")
+        if before in FIELDS and writes == "api":
+            what |= hits(word, looking)
+            if value.startswith("@") and before in ("-F", "--field"):
+                file(value[1:])
+        elif before in FILE_OPTIONS:
+            file(word)
+        elif equals and option in FILE_OPTIONS and option.startswith("--"):
+            file(value)
+        elif re.match(r"-F.", word) and writes != "api":
+            file(word[2:])
+        elif writes in ("release create", "release new", "release upload", "gist create", "gist new", "gist edit") and not word.startswith("-") and Path(word.partition("#")[0]).is_file():
+            file(word.partition("#")[0], upload=True)
+            what |= hits(word.partition("#")[2], looking)
+        else:
+            what |= hits(word, looking)
+        before = word
+    return f"This has {'; '.join(sorted(what))}. Everybody can read it on GitHub: write it without." if what else None
 
 
-def place(text, cwd):
-    text = re.sub(r"^/([a-zA-Z])/", r"\1:/", text) if os.name == "nt" else text
-    return Path(cwd or ".", Path(text).expanduser())
+COMMAND = re.compile(r"(?:^|[;&|({\n`]|\$\(|\b(?:do|then|else|if|while|until|env|command|exec|time|nohup)\s|\btimeout\s+\S+\s|!\s)\s*(?:\w+=\S*\s+)*&?\s*(?:\S*[\\/])?(git|gh)(?:\.exe)?(?=\s)([^;&|\n)`]*)", re.I)
+
+
+def commands(source):
+    """(git or gh, its words) for each call in a shell command. Texts in quotes and here-documents are cut to one word: what they say is not run,
+    unless a shell gets them to run."""
+    source = re.sub(r"[\\`]\r?\n", " ", source)
+    source = re.sub(r"<<-?\s*(['\"]?)(\w+)\1[\s\S]*?\n\s*\2(?=\s|$)|@'\r?\n[\s\S]*?\n'@|@\"\r?\n[\s\S]*?\n\"@", " TEXT ", source)
+    source = re.sub(r"(\s(?:-l?c|-Command)\s+|\beval\s+)(['\"])((?:(?!\2).)*)\2", lambda m: "\n" + m[3] + "\n", source, flags=re.I | re.S)
+    source = re.sub(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"", lambda m: x if re.fullmatch(r"[\w.,:=/+@-]+", x := m[1] or m[2] or "") else "TEXT", source)
+    source = re.sub(r"(?m)(^|\s)#.*$", r"\1", source)
+    for m in COMMAND.finditer(source):
+        yield m[1].lower(), re.sub(r"\d?>>?\s*\S+", " ", m[2]).split()
 
 
 def objection(call, looking):
-    """Why an agent's tool call must not run, or None."""
-    tool, given, cwd = call.get("tool_name", ""), call.get("tool_input") or {}, call.get("cwd") or "."
-    texts = []
-    if "pull_request_merge" in tool:
-        return MERGE
+    """Why an agent's tool call must not run, or None. looking() gives the rules, and is only asked if something is to be searched."""
+    tool, given = call.get("tool_name", ""), call.get("tool_input") or {}
     if SENDING_TOOLS.search(tool):
+        if tool.endswith("merge"):
+            return MERGE
+
         def strings(value):
             if isinstance(value, dict):
-                return [s for v in value.values() for s in strings(v)]
-            if isinstance(value, list):
-                return [s for v in value for s in strings(v)]
-            return [value] if isinstance(value, str) else []
-        texts = [t for t in strings(given) if not is_place(t, cwd)]
-    elif isinstance(given.get("command"), str):
-        command = given["command"]
-        parts = words(command)
-        for part in parts if parts is not None else []:
-            if part[:1] == ["git"] and {"push", "commit"} & set(part) and ("--no-verify" in part or "commit" in part and "-n" in part or any("core.hookspath" in w.lower() for w in part)):
-                return "This skips the search for personal information. Commit and push without --no-verify; if the guard is wrong, correct scripts/private_guard.py."
-        if not WRITERS.search(command):
-            return None
-        if parts is None:
-            texts = [command[WRITERS.search(command).start():]]
-        else:
-            for part in parts:
-                if part[:1] == ["cd"] and len(part) > 1:
-                    cwd = str(place(part[1], cwd))
-                names = part[next((i for i, w in enumerate(part) if not re.match(r"\w+=", w)), len(part)):]
-                if not names or not re.search(r"(?:^|[\\/])gh(?:\.exe)?$", names[0]) or not WRITERS.search("gh " + " ".join(names[1:3])):
-                    continue
-                if names[1:3] == ["pr", "merge"]:
-                    return MERGE
-                if names[1] == "api" and not any(re.match(r"-[XfF]|--(?:method|field|raw-field|input)", w) for w in names):
-                    continue            # only reads
-                before = ""
-                for word in names[1:]:
-                    option, _, value = word.partition("=")
-                    file = value if option in FILE_OPTIONS and value else word if before in FILE_OPTIONS and not (names[1] == "api" and "=" in word) else None
-                    if file and file != "-":
-                        if not place(file, cwd).is_file():
-                            return "The text for GitHub comes from a file that is not there yet. Write the file in a command of its own first, so that it can be searched for personal information."
-                        texts += readable(place(file, cwd).read_bytes())
-                    elif is_place(word, cwd) and place(word, cwd).is_file():
-                        texts += readable(place(word, cwd).read_bytes())            # a file to upload
-                    elif not is_place(word, cwd):
-                        texts.append(word)
-                    before = word
-    what = {w for text in texts for line in text.splitlines() for w in hits(line, looking)}
-    return f"This text for GitHub has {', '.join(sorted(what))}. Everybody can read it there: write it without." if what else None
+                return [s for k, v in value.items() if k not in LOCAL for s in strings(v)]
+            return [s for v in value for s in strings(v)] if isinstance(value, list) else [value] if isinstance(value, str) else []
+        what = {w for text in strings(given) for w in hits(text, looking())}
+        return f"This has {', '.join(sorted(what))}. Everybody can read it on GitHub: write it without." if what else None
+    for program, args in commands(given["command"]) if isinstance(given.get("command"), str) else ():
+        if program == "gh":
+            if writes := gh_writes(args):
+                return MERGE if writes == "pr merge" else THROUGH
+            continue
+        skips = False
+        while args and args[0].startswith("-"):          # git's own options, before the name of its command
+            skips |= args[0] in ("-c", "--config-env") and "core.hookspath" in "".join(args[1:2]).lower()
+            args = args[2 if args[0] in ("-c", "-C", "--git-dir", "--work-tree", "--config-env") else 1:]
+        if args and args[0] in ("commit", "push", "merge", "am", "cherry-pick", "rebase") and (
+                skips or "--no-verify" in args or args[0] == "commit" and any(re.match(r"-[^\W_mFCctuS]*n", w) for w in args)):
+            return SKIPS
+        if args and args[0] == "config" and any("core.hookspath" in w.lower() for w in args) and not {"--get", "--unset", "get"} & set(args):
+            return SKIPS
+    return None
 
 
 # ---- the ways in ----
@@ -414,36 +493,42 @@ def main():
         return test()
     if way == "install":
         return install()
-    if way == "tool":           # an agent's tool call, from .claude/settings.json
-        call = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
-        given = json.dumps(call.get("tool_input") or {})
-        if not (SENDING_TOOLS.search(call.get("tool_name", "")) or re.search(r"\bgh\b|no-verify|hooksPath|\bgit\b", given, re.I)):
-            return None
-        if why := objection(call, rules(this_computer())):
+    if way == "tool":           # an agent's tool call, from .claude/settings.json; 2 stops it
+        try:
+            why = objection(json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}"), lambda: rules(this_computer()))
+        except Exception as e:
+            why = f"Not searched for personal information, so not allowed: {e}"
+        if why:
             print(why, file=sys.stderr)
             sys.exit(2)
         return None
+    if way == "gh":
+        given = []
+
+        def stdin():
+            given.append(sys.stdin.buffer.read())
+            return given[0]
+        if gh_writes(rest) and (why := gh(rest, rules(this_computer()), stdin)):
+            sys.exit(why)
+        sys.exit(subprocess.run([shutil.which("gh") or "gh", *rest], **({"input": given[0]} if given else {})).returncode)
     computer = this_computer()
     looking = rules(computer)
     if way == "pre-commit":
+        copy = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip(), "hooks", HERE.name)
+        if copy.exists() and copy.read_bytes() != HERE.read_bytes():
+            shutil.copyfile(HERE, copy)         # for branches without this file
         bad, count = in_diff("", git("diff", "--cached", *DIFF).decode("utf-8", "replace"), git("diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev"), looking), "this change"
         mail = git("config", "user.email", ok=(0, 1)).decode().strip()
         if "noreply" not in mail:
             bad.append("git would sign this commit with a real e-mail address: git config user.email ID+NAME@users.noreply.github.com")
     elif way == "commit-msg":
         text = re.split(r"(?m)^# -+ >8 -+$", Path(rest[0]).read_text(encoding="utf-8", errors="replace"))[0]
-        bad, count = [f"the message has {w}" for w in sorted({w for line in text.splitlines() if not line.startswith("#") for w in hits(line, looking)})], "the message"
+        bad, count = [f"the message has {w}" for w in sorted(hits(re.sub(r"(?m)^#.*$", "", text), looking))], "the message"
     elif way == "pre-push":
-        bad, count = [], "nothing new"
-        for line in sys.stdin.read().splitlines():
-            ref, new, _, _ = line.split()
-            if set(new) != {"0"}:
-                bad += [f"the branch's name has {w}" for w in sorted(hits(ref, looking))]
-                more, count = in_commits([new, "--not", "--remotes"], looking, computer is not None)
-                bad += more
+        bad, count = in_push(rest[0] if rest else "", sys.stdin.read().splitlines(), looking)
     elif way == "commits":
         mine = ["--branches", "HEAD", "--not", "--remotes=upstream"] if rest == ["--mine"] else rest
-        bad, count = in_commits(mine, looking, computer is not None)
+        bad, count = in_commits(mine, looking)
     elif way == "files":
         bad, count = [], f"{len(rest)} files"
         for file in rest:
@@ -482,20 +567,31 @@ FINE = real([
     "laptop", "a Pixel 7", "feature creep", "Creep of materials", "Creeping, Creepy", "creep_rate", "crEEp", "C:/Use¦rs/runneradmin/x", "C:\\Use¦rs\\<name>\\AppData", "/Use¦rs/runner/work", "/ho¦me/runner/work/", "%USERPROFILE%/scratch",
     "/ho¦me/user/orca/", "/ho¦me/pi/moonraker/", "git@github.com:x/y", "Co-Authored-By: Claude <noreply@anthropic.com>", "16238448+x@users.noreply.github.com", "someone@example.com.", "icon@2x.png", "actions/checkout@v7", "std::string@¦plt", "v1.100.8¦1.2.3",
     "100.0.0.1", "200.100.8¦1.2", "100.200.2.31", "192.168.7.3", "192.168.1.20", "G1 X100.81 Y2.3", "quillfeathers", "12 Elm Streetlights", "https://your-pc.tail1234.ts.n¦et", "-----BEGIN PRI¦VATE KEY-----", "user@¦1000.service",
-    "https://github.com/OrcaSlicer/OrcaSlicer/issues/100", "the users/groups table", "src/slic3r/GUI/Use¦rs/", "smtp://a:b@", "@@ -1,2 +3,4 @@", "gyro bracket",
+    "https://github.com/OrcaSlicer/OrcaSlicer/issues/100", "the users/groups table", "v\u1eabn quillfe\u00e2ther", "[profile](https://github.com/users/octocat/projects/1)", "https://api.github.com/users/octocat/repos", "src/Users/Settings/foo.cpp", "GET /users/octocat/repos", "src/slic3r/GUI/Use¦rs/", "smtp://a:b@", "@@ -1,2 +3,4 @@", "gyro bracket",
 ])
-# Shortened from what agents ran for this repository
-SENT = real([
-    ("Bash", 'gh pr create -R x/y --title "Faster" --body "Measured on Creep\'s PC"'), ("Bash", "cd /tmp && gh pr comment 3 -b 'see C:/Use¦rs/creep/x'"), ("Bash", 'gh api repos/x/y/issues -f body="by Quillfeather"'),
-    ("Bash", "gh pr edit 1 --body-file not-there.md"), ("Bash", 'gh pr create --title a --body "$(cat <<\'E\'\nmade by Quillfeather\nE\n)"'), ("Bash", "git push --no-verify origin x"), ("Bash", "git commit -n -m x"),
-    ("Bash", "git -c core.hooksPath=/dev/null push"), ("mcp__t3-code__pull_request_create", {"title": "a", "body": "Creep's plates"}), ("mcp__t3-code__comment_on_issue", {"comments": [{"body": "at 12 Elm Street"}]}),
-    ("PowerShell", "gh issue comment 3 -R x/y --body 'Creep wants this'"), ("Bash", "gh pr merge 1 -R x/y --merge --match-head-commit abc"), ("mcp__t3-code__pull_request_merge", {"number": 1}),
+# (tool, what it was given): shortened from what agents ran for this repository, and what a second pair of eyes got through
+STOPPED = real([
+    ("Bash", 'gh pr create -R x/y --title "Faster" --body "Measured"'), ("Bash", "cd /tmp && gh pr comment 3 -b 'x'"), ("Bash", "gh -R x/y pr comment 1 -b x"), ("Bash", "gh -R x/y pr merge 1 --merge"),
+    ("PowerShell", "GH pr comment 1 -b x"), ("Bash", "gh pr create --title ok --body \\\n  'x'"), ("Bash", 'msg=x; gh issue comment 1 -b "$msg"'), ("Bash", "gh pr comment 1 -F - <<EOF\nx\nEOF"),
+    ("PowerShell", "$body = @'\nx\n'@\ngh pr comment 1 -b $body"), ("Bash", "gh api repos/x/y/issues -f body=x"), ("Bash", "gh api -X PATCH repos/x/y"), ("Bash", "gh api graphql -f query='mutation {}'"),
+    ("Bash", "gh release upload v1 a.zip"), ("Bash", "gh gist create a.txt"), ("Bash", "for i in 1 2; do gh issue close $i; done"), ("Bash", "bash -c 'gh pr comment 1 -b x'"), ("PowerShell", '& "C:/tools/gh.exe" pr edit 1 --title x'),
+    ("Bash", "git push --no-verify origin x"), ("Bash", "git commit -n -m x"), ("Bash", "git commit -anm x"), ("Bash", "git -c core.hooksPath=/dev/null push"), ("Bash", "git -C /tmp commit --no-verify"), ("Bash", "git config core.hooksPath x"),
+    ("mcp__t3-code__pull_request_create", {"title": "a", "body": "Creep's plates"}), ("mcp__t3_code__pull_request_create", {"title": "a", "body": "Creep's plates"}),
+    ("mcp__t3_code__comment_on_issue", {"comments": [{"body": "at 12 Elm Street"}]}), ("mcp__t3-code__pull_request_merge", {"number": 1}), ("mcp__t3-code__create_issue", {"body": "C:/Use¦rs/creep"}),
 ])
-KEPT = real([
-    ("Bash", "cd /c/Use¦rs/creep/scratch && gh pr view 1 --json body"), ("Bash", "gh run list -R x/y; ls /c/Use¦rs/creep"), ("Bash", 'gh pr create --title "Faster" --body "Twice as fast"; cat /c/Use¦rs/creep/log'),
-    ("Bash", "git push origin x && echo Creep"), ("Bash", 'git commit -m "Slice -n times"'), ("Bash", "gh api repos/x/y/contents/f --jq .content > /c/Use¦rs/creep/f"), ("Bash", "grep -rn 'gh pr create' /c/Use¦rs/creep/scratch"),
-    ("mcp__t3-code__pull_request_create", {"title": "a", "body": "Twice as fast", "cwd": str(Path.home())}), ("mcp__t3-code__send_to_user", {"message": "Creep, look"}), ("Write", {"content": "gh pr create Creep"}),
+PASSED = real([
+    ("Bash", "cd /c/Use¦rs/creep/scratch && gh pr view 1 --json body"), ("Bash", "gh run list -R x/y; ls /c/Use¦rs/creep"), ("Bash", "git push origin x && echo Creep"), ("Bash", 'git commit -m "Slice -n times"'),
+    ("Bash", "gh api repos/x/y/contents/f --jq .content > /c/Use¦rs/creep/f"), ("Bash", "gh api -X GET search/issues -f q=x"), ("Bash", "grep -rn 'gh pr create' /c/Use¦rs/creep/scratch"), ("Bash", "git log -n 1 --grep commit"),
+    ("Bash", "git commit -F - <<'E'\ngh pr create, and git push --no-verify\nE"), ("Bash", "echo 'gh pr comment 1' # gh pr comment 1"), ("Bash", "python scripts/private_guard.py gh pr comment 1 -b x"), ("Bash", "gh pr checks 1; gh pr diff 1"),
+    ("Bash", "git log --no-merges -n 3; git show -n1"), ("Bash", "gh workflow run fast.yml --ref x"), ("Bash", "git commit --amend --no-edit"), ("Bash", "git config --get core.hooksPath"),
+    ("mcp__t3-code__pull_request_create", {"title": "a", "body": "Twice as fast", "cwd": "C:/Use¦rs/creep/x"}), ("mcp__t3-code__send_to_user", {"message": "Creep, look"}), ("Write", {"content": "gh pr create Creep"}),
 ])
+# Arguments of gh, as it gets them. FILE is a file with a leak in it
+NOT_SENT = real([
+    ["pr", "comment", "1", "-b", "for Creep"], ["-R", "x/y", "pr", "comment", "1", "--body=C:/Use¦rs/creep"], ["pr", "create", "--title", "a", "-F", "FILE"], ["pr", "edit", "1", "--body-file=FILE"], ["api", "x", "-F", "body=@FILE"],
+    ["api", "x", "-f", "body=by Quillfeather"], ["api", "x", "--input", "FILE"], ["release", "upload", "v1", "FILE"], ["gist", "create", "FILE"], ["pr", "comment", "1", "-F", "-"], ["pr", "merge", "1"], ["pr", "comment", "1", "-FFILE"],
+])
+SENT = real([["pr", "comment", "1", "-b", "Twice as fast"], ["pr", "view", "1"], ["api", "repos/x/y"], ["issue", "close", "3", "-R", "x/y"], ["api", "graphql", "-f", "query=query{viewer{login}}"]])
 
 
 def test():
@@ -503,9 +599,14 @@ def test():
     wrong += [f"missed: {x[:70]!r}" for x in LEAKS if not hits(x, looking)]
     wrong += [f"missed by its form: {x[:70]!r}" for x in BY_FORM if not hits(x, by_form)]
     wrong += [f"false alarm, {', '.join(hits(x, looking))}: {x!r}" for x in FINE if hits(x, looking)]
-    call = lambda tool, given: {"tool_name": tool, "tool_input": {"command": given} if isinstance(given, str) else given, "cwd": "."}
-    wrong += [f"let an agent send: {given}" for tool, given in SENT if not objection(call(tool, given), looking)]
-    wrong += [f"stopped an agent for nothing: {given}" for tool, given in KEPT if objection(call(tool, given), looking)]
+    call = lambda tool, given: {"tool_name": tool, "tool_input": {"command": given} if isinstance(given, str) else given}
+    wrong += [f"let an agent run: {given}" for tool, given in STOPPED if not objection(call(tool, given), lambda: looking)]
+    wrong += [f"stopped an agent for nothing: {given}" for tool, given in PASSED if objection(call(tool, given), lambda: looking)]
+    with tempfile.TemporaryDirectory() as folder:
+        leak = Path(folder, "notes.txt")
+        leak.write_text("by Quillfeather")
+        wrong += [f"sent: gh {args}" for args in NOT_SENT if not gh([a.replace("FILE", str(leak)) for a in args], looking, lambda: b"Creep's")]
+        wrong += [f"did not send: gh {args}" for args in SENT if gh(args, looking, lambda: b"")]
     with zipfile.ZipFile(made := io.BytesIO(), "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("Metadata/model.config", "<x designer='Quillfeather'/>" * 50)
     for what, data in {"in a project file": made.getvalue(), "in a program": b"\0\1" + real("C:/Use¦rs/creep/src/main.cpp").encode("utf-16-le") + b"\0", "in Windows text": "by Quillfeather".encode("utf-16")}.items():
@@ -517,11 +618,19 @@ def test():
     merge = "diff --cc x\n--- a/x\n+++ b/x\n@@@ -1,2 -1,2 +1,3 @@@\n +theirs\n+ ours\n++both\n- gone\n -gone"
     if list(added(merge)) != [("x", 3, "both")]:
         wrong.append(f"reads a merge wrong: {list(added(merge))}")
+    key = real("-----BEGIN PRI¦VATE KEY-----\n") + "A" * 40
+    if in_diff("", "+++ b/k\n@@ -0,0 +1,3 @@\n" + "".join(f"+{x}\n" for x in f"{key}\nend".split("\n")), b"", looking) != ["k:3: a private key"]:
+        wrong.append("missed a private key over several lines")
+    if not in_diff("", "", b":000000 160000 " + b"0" * 40 + b" " + b"1" * 40 + b" A\0libs/Quillfeather\0", looking):
+        wrong.append("missed the name of another repository")
+    nobody = "1+x@users.noreply.github.com"
+    if not by_whom("", ["Dev", "Robot"], [real("someone@¦quill.example"), nobody], looking) or by_whom("", ["Ann Other", "x"], [real("ann@¦gmail.com"), nobody], looking):
+        wrong.append("misjudges who made a commit")
     if shown("assets/Creep_notes/a.txt", looking) != "assets/…/a.txt":
         wrong.append("a refusal shows a personal folder name")
     if wrong:
         sys.exit("The guard is wrong:\n  " + "\n  ".join(wrong))
-    print(f"{len(LEAKS)} leaks and {len(SENT)} messages stopped, {len(FINE)} harmless lines and {len(KEPT)} harmless calls passed.")
+    print(f"{len(LEAKS)} leaks, {len(STOPPED)} calls and {len(NOT_SENT)} messages stopped; {len(FINE)} harmless lines, {len(PASSED)} calls and {len(SENT)} messages passed.")
 
 
 if __name__ == "__main__":
