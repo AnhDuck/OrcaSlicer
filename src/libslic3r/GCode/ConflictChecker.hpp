@@ -136,7 +136,7 @@ ExtrusionLayers getExtrusionPathsFromLayer(const LayerRegionPtrs layerRegionPtrs
 
 ExtrusionLayer getExtrusionPathsFromSupportLayer(SupportLayer *supportLayer);
 
-ObjectExtrusions getAllLayersExtrusionPathsFromObject(PrintObject *obj);
+ObjectExtrusions getAllLayersExtrusionPathsFromObject(PrintObject *obj, const std::function<void()> &throw_if_canceled);
 
 struct ConflictComputeResult
 {

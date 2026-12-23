@@ -3671,13 +3671,21 @@ void Print::process_plate_ahead(const std::function<void()> &export_gcode)
     if (m_objects.empty() || m_pipeline_plugin_active || this->has_wipe_tower() || m_config.belt_printer.value || m_config.nozzle_diameter.size() != 1 ||
         m_config.print_sequence != PrintSequence::ByLayer || m_calib_params.mode != CalibMode::Calib_None)
         return;
-    SlicedConfig before{m_config, m_full_print_config, m_ori_full_print_config, m_placeholder_parser, m_nozzle_group_result, m_layered_nozzle_group_result,
-                        m_has_auto_filament_map_result};
-    std::bitset<psCount> steps = this->take_plate_ahead();
+    std::bitset<psCount> unfinished;
     for (int step = 0; step < int(psCount); ++ step)
-        if (!this->is_step_done(PrintStep(step)))
-            steps.set(step);
-    m_plate_ahead = std::make_unique<PlateAhead>(PlateAhead{std::move(before), this->plate_identity(), steps, false, {}});
+        unfinished.set(step, !this->is_step_done(PrintStep(step)));
+    if (m_plate_ahead) {
+        const std::bitset<psCount> finished = m_plate_ahead->steps;
+        m_plate_ahead->plate  = this->plate_identity();
+        m_plate_ahead->steps  = unfinished;
+        m_plate_ahead->hidden = false;
+        // This may be canceled. hide_plate_ahead() then finds everything it has to put back.
+        this->show_plate_ahead(*m_plate_ahead, finished);
+    } else
+        m_plate_ahead = std::make_unique<PlateAhead>(PlateAhead{
+            {m_config, m_full_print_config, m_ori_full_print_config, m_placeholder_parser, m_nozzle_group_result, m_layered_nozzle_group_result,
+             m_has_auto_filament_map_result},
+            this->plate_identity(), unfinished, false, {}});
     m_ahead = Ahead::Plate;
     ScopeGuard guard([this]() { m_ahead = Ahead::No; });
     this->process();
@@ -3689,17 +3697,21 @@ void Print::take_ahead()
 {
     for (PrintObject *object : m_objects)
         object->m_ahead_steps.reset();
-    const bool exported = m_plate_ahead && m_plate_ahead->steps.test(psGCodeExport);
-    if (exported)
-        m_taken_export_warnings = m_plate_ahead->warnings[psGCodeExport];
-    this->take_plate_ahead();
-    m_taken_ahead = exported;
+    m_taken_ahead = false;
+    const std::unique_ptr<PlateAhead> plate = std::move(m_plate_ahead);
+    if (!plate)
+        return;
+    this->show_plate_ahead(*plate, plate->steps);
+    m_taken_export_warnings = plate->warnings[psGCodeExport];
+    m_taken_plate           = plate->plate;
+    m_taken_ahead           = plate->steps.test(psGCodeExport);
 }
 
 bool Print::take_gcode_ahead(const std::function<bool()> &take_file)
 {
     // What apply() changes before the step is started clears the flag, and what it changes after that cancels the step.
-    if (!m_taken_ahead || !this->set_started(psGCodeExport) || !m_taken_ahead.exchange(false) || !take_file())
+    // The window sets the name and the place of the plate without apply().
+    if (!m_taken_ahead || !this->set_started(psGCodeExport) || !m_taken_ahead.exchange(false) || m_taken_plate != this->plate_identity() || !take_file())
         return false;
     this->add_current_warnings(m_taken_export_warnings);
     this->set_done(psGCodeExport);
@@ -3758,18 +3770,14 @@ void Print::hide_plate_ahead()
         m_plate_ahead.reset();
 }
 
-std::bitset<psCount> Print::take_plate_ahead()
+void Print::show_plate_ahead(PlateAhead &plate, const std::bitset<psCount> &finished)
 {
-    if (!m_plate_ahead)
-        return {};
-    const std::unique_ptr<PlateAhead> plate = std::move(m_plate_ahead);
-    this->swap_config(plate->config);
+    this->swap_config(plate.config);
     for (int step = 0; step < int(psCount); ++ step)
-        if (step != psGCodeExport && plate->steps.test(step) && this->set_started(PrintStep(step))) {
-            this->add_current_warnings(plate->warnings[step]);
+        if (step != psGCodeExport && finished.test(step) && this->set_started(PrintStep(step))) {
+            this->add_current_warnings(plate.warnings[step]);
             this->set_done(PrintStep(step));
         }
-    return plate->steps;
 }
 
 // Slicing process, running at a background thread.

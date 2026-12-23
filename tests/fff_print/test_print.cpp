@@ -822,6 +822,39 @@ TEST_CASE("G-code made ahead is that of the slice that was asked for", "[Print][
         model.objects.front()->name = "a third name";
         CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_UNCHANGED);
     }
+    SECTION("The object was renamed after the slice was asked for") {
+        slice_ahead();
+        print.take_ahead();
+        model.objects.front()->name = "another name";
+        CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_UNCHANGED);
+        print.process();
+        CHECK_FALSE(print.take_gcode_ahead([] { return true; }));
+        CHECK_FALSE(print.finished());
+    }
+    SECTION("The plate was renamed after the slice was asked for") {
+        slice_ahead();
+        print.take_ahead();
+        print.process();
+        print.set_plate_name("another name");
+        CHECK_FALSE(print.take_gcode_ahead([] { return true; }));
+        CHECK_FALSE(print.finished());
+    }
+    SECTION("Canceled as soon as it was continued") {
+        slice_ahead();
+        print.cancel();
+        CHECK_THROWS_AS(print.process_plate_ahead([] {}), CanceledException);
+        print.hide_plate_ahead();
+        print.restart();
+        CHECK(print.full_print_config() == config);
+        CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_UNCHANGED);
+        slice_ahead();
+        print.take_ahead();
+        // The slice wrote the filament grouping into it.
+        CHECK_FALSE(print.full_print_config() == config);
+        print.process();
+        CHECK(print.take_gcode_ahead([] { return true; }));
+        CHECK(print.finished());
+    }
     SECTION("Custom G-code reads the clock") {
         DynamicPrintConfig changed = config;
         changed.set_deserialize_strict("machine_start_gcode", "; second layer ]\n{if 1 > 0}{hour}{endif}");

@@ -206,16 +206,20 @@ ExtrusionLayer getExtrusionPathsFromSupportLayer(SupportLayer *supportLayer)
     return el;
 }
 
-ObjectExtrusions getAllLayersExtrusionPathsFromObject(PrintObject *obj)
+ObjectExtrusions getAllLayersExtrusionPathsFromObject(PrintObject *obj, const std::function<void()> &throw_if_canceled)
 {
     ObjectExtrusions oe;
 
     for (auto layerPtr : obj->layers()) {
+        throw_if_canceled();
         auto perimeters = getExtrusionPathsFromLayer(layerPtr->regions());
         oe.perimeters.insert(oe.perimeters.end(), std::make_move_iterator(perimeters.begin()), std::make_move_iterator(perimeters.end()));
     }
 
-    for (auto supportLayerPtr : obj->support_layers()) { oe.support.push_back(getExtrusionPathsFromSupportLayer(supportLayerPtr)); }
+    for (auto supportLayerPtr : obj->support_layers()) {
+        throw_if_canceled();
+        oe.support.push_back(getExtrusionPathsFromSupportLayer(supportLayerPtr));
+    }
 
     return oe;
 }
@@ -269,11 +273,11 @@ ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectP
         conflictQueue.emplace_back_bucket(std::move(wtels), wtdptr.value(), {wtdptr.value()->plate_origin.x(), wtdptr.value()->plate_origin.y()});
     }
     for (PrintObject *obj : objs) {
-        throw_if_canceled();
-        auto layers = getAllLayersExtrusionPathsFromObject(obj);
+        auto layers = getAllLayersExtrusionPathsFromObject(obj, throw_if_canceled);
         // Orca: check for collisions between all instances
         const auto& instances = obj->instances();
         for (size_t inst_idx = 0; inst_idx < instances.size(); ++inst_idx) {
+            throw_if_canceled();
             const PrintInstance& inst = instances[inst_idx];
             const bool is_last_instance = inst_idx + 1 == instances.size();
             if (is_last_instance) {

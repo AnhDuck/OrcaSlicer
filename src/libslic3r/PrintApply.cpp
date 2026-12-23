@@ -1723,6 +1723,9 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // Names get into the G-code and the warnings. A slice that was asked for stays valid with the old ones.
     const bool renamed_ahead = !same_names(m_model, model) &&
         (m_plate_ahead || std::any_of(m_objects.begin(), m_objects.end(), [](const PrintObject *object) { return object->m_ahead_steps.any(); }));
+    // The export of that slice writes the names that are current when it starts.
+    if (m_taken_ahead && !same_names(m_model, model))
+        m_taken_ahead = false;
 
     // The device-owned AMS inventory, reported capabilities and the keys the static PrintConfig lacks feed filament
     // grouping, so a change to any of them invalidates the grouping steps.

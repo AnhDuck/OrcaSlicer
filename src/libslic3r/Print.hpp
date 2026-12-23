@@ -1619,11 +1619,12 @@ private:
     // take_ahead() has found everything done but the export, which take_gcode_ahead() finishes. Cleared by apply() if anything changes.
     std::atomic<bool> m_taken_ahead { false };
     std::vector<PrintStateBase::Warning> m_taken_export_warnings;
+    PlateIdentity m_taken_plate;
     PlateIdentity plate_identity() const
         { return { m_plate_index, m_origin, m_plate_name, m_machine, m_no_check, m_calib_params.mode == CalibMode::Calib_None }; }
     void swap_config(SlicedConfig &other);
-    // Shows the steps that were hidden, except the export, and returns them all.
-    std::bitset<psCount> take_plate_ahead();
+    // Makes the configuration of the slice and the steps that it finished, except the export, those of the print.
+    void show_plate_ahead(PlateAhead &plate, const std::bitset<psCount> &finished);
     // To the step that is running.
     void add_current_warnings(const std::vector<PrintStateBase::Warning> &warnings);
 

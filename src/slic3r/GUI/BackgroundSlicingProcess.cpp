@@ -721,10 +721,23 @@ BackgroundSlicingProcess::AheadGCode::~AheadGCode()
 bool BackgroundSlicingProcess::take_ahead_gcode()
 {
     const std::unique_ptr<AheadGCode> gcode = std::move(m_taken_gcode);
-    if (!gcode || !m_fff_print->take_gcode_ahead([this, &gcode] {
+    // Plugins are told what Print::export_gcode() tells them.
+    const auto tell_plugins = [this](LifecycleEvent event, const std::string &error = {}) {
+        LifecycleEventContext ctx;
+        ctx.id                 = std::to_string(m_fff_print->model().id().id);
+        ctx.name               = m_fff_print->get_model_name();
+        ctx.code               = error.empty() ? LifecycleEvtCode::Ok : LifecycleEvtCode::Error;
+        ctx.msg                = m_temp_output_path + error;
+        ctx.cancellation_check = [print = m_fff_print]() { return print->canceled(); };
+        fire_lifecycle_event(event, ctx);
+    };
+    if (!gcode || !m_fff_print->take_gcode_ahead([this, &gcode, &tell_plugins] {
+            tell_plugins(LifecycleEvent::GCodeExportStarted);
             boost::nowide::remove(m_temp_output_path.c_str());
-            if (rename_file(gcode->path, m_temp_output_path))
+            if (const std::error_code error = rename_file(gcode->path, m_temp_output_path)) {
+                tell_plugins(LifecycleEvent::GCodeExportFinished, "\nFailed to rename the output G-code file: " + error.message());
                 return false;
+            }
             *m_gcode_result          = std::move(gcode->result);
             m_gcode_result->filename = m_temp_output_path;
             // Print::export_gcode() writes it into the result by itself, and the assignment leaves it out.
@@ -733,14 +746,7 @@ bool BackgroundSlicingProcess::take_ahead_gcode()
         }))
         return false;
     BOOST_LOG_TRIVIAL(info) << "slicing ahead: G-code taken over";
-    LifecycleEventContext ctx;
-    ctx.id                 = std::to_string(m_fff_print->model().id().id);
-    ctx.name               = m_fff_print->get_model_name();
-    ctx.code               = LifecycleEvtCode::Ok;
-    ctx.msg                = m_temp_output_path;
-    ctx.cancellation_check = [print = m_fff_print]() { return print->canceled(); };
-    fire_lifecycle_event(LifecycleEvent::GCodeExportStarted, ctx);
-    fire_lifecycle_event(LifecycleEvent::GCodeExportFinished, ctx);
+    tell_plugins(LifecycleEvent::GCodeExportFinished);
     return true;
 }
 
