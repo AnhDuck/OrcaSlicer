@@ -5647,6 +5647,15 @@ static auto cooling_filter(CoolingBuffer &cooling_buffer)
                [&cooling_buffer](Layer layer) { return layer ? cooling_buffer.finish_layer(*layer) : std::string(); });
 }
 
+// Before the pipeline starts, as the fan mover copies the settings of the writer, some of which the generator changes with each layer.
+static void make_fan_mover(std::unique_ptr<FanMover> &fan_mover, const FullPrintConfig &config, const GCodeWriter &writer)
+{
+    if (fan_mover == nullptr && (config.fan_speedup_time.value != 0 || config.fan_kickstart.value > 0))
+        fan_mover = std::make_unique<FanMover>(writer, std::abs((float)config.fan_speedup_time.value), config.fan_speedup_time.value > 0,
+                                               config.use_relative_e_distances.value, config.fan_speedup_overhangs.value,
+                                               (float)config.fan_kickstart.value);
+}
+
 // Writes each layer to the file, runs the G-code analyser on it and weighs what it extrudes, side by side for consecutive
 // layers.
 // `layer_points` tells how much of the G-code each layer makes.
@@ -5768,20 +5777,13 @@ void GCode::process_layers(
     tbb::parallel_for(size_t(0), layer_points.size(), [&](size_t i) { layer_points[i] = count_path_points(layers_to_print[i].second); });
     const auto output = output_filter(output_stream, std::move(layer_points));
 
+    make_fan_mover(m_fan_mover, this->config(), m_writer);
     const auto fan_mover = make_layer_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
-            [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
+            [&fan_mover = this->m_fan_mover, &config = this->config()](std::string in)->std::string {
 
         CNumericLocalesSetter locales_setter;
 
         if (config.fan_speedup_time.value != 0 || config.fan_kickstart.value > 0) {
-            if (fan_mover.get() == nullptr)
-                fan_mover.reset(new Slic3r::FanMover(
-                    writer,
-                    std::abs((float)config.fan_speedup_time.value),
-                    config.fan_speedup_time.value > 0,
-                    config.use_relative_e_distances.value,
-                    config.fan_speedup_overhangs.value,
-                    (float)config.fan_kickstart.value));
             //flush as it's a whole layer
             return fan_mover->process_gcode(in, true);
         }
@@ -5880,18 +5882,11 @@ void GCode::process_layers(
     tbb::parallel_for(size_t(0), layer_points.size(), [&](size_t i) { layer_points[i] = count_path_points({ layers_to_print[i] }); });
     const auto output = output_filter(output_stream, std::move(layer_points));
 
+    make_fan_mover(m_fan_mover, this->config(), m_writer);
     const auto fan_mover = make_layer_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
+        [&fan_mover = this->m_fan_mover, &config = this->config()](std::string in)->std::string {
 
         if (config.fan_speedup_time.value != 0 || config.fan_kickstart.value > 0) {
-            if (fan_mover.get() == nullptr)
-                fan_mover.reset(new Slic3r::FanMover(
-                    writer,
-                    std::abs((float)config.fan_speedup_time.value),
-                    config.fan_speedup_time.value > 0,
-                    config.use_relative_e_distances.value,
-                    config.fan_speedup_overhangs.value,
-                    (float)config.fan_kickstart.value));
             //flush as it's a whole layer
             return fan_mover->process_gcode(in, true);
         }
