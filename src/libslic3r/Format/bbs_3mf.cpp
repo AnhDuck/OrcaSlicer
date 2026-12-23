@@ -78,6 +78,7 @@
 #include <boost/assign.hpp>
 #include <boost/bimap.hpp>
 
+#include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string/split.hpp>
 #include <boost/algorithm/string/predicate.hpp>
@@ -1144,7 +1145,6 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
             //local parsed datas
             std::string obj_curr_metadata_name;
-            std::string obj_curr_characters;
             float object_unit_factor;
             OpenMeshList open_mesh_list;
             int object_current_color_group{-1};
@@ -1264,12 +1264,10 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
             void _handle_object_start_model_xml_element(const char* name, const char** attributes);
             void _handle_object_end_model_xml_element(const char* name);
-            void _handle_object_xml_characters(const XML_Char* s, int len);
 
             // callbacks to parse the .model file of an object
             static void XMLCALL _handle_object_start_model_xml_element(void* userData, const char* name, const char** attributes);
             static void XMLCALL _handle_object_end_model_xml_element(void* userData, const char* name);
-            static void XMLCALL _handle_object_xml_characters(void* userData, const XML_Char* s, int len);
         };
 
         // Version of the 3mf file
@@ -1425,7 +1423,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         void _extract_project_embedded_presets_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::vector<Preset*>&project_presets, Model& model, Preset::Type type, bool use_json = true);
 
         void _extract_auxiliary_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, Model& model);
-        void _extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::map<std::string, std::string>* deferred = nullptr);
+        void _extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::vector<std::pair<std::string, std::string>>* deferred = nullptr);
         void _extract_embossed_svg_shape_file(const std::string &filename, mz_zip_archive &archive, const mz_zip_archive_file_stat &stat);
 
         // handlers to parse the .model file
@@ -2107,8 +2105,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         //     dont_load_config = true;
         // }
 
-        // Contents of the thumbnails by name. Creating the many small files is slow, so they are written together.
-        std::map<std::string, std::string> thumbnails;
+        // Names and contents of the thumbnails. Creating the many small files is slow, so they are written together.
+        std::vector<std::pair<std::string, std::string>> thumbnails;
 
         // we then loop again the entries to read other files stored in the archive
         for (mz_uint i = 0; i < num_entries; ++i) {
@@ -2259,12 +2257,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         lock.close();
 
-        std::vector<const std::pair<const std::string, std::string>*> thumbnail_files;
+        std::set<std::string> thumbnail_files;
         for (const auto& thumbnail : thumbnails)
-            thumbnail_files.emplace_back(&thumbnail);
+            thumbnail_files.insert(boost::algorithm::to_lower_copy(boost::filesystem::path(thumbnail.first).lexically_normal().generic_string()));
         std::atomic<bool> thumbnails_written{ true };
-        tbb::parallel_for(size_t(0), thumbnail_files.size(), [&thumbnail_files, &thumbnails_written, &backup_path = m_backup_path](size_t i) {
-            const auto& [name, contents] = *thumbnail_files[i];
+        auto write_thumbnail = [&thumbnails, &thumbnails_written, &backup_path = m_backup_path](size_t i) {
+            const auto& [name, contents] = thumbnails[i];
             if (!is_path_within_root(name, boost::filesystem::path(backup_path))) {
                 BOOST_LOG_TRIVIAL(warning) << "3MF: path traversal detected in file: " << name << ", skipping";
                 return;
@@ -2274,7 +2272,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             file.close();
             if (!file)
                 thumbnails_written = false;
-        });
+        };
+        if (thumbnail_files.size() == thumbnails.size())
+            tbb::parallel_for(size_t(0), thumbnails.size(), write_thumbnail);
+        else // Of those that may name the same file, the last one stays.
+            for (size_t i = 0; i < thumbnails.size(); ++i)
+                write_thumbnail(i);
         if (!thumbnails_written)
             add_error("Error while extract file to temp directory");
 
@@ -3233,7 +3236,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
     }
 
     // Writes the file to the backup folder, or adds its contents to the deferred files.
-    void _BBS_3MF_Importer::_extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::map<std::string, std::string>* deferred)
+    void _BBS_3MF_Importer::_extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::vector<std::pair<std::string, std::string>>* deferred)
     {
         if (stat.m_uncomp_size > 0) {
             std::string src_file = decode_path(stat.m_filename);
@@ -3241,7 +3244,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             if (deferred != nullptr) {
                 std::string contents(size_t(stat.m_uncomp_size), '\0');
                 if (mz_zip_reader_extract_to_mem(&archive, stat.m_file_index, contents.data(), contents.size(), 0))
-                    deferred->insert_or_assign(std::move(src_file), std::move(contents));
+                    deferred->emplace_back(std::move(src_file), std::move(contents));
                 else
                     add_error("Error while extract file to temp directory");
                 return;
@@ -5670,8 +5673,10 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 // Flipping the triangles above does not change the hull, which is made of the vertices alone.
                 if (auto hull = m_convex_hulls.find(object_id); hull != m_convex_hulls.end())
                     volume = object.add_volume(std::move(triangle_mesh), TriangleMesh(*hull->second));
-                else
+                else {
                     volume = object.add_volume(std::move(triangle_mesh));
+                    volume->calculate_convex_hull(); // add_volume() did so before centering the mesh.
+                }
 
                 if (shared_mesh_id != -1)
                     //for some cases the shared mesh is in other plate and not loaded in cli slicing
@@ -5689,7 +5694,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             if (has_transform)
                 volume->source.transform = Slic3r::Geometry::Transformation(volume_matrix_to_object);
 
-            // A volume made from its own mesh has the hull already.
+            // Only a mesh of a single triangle has no hull yet.
             if (! volume->get_convex_hull_shared_ptr())
                 volume->calculate_convex_hull();
 
@@ -5922,9 +5927,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             // stores the volume matrix taken from the metadata, if present
             if (has_transform)
                 volume->source.transform = Slic3r::Geometry::Transformation(volume_matrix_to_object);
-            // A volume made from its own mesh has the hull already.
-            if (! volume->get_convex_hull_shared_ptr())
-                volume->calculate_convex_hull();
+            volume->calculate_convex_hull();
 
             // recreate custom supports, seam and mmu segmentation from previously loaded attribute
             volume->supported_facets.reserve(triangles_count);
@@ -6415,11 +6418,6 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             _stop_object_xml_parser();
     }
 
-    void _BBS_3MF_Importer::ObjectImporter::_handle_object_xml_characters(const XML_Char* s, int len)
-    {
-        // Nothing reads the text of an object file.
-    }
-
     void XMLCALL _BBS_3MF_Importer::ObjectImporter::_handle_object_start_model_xml_element(void* userData, const char* name, const char** attributes)
     {
         ObjectImporter* importer = (ObjectImporter*)userData;
@@ -6432,13 +6430,6 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         ObjectImporter* importer = (ObjectImporter*)userData;
         if (importer != nullptr)
             importer->_handle_object_end_model_xml_element(name);
-    }
-
-    void XMLCALL _BBS_3MF_Importer::ObjectImporter::_handle_object_xml_characters(void* userData, const XML_Char* s, int len)
-    {
-        ObjectImporter* importer = (ObjectImporter*)userData;
-        if (importer != nullptr)
-            importer->_handle_object_xml_characters(s, len);
     }
 
     bool _BBS_3MF_Importer::ObjectImporter::_extract_object_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat)
@@ -6456,7 +6447,6 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         XML_SetUserData(object_xml_parser, (void*)this);
         XML_SetElementHandler(object_xml_parser, _BBS_3MF_Importer::ObjectImporter::_handle_object_start_model_xml_element, _BBS_3MF_Importer::ObjectImporter::_handle_object_end_model_xml_element);
-        XML_SetCharacterDataHandler(object_xml_parser, _BBS_3MF_Importer::ObjectImporter::_handle_object_xml_characters);
         XML_SetEntityDeclHandler(object_xml_parser, nullptr);
         XML_SetExternalEntityRefHandler(object_xml_parser, nullptr);
 

@@ -41,7 +41,7 @@ python A/app.py shot NAME file.png [WINDOW]      # the window; its 3D view is gr
 python A/app.py view NAME file.png               # the 3D view or the preview with its legend, drawn by the app for this
 ```
 
-The mouse and key messages go to the control itself, so the window may be covered and the user keeps mouse, keyboard and focus. A control behind an open question counts as off, as it is for a user. The 3D view, the preview legend and the notifications are drawn on one canvas: they have no controls, check them in the picture.
+The mouse and key messages go to the control itself, and the windows are on a hidden desktop, so the user sees nothing of them and keeps mouse, keyboard and focus. Other tools can't see these windows either: use `shot` and `view`. A control behind an open question counts as off, as it is for a user. The 3D view, the preview legend and the notifications are drawn on one canvas: they have no controls, check them in the picture.
 
 The whole session in one command, in one program or in two with everything compared:
 

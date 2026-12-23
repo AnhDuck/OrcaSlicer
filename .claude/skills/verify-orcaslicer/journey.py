@@ -9,6 +9,7 @@ Any difference, also of a single pixel, makes it fail.
 """
 import argparse
 import hashlib
+import itertools
 import json
 import re
 import struct
@@ -44,19 +45,20 @@ def session(name, program, project, change):
                 time.sleep(0.05)
             return False
 
-        def settled_view(file):
-            """The view once the message that slicing is complete has faded, which starts some seconds after the slicing."""
+        def settled_pictures(step):
+            """The window and its view once the message that slicing is complete has faded, some seconds after the slicing."""
             time.sleep(5)
-            app.clear_of_mouse(pid)
+            app.repaint(pid)
             last = None
             for _ in range(20):
-                app.view(name, file)
-                now = picture(evidence / file)
+                app.view(name, f"{step}-view.png")
+                app.shot(name, f"{step}.png")
+                now = [picture(evidence / file) for file in (f"{step}-view.png", f"{step}.png")]
                 if now == last:
                     return
                 last = now
                 time.sleep(0.5)
-            sys.exit(f"{name}: the view keeps changing")
+            sys.exit(f"{name}: the window keeps changing")
 
         def slice_and_export(step):
             app.wait(name, "Slice plate", "on", "30", main)
@@ -66,8 +68,7 @@ def session(name, program, project, change):
             app.wait(name, "Preview", "on", "30", main)
             app.wait(name, step["button"], "on", "300", main)
             seconds[step["file"]] = round(time.monotonic() - began, 2)
-            settled_view(f"{step['file']}-view.png")
-            app.shot(name, f"{step['file']}.png")
+            settled_pictures(step["file"])
             if step["button"] != "Export G-code file":
                 app.click(name, "<" + step["button"], main)
                 app.click(name, "Export G-code file", "panel")
@@ -110,7 +111,10 @@ def settings(project):
 
 
 def changed_to(value, before, after):
-    return any(value in (now if isinstance(now, list) else [now]) and now != before.get(key) for key, now in after.items())
+    """Whether a setting, or the value of one extruder in it, has become this value."""
+    def values(settings, key):
+        return settings.get(key) if isinstance(settings.get(key), list) else [settings.get(key)]
+    return any(new == value != old for key in after for new, old in itertools.zip_longest(values(after, key), values(before, key)))
 
 
 def picture(file):

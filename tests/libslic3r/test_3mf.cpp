@@ -849,14 +849,24 @@ TEST_CASE("A loaded part has the convex hull of its centered mesh", "[3mf]")
     object->name               = "prism";
     object->add_volume(TriangleMesh(vertices, faces), ModelVolumeType::MODEL_PART, false);
     object->add_instance();
+    // Instances in a file of another program become objects of their own, which are made separately.
+    const bool other_program = GENERATE(false, true);
+    if (other_program)
+        object->add_instance()->set_offset(Vec3d(0., 50., 0.));
     store_project(source, temp.string(), SaveStrategy::Zip64 | SaveStrategy::Silence);
+    if (other_program)
+        for (const std::string name : { "Application", "OrcaSlicer" })
+            REQUIRE(replace_in_3mf_entry(temp.string(), "3dmodel.model", "<metadata name=\"" + name + "\">", "<metadata name=\"Unknown\">"));
 
     ScopedTemporaryDir backup_dir("orca_hull");
     Model              model;
     REQUIRE(load_project(temp.string(), model, backup_dir));
-    const ModelVolume& volume = *model.objects.front()->volumes.front();
-    REQUIRE_THAT(volume.mesh().its.vertices.front().x(), Catch::Matchers::WithinAbs(-50., 1e-4));
-    CHECK(volume.get_convex_hull().its.vertices == volume.mesh().convex_hull_3d().its.vertices);
+    REQUIRE(model.objects.size() == (other_program ? 2 : 1));
+    for (const ModelObject* loaded : model.objects) {
+        const ModelVolume& volume = *loaded->volumes.front();
+        REQUIRE_THAT(volume.mesh().its.vertices.front().x(), Catch::Matchers::WithinAbs(-50., 1e-4));
+        CHECK(volume.get_convex_hull().its.vertices == volume.mesh().convex_hull_3d().its.vertices);
+    }
 }
 
 TEST_CASE("A project in the 2.4.x layout keeps auto drop off from its build item", "[3mf][Regression]")

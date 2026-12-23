@@ -20,6 +20,7 @@ import ctypes
 import ctypes.wintypes as wt
 import hashlib
 import json
+import msvcrt
 import os
 import secrets
 import shutil
@@ -40,6 +41,13 @@ REPO = Path(__file__).resolve().parents[3]
 ROOT = Path(os.environ.get("FAST_WORK", REPO.parent)) / "verify"
 user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
 kernel32.OpenProcess.restype = wt.HANDLE
+
+# The windows open on a desktop of their own that is never on the screen: they cover nothing, take no focus and meet no
+# mouse. Only a thread that is on that desktop can reach them.
+DESKTOP = "verify-orcaslicer"
+user32.CreateDesktopW.restype = wt.HANDLE
+if not user32.SetThreadDesktop(wt.HANDLE(user32.CreateDesktopW(DESKTOP, None, None, 0, 0x10000000, None))):
+    sys.exit("no hidden desktop for the windows, and they must not open on the one in use")
 
 # What the setup wizard would have written. Stealth mode keeps the app off the network and away from any account.
 SETTINGS = {
@@ -106,6 +114,32 @@ def state(name):
     return json.loads(file.read_text())
 
 
+class Startup(ctypes.Structure):
+    _fields_ = [("size", wt.DWORD), ("reserved", wt.LPWSTR), ("desktop", wt.LPWSTR), ("title", wt.LPWSTR), ("place", wt.DWORD * 7),
+                ("flags", wt.DWORD), ("show", wt.WORD), ("more", wt.WORD), ("more_data", ctypes.c_void_p), ("streams", wt.HANDLE * 3)]
+
+
+class Started(ctypes.Structure):
+    _fields_ = [("process", wt.HANDLE), ("thread", wt.HANDLE), ("pid", wt.DWORD), ("thread_id", wt.DWORD)]
+
+
+def start(command, folder, environment, output):
+    """Start a program on the hidden desktop, which subprocess has no way to name. Returns its pid and a handle to it."""
+    with open(output, "wb") as file, open(os.devnull, "rb") as nothing:
+        streams = [msvcrt.get_osfhandle(f.fileno()) for f in (nothing, file, file)]
+        for stream in streams:
+            os.set_handle_inheritable(stream, True)
+        startup, started = Startup(desktop=DESKTOP, flags=0x100, streams=(wt.HANDLE * 3)(*streams)), Started()
+        startup.size = ctypes.sizeof(startup)
+        block = ctypes.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in environment.items()) + "\0")
+        # 0x600: a process group of its own, and the environment is Unicode.
+        if not kernel32.CreateProcessW(None, ctypes.create_unicode_buffer(subprocess.list2cmdline(command)), None, None, True, 0x600,
+                                       block, str(folder), ctypes.byref(startup), ctypes.byref(started)):
+            sys.exit(f"{command[0]}: not started, error {kernel32.GetLastError()}")
+    kernel32.CloseHandle(wt.HANDLE(started.thread))
+    return started.pid, started.process
+
+
 def launch(name, program, project=None):
     folder = ROOT / name
     if folder.exists():
@@ -117,36 +151,35 @@ def launch(name, program, project=None):
     program = Path(program).resolve()
     if project:  # A copy, because the app writes next to the project it has open.
         project = shutil.copy2(project, folder)
-    show = subprocess.STARTUPINFO()
-    show.dwFlags, show.wShowWindow = subprocess.STARTF_USESHOWWINDOW, 4  # Without taking the focus.
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
     token = secrets.token_hex(32)  # For the app's own control server, which only this computer reaches.
     began = time.monotonic()
     fast_limits.apply()
-    process = subprocess.Popen([str(program), "--datadir", str(data), "--mcp", "--mcp-port", str(port), *([str(project)] if project else [])],
-                               cwd=folder, env={**os.environ, "ORCA_MCP_TOKEN": token}, startupinfo=show, stdin=subprocess.DEVNULL, stdout=open(folder / "output.txt", "wb"), stderr=subprocess.STDOUT,
-                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-    (folder / "state.json").write_text(json.dumps({"pid": process.pid, "created": created(process.pid), "program": str(program),
+    pid, process = start([str(program), "--datadir", str(data), "--mcp", "--mcp-port", str(port), *([str(project)] if project else [])],
+                         folder, {**os.environ, "ORCA_MCP_TOKEN": token}, folder / "output.txt")
+    (folder / "state.json").write_text(json.dumps({"pid": pid, "created": created(pid), "program": str(program),
                                                    "port": port, "token": token}))
     settled = 0
-    while time.monotonic() - began < 90:
-        if process.poll() is not None:
-            sys.exit(f"{name}: ended with code {process.returncode}, see {folder / 'output.txt'}")
-        window = main_window(process.pid)
-        dialogs = [w[2] for w in windows(process.pid) if window and w[0] != window[0] and w[2]]
+    while time.monotonic() - began < 40:
+        if created(pid) is None:
+            code = wt.DWORD()
+            kernel32.GetExitCodeProcess(wt.HANDLE(process), ctypes.byref(code))
+            sys.exit(f"{name}: ended with code {code.value:#x}, see {folder / 'output.txt'}")
+        window = main_window(pid)
+        dialogs = [w[2] for w in windows(pid) if window and w[0] != window[0] and w[2]]
         # The window has its title once it is built. A question over it (for instance "Modified G-code") waits for the user.
         if window and window[2] and (not dialogs or dialogs != ["Loading..."]) and answers(window[0]):
             settled += 1
         else:
             settled = 0
         if settled == 3:
-            print(json.dumps({"pid": process.pid, "window_id": window[0], "title": window[2], "dialogs": dialogs,
+            print(json.dumps({"pid": pid, "window_id": window[0], "title": window[2], "dialogs": dialogs,
                               "seconds": round(time.monotonic() - began, 2), "evidence": str(ROOT / "evidence" / name)}))
             return
         time.sleep(0.2)
-    sys.exit(f"{name}: no main window after 90 s; windows: {windows(process.pid)}")
+    sys.exit(f"{name}: no main window after 40 s; windows: {windows(pid)}")
 
 
 def doctor(name):
@@ -329,19 +362,10 @@ def shot(name, file, title=None):
     print(target)
 
 
-def clear_of_mouse(pid):
-    """Moves the window from under the pointer, which would highlight what it is over, and tells its controls so."""
-    window, box, pointer = main_window(pid)[0], wt.RECT(), wt.POINT()
-    user32.GetWindowRect(wt.HWND(window), ctypes.byref(box))
-    user32.GetCursorPos(ctypes.byref(pointer))
-    width = box.right - box.left
-    if box.left <= pointer.x < box.right and box.top <= pointer.y < box.bottom:
-        # To the side with more room. A part of it may be off the screen, which it draws all the same.
-        left = pointer.x + 1 if pointer.x < user32.GetSystemMetrics(0) // 2 else pointer.x - width
-        user32.SetWindowPos(wt.HWND(window), None, left, box.top, 0, 0, 0x0001 | 0x0004 | 0x0010)
-    for child in children(window):
-        user32.PostMessageW(wt.HWND(child[0]), 0x0200, 0, 1 << 16 | 1)
-    time.sleep(0.3)
+def repaint(pid):
+    """Has the whole window drawn again. Windows can keep parts of it grey in a picture, in every version of the app."""
+    user32.RedrawWindow(wt.HWND(main_window(pid)[0]), None, None, 0x1 | 0x4 | 0x80 | 0x400)
+    time.sleep(0.5)
 
 
 def view(name, file):
@@ -375,9 +399,9 @@ def stop(name, answer="No"):
             kernel32.CloseHandle(wt.HANDLE(handle))
             time.sleep(1)
         code = wt.DWORD()
-        kernel32.GetExitCodeProcess(process, ctypes.byref(code))
+        known_code = bool(process) and kernel32.GetExitCodeProcess(process, ctypes.byref(code))
         kernel32.CloseHandle(process)
-        ending = "closed" if code.value == 0 else f"ended with exit code {code.value:#x}"
+        ending = "ended with an unknown exit code" if not known_code else "closed" if code.value == 0 else f"ended with exit code {code.value:#x}"
     if answer == "Yes":
         for project in (ROOT / name).glob("*.3mf"):
             shutil.copy2(project, ROOT / "evidence" / name / "saved.3mf")
