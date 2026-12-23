@@ -5242,6 +5242,7 @@ struct PrecomputedLayer
 
 void GCode::set_layer_answers(LayerAnswers *answers, bool record)
 {
+    m_layer_answers = answers;
     m_avoid_crossing_perimeters.set_answers(answers ? &answers->travels : nullptr, record);
     m_extrusion_quality_estimator.set_answers(answers ? &answers->overhangs : nullptr, record);
     m_retract_when_crossing_perimeters.set_answers(answers ? &answers->inside_infill : nullptr, record);
@@ -5550,6 +5551,24 @@ static bool overhang_fan_enabled(const PrintConfig &config, bool cooling_markers
     return cooling_markers && any_enabled(config.enable_overhang_bridge_fan);
 }
 
+// Writes each layer to the file, runs the G-code analyser on it and weighs what it extrudes, side by side for consecutive
+// layers.
+template<class OutputStream> static auto output_filter(OutputStream &output_stream, size_t layer_count)
+{
+    return tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
+               [&output_stream](std::string gcode) {
+                   output_stream.write_to_file(gcode);
+                   return gcode;
+               }) &
+           tbb::make_filter<std::string, std::vector<GCodeProcessor::Deposit>>(slic3r_tbb_filtermode::serial_in_order,
+               [&processor = output_stream.processor(), layer_count, layers_done = std::make_shared<size_t>(0)](const std::string &gcode) {
+                   processor.reserve_moves(double((*layers_done)++) / double(layer_count));
+                   return processor.process_buffer_deferring_deposits(gcode);
+               }) &
+           tbb::make_filter<std::vector<GCodeProcessor::Deposit>, void>(slic3r_tbb_filtermode::serial_in_order,
+               [&processor = output_stream.processor()](const std::vector<GCodeProcessor::Deposit> &deposits) { processor.add_deposits(deposits); });
+}
+
 // Process all layers of all objects (non-sequential mode) with a parallel pipeline:
 // Generate G-code, run the filters (vase mode, cooling buffer), run the G-code analyser
 // and export G-code into file.
@@ -5562,11 +5581,15 @@ void GCode::process_layers(
 {
     // The pipeline is variable: The vase mode filter is optional.
     size_t layer_to_print_idx = 0;
+    // Answers are freed by the threads that look ahead, as freeing them takes a while.
+    tbb::concurrent_queue<std::shared_ptr<void>> used_answers;
     const auto source = precomputed_layers_source(layer_to_print_idx, layers_to_print.size(), m_pressure_equalizer != nullptr,
         overhang_fan_enabled(print.config(), m_enable_cooling_markers), print.config().gcode_overhangs, !should_disable_arc_fitting(),
         print.config().reduce_crossing_wall,
         [&layers_to_print](size_t index) -> const std::vector<LayerToPrint> & { return layers_to_print[index].second; },
         [&, lookahead = Lookahead::make(*this, print, tool_ordering)](PrecomputedLayer &layer) {
+            for (std::shared_ptr<void> used; used_answers.try_pop(used);)
+                used.reset();
             if (lookahead)
                 layer.answers = lookahead->run(layer, layer.index == 0 ? 0. : layers_to_print[layer.index - 1].first, [&](GCode &generator) {
                     const auto &[print_z, layers] = layers_to_print[layer.index];
@@ -5575,7 +5598,7 @@ void GCode::process_layers(
                 });
         });
     const auto generator = tbb::make_filter<PrecomputedLayer, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
-        [this, &print, &tool_ordering, &print_object_instances_ordering, &layers_to_print](PrecomputedLayer precomputed) -> LayerResult {
+        [this, &print, &tool_ordering, &print_object_instances_ordering, &layers_to_print, &used_answers](PrecomputedLayer precomputed) -> LayerResult {
             if (precomputed.index == size_t(-1))
                 return LayerResult::make_nop_layer_result();
             const std::pair<coordf_t, std::vector<LayerToPrint>>& layer = layers_to_print[precomputed.index];
@@ -5594,7 +5617,10 @@ void GCode::process_layers(
             m_extrusion_quality_estimator.set_precomputed_layers(std::move(precomputed.overhang_layers));
             m_avoid_crossing_perimeters.set_precomputed_layers(std::move(precomputed.travel_outlines));
             this->set_layer_answers(static_cast<LayerAnswers *>(precomputed.answers.get()), false);
-            const ScopeGuard drop_answers([this] { this->set_layer_answers(nullptr, false); });
+            const ScopeGuard drop_answers([this, &used_answers, &precomputed] {
+                this->set_layer_answers(nullptr, false);
+                used_answers.push(std::move(precomputed.answers));
+            });
             return this->process_layer(print, layer.second, layer_tools, &layer == &layers_to_print.back(), &print_object_instances_ordering, tool_ordering.get_most_used_extruder(), size_t(-1));
         });
     const auto spiral_mode = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
@@ -5627,9 +5653,7 @@ void GCode::process_layers(
             }
         );
     
-    const auto output = tbb::make_filter<std::string, void>(slic3r_tbb_filtermode::serial_in_order,
-        [&output_stream](std::string s) { output_stream.write(s); }
-    );
+    const auto output = output_filter(output_stream, layers_to_print.size() + (m_pressure_equalizer ? 1 : 0));
 
     const auto fan_mover = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
             [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
@@ -5680,11 +5704,15 @@ void GCode::process_layers(
 {
     // The pipeline is variable: The vase mode filter is optional.
     size_t layer_to_print_idx = 0;
+    // Answers are freed by the threads that look ahead, as freeing them takes a while.
+    tbb::concurrent_queue<std::shared_ptr<void>> used_answers;
     const auto source = precomputed_layers_source(layer_to_print_idx, layers_to_print.size(), m_pressure_equalizer != nullptr,
         overhang_fan_enabled(print.config(), m_enable_cooling_markers), print.config().gcode_overhangs, !should_disable_arc_fitting(),
         print.config().reduce_crossing_wall,
         [&layers_to_print](size_t index) { return std::vector<LayerToPrint>{layers_to_print[index]}; },
         [&, lookahead = Lookahead::make(*this, print, tool_ordering)](PrecomputedLayer &layer) {
+            for (std::shared_ptr<void> used; used_answers.try_pop(used);)
+                used.reset();
             if (lookahead)
                 layer.answers = lookahead->run(layer, layer.index == 0 ? 0. : layers_to_print[layer.index - 1].print_z(), [&](GCode &generator) {
                     const LayerToPrint &to_print = layers_to_print[layer.index];
@@ -5693,7 +5721,7 @@ void GCode::process_layers(
                 });
         });
     const auto generator = tbb::make_filter<PrecomputedLayer, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
-        [this, &print, &tool_ordering, &layers_to_print, single_object_idx, prime_extruder](PrecomputedLayer precomputed) -> LayerResult {
+        [this, &print, &tool_ordering, &layers_to_print, single_object_idx, prime_extruder, &used_answers](PrecomputedLayer precomputed) -> LayerResult {
             if (precomputed.index == size_t(-1))
                 return LayerResult::make_nop_layer_result();
             LayerToPrint &layer = layers_to_print[precomputed.index];
@@ -5704,7 +5732,10 @@ void GCode::process_layers(
             m_extrusion_quality_estimator.set_precomputed_layers(std::move(precomputed.overhang_layers));
             m_avoid_crossing_perimeters.set_precomputed_layers(std::move(precomputed.travel_outlines));
             this->set_layer_answers(static_cast<LayerAnswers *>(precomputed.answers.get()), false);
-            const ScopeGuard drop_answers([this] { this->set_layer_answers(nullptr, false); });
+            const ScopeGuard drop_answers([this, &used_answers, &precomputed] {
+                this->set_layer_answers(nullptr, false);
+                used_answers.push(std::move(precomputed.answers));
+            });
             return this->process_layer(print, { std::move(layer) }, tool_ordering.tools_for_layer(layer.print_z()), &layer == &layers_to_print.back(), nullptr, tool_ordering.get_most_used_extruder(), single_object_idx, prime_extruder);
         });
     const auto spiral_mode = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
@@ -5736,9 +5767,7 @@ void GCode::process_layers(
         }
     );
     
-    const auto output = tbb::make_filter<std::string, void>(slic3r_tbb_filtermode::serial_in_order,
-        [&output_stream](std::string s) { output_stream.write(s); }
-    );
+    const auto output = output_filter(output_stream, layers_to_print.size() + (m_pressure_equalizer ? 1 : 0));
 
     const auto fan_mover = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
         [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
@@ -9105,7 +9134,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
     float seam_overhang = std::numeric_limits<float>::lowest();
     if (!m_config.spiral_mode && !m_spiral_vase_layer && description == "perimeter") {
         assert(m_layer != nullptr);
-        m_seam_placer->place_seam(m_layer, loop, last_pos, seam_overhang);
+        m_seam_placer->place_seam(m_layer, loop, last_pos, seam_overhang, m_layer_answers ? &m_layer_answers->nearest_seams : nullptr, m_looks_ahead);
     } else
         loop.split_at(last_pos, false);
 
@@ -9732,13 +9761,18 @@ void GCode::GCodeOutputStream::write(const char *what)
     }
 }
 
-void GCode::GCodeOutputStream::write(const std::string &what)
+void GCode::GCodeOutputStream::write_to_file(const std::string &what)
 {
-    // writes string to file, up to the first null character as process_buffer() does
+    // up to the first null character as process_buffer() does
     const size_t len = ::strlen(what.c_str());
     errno = 0;
     if (::fwrite(what.c_str(), 1, len, this->f) != len && m_write_errno == 0)
         m_write_errno = errno;
+}
+
+void GCode::GCodeOutputStream::write(const std::string &what)
+{
+    this->write_to_file(what);
     m_processor.process_buffer(what);
 }
 
@@ -10536,7 +10570,12 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     // so, if the last role was erWipeTower we force export of GCodeProcessor::Height_Tag lines
     bool last_was_wipe_tower = (m_last_processor_extrusion_role == erWipeTower);
     char buf[64];
-    assert(is_decimal_separator_point());
+    auto append_tag = [this, &gcode](GCodeProcessor::ETags tag, const std::string &value) {
+        gcode += ';';
+        gcode += GCodeProcessor::reserved_tag(tag, m_writer.is_bbl_printers());
+        gcode += value;
+        gcode += '\n';
+    };
 
     if (path.role() != m_last_processor_extrusion_role) {
         m_last_processor_extrusion_role = path.role();
@@ -10544,8 +10583,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
         // (for example a wipe tower), so always emit the first value of a newly entered role.
         if (emit_overhangs)
             m_last_overhang_percentage = -1.0f;
-        sprintf(buf, ";%s%s\n", GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role, m_writer.is_bbl_printers()).c_str(), ExtrusionEntity::role_to_string(m_last_processor_extrusion_role).c_str());
-        gcode += buf;
+        append_tag(GCodeProcessor::ETags::Role, ExtrusionEntity::role_to_string(m_last_processor_extrusion_role));
     }
 
     // Orca: must stay before the PA_CHANGE tag: Adaptive PA reads the line right after that tag.
@@ -10556,14 +10594,12 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
 
     if (last_was_wipe_tower || m_last_width != path.width) {
         m_last_width = path.width;
-        sprintf(buf, ";%s%g\n", GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Width, m_writer.is_bbl_printers()).c_str(), m_last_width);
-        gcode += buf;
+        append_tag(GCodeProcessor::ETags::Width, float_to_string_decimal_point(m_last_width));
     }
 
     if (last_was_wipe_tower || std::abs(m_last_height - effective_height) > EPSILON) {
         m_last_height = effective_height;
-        sprintf(buf, ";%s%g\n", GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Height, m_writer.is_bbl_printers()).c_str(), m_last_height);
-        gcode += buf;
+        append_tag(GCodeProcessor::ETags::Height, float_to_string_decimal_point(m_last_height));
     }
 
     // Orca: The contour offset is measured between slice planes, not extrusion tops. Export their actual
@@ -10657,31 +10693,30 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     // 5) whether this is an external perimeter (for future use)
     // 6) whether this segment is triggered because of a role change (to aid in calculation of average speed for the role)
     // This tag simplifies the creation of the gcode post processor while also keeping the feature decoupled from other tags.
+    // A speed change within a feature passes a dummy role change, and a slowdown a dummy overhang too: the post processor is to
+    // treat an extrusion of different properties as it treats a new role.
+    auto append_pa_change = [&](double mm3_per_mm, bool is_role_change, bool is_overhang) {
+        gcode += ';';
+        gcode += GCodeProcessor::reserved_tag(GCodeProcessor::ETags::PA_Change, m_writer.is_bbl_printers());
+        gcode += 'T';
+        gcode += std::to_string(pa_config_index);
+        gcode += " MM3MM:";
+        gcode += float_to_string_decimal_point(mm3_per_mm);
+        gcode += " ACCEL:";
+        gcode += std::to_string(acceleration_i);
+        gcode += path.role() == erBridgeInfill || path.role() == erOverhangPerimeter ? " BR:1" : " BR:0";
+        gcode += is_role_change ? " RC:1" : " RC:0";
+        gcode += is_overhang ? " OV:1\n" : " OV:0\n";
+    };
     if (evaluate_adaptive_pa) {
         bool isOverhangPerimeter = (path.role() == erOverhangPerimeter);
         if (m_multi_flow_segment_path_average_mm3_per_mm > 0) {
-            sprintf(buf, ";%sT%u MM3MM:%g ACCEL:%u BR:%d RC:%d OV:%d\n",
-                    GCodeProcessor::reserved_tag(GCodeProcessor::ETags::PA_Change, m_writer.is_bbl_printers()).c_str(),
-                    pa_config_index,
-                    m_multi_flow_segment_path_average_mm3_per_mm,
-                    acceleration_i,
-                    ((path.role() == erBridgeInfill) ||(path.role() == erOverhangPerimeter)),
-                    role_change,
-                    isOverhangPerimeter);
-            gcode += buf;
+            append_pa_change(m_multi_flow_segment_path_average_mm3_per_mm, role_change, isOverhangPerimeter);
         } else if(_mm3_per_mm >0 ){ // Triggered when extruding a single segment path (like a line).
                                     // Check if mm3_mm value is greater than zero as the wipe before external perimeter
                                     // is a zero mm3_mm path to force de-retraction to happen and we dont want
                                     // to issue a zero flow PA change command for this
-            sprintf(buf, ";%sT%u MM3MM:%g ACCEL:%u BR:%d RC:%d OV:%d\n",
-                    GCodeProcessor::reserved_tag(GCodeProcessor::ETags::PA_Change, m_writer.is_bbl_printers()).c_str(),
-                    pa_config_index,
-                    _mm3_per_mm,
-                    acceleration_i,
-                    ((path.role() == erBridgeInfill) ||(path.role() == erOverhangPerimeter)),
-                    role_change,
-                    isOverhangPerimeter);
-            gcode += buf;
+            append_pa_change(_mm3_per_mm, role_change, isOverhangPerimeter);
         }
     }
 
@@ -10784,33 +10819,14 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                         sprintf(buf, "; Ramp down-non-variable\n");
                         gcode += buf;
                     }
-                    sprintf(buf, ";%sT%u MM3MM:%g ACCEL:%u BR:%d RC:%d OV:%d\n",
-                            GCodeProcessor::reserved_tag(GCodeProcessor::ETags::PA_Change, m_writer.is_bbl_printers()).c_str(),
-                            pa_config_index,
-                            _mm3_per_mm,
-                            acceleration_i,
-                            ((path.role() == erBridgeInfill) ||(path.role() == erOverhangPerimeter)),
-                            1, // Force a dummy "role change" & "overhang perimeter" for the post processor, as, while technically it is not a role change,
-                            // the properties of the extrusion in the overhang are different so it behaves similarly to a role
-                            // change for the Adaptive PA post processor.
-                            1);
+                    append_pa_change(_mm3_per_mm, true, true);
                 }else{ // Ramping up speed - use baseline logic where max speed is used between current and upcoming extrusion
                     if(m_config.gcode_comments){ 
                         sprintf(buf, "; Ramp up-non-variable\n");
                         gcode += buf;
                     }
-                    sprintf(buf, ";%sT%u MM3MM:%g ACCEL:%u BR:%d RC:%d OV:%d\n",
-                            GCodeProcessor::reserved_tag(GCodeProcessor::ETags::PA_Change, m_writer.is_bbl_printers()).c_str(),
-                            pa_config_index,
-                            _mm3_per_mm,
-                            acceleration_i,
-                            ((path.role() == erBridgeInfill) ||(path.role() == erOverhangPerimeter)),
-                            1, // Force a dummy "role change" & "overhang perimeter" for the post processor, as, while technically it is not a role change,
-                            // the properties of the extrusion in the overhang are different so it is technically similar to a role
-                            // change for the Adaptive PA post processor.
-                            0);
+                    append_pa_change(_mm3_per_mm, true, false);
                 }
-                gcode += buf;
                 m_last_mm3_mm = _mm3_per_mm;
             }
             // ORCA: End of adaptive PA code segment
@@ -11032,33 +11048,14 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                             sprintf(buf, "; Ramp up-variable\n");
                             gcode += buf;
                         }
-                        sprintf(buf, ";%sT%u MM3MM:%g ACCEL:%u BR:%d RC:%d OV:%d\n",
-                                GCodeProcessor::reserved_tag(GCodeProcessor::ETags::PA_Change, m_writer.is_bbl_printers()).c_str(),
-                                pa_config_index,
-                                _mm3_per_mm,
-                                acceleration_i,
-                                ((path.role() == erBridgeInfill) ||(path.role() == erOverhangPerimeter)),
-                                1, // Force a dummy "role change" & "overhang perimeter" for the post processor, as, while technically it is not a role change,
-                                // the properties of the extrusion in the overhang are different so it is technically similar to a role
-                                // change for the Adaptive PA post processor.
-                                1);
+                        append_pa_change(_mm3_per_mm, true, true);
                     }else{ // Ramping up speed - use baseline logic where max speed is used between current and upcoming extrusion
                         if(m_config.gcode_comments) {
                             sprintf(buf, "; Ramp down-variable\n");
                             gcode += buf;
                         }
-                        sprintf(buf, ";%sT%u MM3MM:%g ACCEL:%u BR:%d RC:%d OV:%d\n",
-                                GCodeProcessor::reserved_tag(GCodeProcessor::ETags::PA_Change, m_writer.is_bbl_printers()).c_str(),
-                                pa_config_index,
-                                _mm3_per_mm,
-                                acceleration_i,
-                                ((path.role() == erBridgeInfill) ||(path.role() == erOverhangPerimeter)),
-                                1, // Force a dummy "role change" & "overhang perimeter" for the post processor, as, while technically it is not a role change,
-                                // the properties of the extrusion in the overhang are different so it is technically similar to a role
-                                // change for the Adaptive PA post processor.
-                                0);
+                        append_pa_change(_mm3_per_mm, true, false);
                     }
-                    gcode += buf;
                     m_last_mm3_mm = _mm3_per_mm;
                 }
             }// ORCA: End of adaptive PA code segment

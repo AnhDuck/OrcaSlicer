@@ -4091,6 +4091,29 @@ void GCodeProcessor::process_buffer(const std::string &buffer)
     });
 }
 
+std::vector<GCodeProcessor::Deposit> GCodeProcessor::process_buffer_deferring_deposits(const std::string &buffer)
+{
+    std::vector<Deposit> deposits;
+    m_deferred_deposits = &deposits;
+    const ScopeGuard restore([this] { m_deferred_deposits = nullptr; });
+    this->process_buffer(buffer);
+    return deposits;
+}
+
+void GCodeProcessor::add_deposits(const std::vector<Deposit> &deposits)
+{
+    for (const Deposit &deposit : deposits)
+        this->add_deposit(deposit);
+}
+
+void GCodeProcessor::reserve_moves(double progress)
+{
+    std::vector<GCodeProcessorResult::MoveVertex> &moves = m_result.moves;
+    // Grown to the expected size once the capacity runs short, instead of being copied each time it grows by a half.
+    if (progress > 0. && progress < 1. && moves.capacity() - moves.size() < moves.size() / 10)
+        moves.reserve(std::min(size_t(1.1 * double(moves.size()) / progress), 8 * moves.size()));
+}
+
 void GCodeProcessor::configure_exclusion_volume_path_check(const PrintConfig &config)
 {
     m_exclusion_volume_path_checker.configure(config);
@@ -8191,11 +8214,21 @@ void GCodeProcessor::add_object_mass(int filament_id, float volume)
 
     const bool   has_density = size_t(filament_id) < m_result.filament_densities.size() && m_result.filament_densities[filament_id] > 0.f;
     const double mass        = double(volume) * (has_density ? m_result.filament_densities[filament_id] : DEFAULT_FILAMENT_DENSITY);
-    // In the frame of the stored moves, the bead's center half its height below the nozzle, from the move's start to its end.
     const Vec3d half_height = 0.5 * double(m_height) * Vec3d::UnitZ();
     const Vec3d offset      = Vec3d(m_x_offset, m_y_offset, -m_z_offset) - half_height + m_extruder_offsets[filament_id].cast<double>();
-    const Vec3d start       = Vec3d(m_start_position[X], m_start_position[Y], m_start_position[Z]) + offset;
-    const Vec3d end         = Vec3d(m_end_position[X], m_end_position[Y], m_end_position[Z]) + offset;
+    const Deposit deposit{ role, volume, m_height, mass, std::max<unsigned int>(1, m_layer_id) - 1,
+                           Vec3d(m_start_position[X], m_start_position[Y], m_start_position[Z]) + offset,
+                           Vec3d(m_end_position[X], m_end_position[Y], m_end_position[Z]) + offset };
+    if (m_deferred_deposits)
+        m_deferred_deposits->emplace_back(deposit);
+    else
+        this->add_deposit(deposit);
+}
+
+void GCodeProcessor::add_deposit(const Deposit &deposit)
+{
+    const auto &[role, volume, height, mass, layer, start, end] = deposit;
+    const Vec3d half_height = 0.5 * double(height) * Vec3d::UnitZ();
     // The second moments of a uniform segment, m (2 s s^T + s e^T + e s^T + 2 e e^T) / 6: its diagonal, and the entries for
     // the axis pairs xy, xz and yz.
     const auto lhs = [](const Vec3d &v) { return Vec3d(v.x(), v.x(), v.y()); };
@@ -8218,13 +8251,12 @@ void GCodeProcessor::add_object_mass(int filament_id, float volume)
         belt_extent.merge(belt_start.cwiseMax(belt_end) + belt_half_height);
     }
     const bool   part  = role != erBrim && !is_support(role);
-    const size_t layer = std::max<unsigned int>(1, m_layer_id) - 1;
 
     m_result.plate_mass.add(sum, extent, belt_extent, layer);
     // The brim belongs to the plate alone.
     if (role == erBrim || !m_mass_locator)
         return;
-    const auto add = [&sum, &extent, &belt_extent, layer](std::vector<GCodeProcessorResult::ObjectMass> &masses, int index) {
+    const auto add = [&sum, &extent, &belt_extent, layer = layer](std::vector<GCodeProcessorResult::ObjectMass> &masses, int index) {
         if (index < 0)
             return;
         if (masses.size() <= size_t(index))

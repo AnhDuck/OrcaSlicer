@@ -452,6 +452,9 @@ protected:
         // Write a string into a file.
         void write(const std::string& what);
         void write(const char* what);
+        // The same without running the G-code analyser on it.
+        void write_to_file(const std::string &what);
+        GCodeProcessor& processor() { return m_processor; }
 
         // Write a string into a file.
         // Add a newline, if the string does not end with a newline already.
@@ -551,7 +554,9 @@ protected:
         AvoidCrossingPerimeters::Answers      travels;
         ExtrusionQualityEstimator::Answers    overhangs;
         RetractWhenCrossingPerimeters::Answers inside_infill;
+        SeamPlacer::NearestSeams              nearest_seams;
     };
+    LayerAnswers *m_layer_answers{ nullptr };
     void set_layer_answers(LayerAnswers *answers, bool record);
     // Whether process_layer() can run on copies of the generator, on other threads and ahead of time.
     bool can_look_ahead(const Print &print, const ToolOrdering &tool_ordering) const;
