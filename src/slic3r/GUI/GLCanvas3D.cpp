@@ -4363,6 +4363,8 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
             // The tower size estimate reads printer- and filament-scope keys, which the print preset
             // does not carry; built once here rather than per plate.
             const DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config();
+            // Only the tower of a slice that the user asked for is shown.
+            BackgroundSlicingProcess::stop_any_ahead();
             for (int plate_id = 0; plate_id < n_plates; plate_id++) {
                 // If print ByObject and there is only one object in the plate, the wipe tower is allowed to be generated.
                 PartPlate* part_plate = ppl.get_plate(plate_id);
@@ -7271,6 +7273,7 @@ void GLCanvas3D::update_compacted_wipe_tower_clearance()
     if (plate == nullptr)
         return;
     const int plate_id = plate_list.get_curr_plate_index();
+    BackgroundSlicingProcess::stop_any_ahead();
 
     // Once the tower has been generated the scene shows its real mesh with the brim merged in,
     // otherwise it is a bare estimated cube with no brim at all. Only the latter needs the brim added
