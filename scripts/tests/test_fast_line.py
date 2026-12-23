@@ -1,0 +1,48 @@
+"""fast.py through the PC's line for memory-hungry jobs, with stand-ins for the compiler and the line."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+FAST = Path(__file__).resolve().parents[1] / "fast.py"
+LINE = """import json, subprocess, sys
+open(__file__ + ".asked", "w").write(json.dumps(sys.argv[1:]))
+sys.exit(subprocess.call(sys.argv[sys.argv.index("--") + 1:]))"""
+
+
+@unittest.skipUnless(os.name == "nt", "the line runs on Windows")
+class Line(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.work = Path(folder.name)
+        self.home = self.work / "line"
+        (self.work / "bench").mkdir()
+        (self.work / "bench/build.py").write_text("import sys\nprint('compiled', *sys.argv[1:])\nsys.exit(3)")
+
+    def build(self):
+        env = {**os.environ, "FAST_WORK": str(self.work), "RAMQ_HOME": str(self.home)}
+        env.pop("FAST_LINE_WAITED", None)
+        return subprocess.run([sys.executable, str(FAST), "build", "--all", "OrcaSlicer"], env=env, capture_output=True, text=True, timeout=60)
+
+    def test_a_build_waits_in_line_while_it_holds_the_lock(self):
+        self.home.mkdir()
+        (self.home / "ramq.py").write_text(LINE)
+        done = self.build()
+        self.assertEqual((done.returncode, done.stdout.split()), (3, ["compiled", "OrcaSlicer"]), done.stderr)
+        asked = json.loads((self.home / "ramq.py.asked").read_text())
+        self.assertEqual(asked[:5], ["run", "--kind", "orca-build", "--label", "OrcaSlicer build OrcaSlicer"])
+
+    def test_a_removed_line_stops_the_build_and_a_pc_without_one_builds(self):
+        self.assertEqual(self.build().returncode, 3)
+        self.home.mkdir()
+        done = self.build()
+        self.assertIn("ramq.py install", done.stderr)
+        self.assertEqual(done.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

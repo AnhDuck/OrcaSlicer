@@ -19,6 +19,7 @@ Run a long job as ONE background command and wait for its notification. Do not s
 The projects, builds and compiler are kept outside the repository, in FAST_WORK (default: the folder that holds the clone).
 """
 import argparse
+import contextlib
 import ctypes
 import json
 import os
@@ -31,6 +32,7 @@ import time
 from pathlib import Path
 
 import fast_limits
+import fast_line
 
 REPO = Path(__file__).resolve().parents[1]
 WORK = Path(os.environ.get("FAST_WORK", REPO.parent))
@@ -348,7 +350,10 @@ def main():
             parser.error("limit day, or limit night")
         fast_limits.CHOICE.write_text(args.names[0])
         return 0
-    with OneJob():
+    with contextlib.nullcontext() if fast_line.waited() else OneJob():
+        code = fast_line.start(args.job, args.names)
+        if code is not None:
+            return code
         fast_limits.apply()
         if args.job == "build":
             if not args.all:
