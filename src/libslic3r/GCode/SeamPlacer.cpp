@@ -575,17 +575,23 @@ public:
   void prepare(size_t s_idx) const {
     float expected = not_computed;
     if (results[s_idx].load(std::memory_order_relaxed) == not_computed &&
-        results[s_idx].compare_exchange_strong(expected, begun, std::memory_order_relaxed))
-      results[s_idx].store(compute(s_idx), std::memory_order_relaxed);
+        results[s_idx].compare_exchange_strong(expected, begun, std::memory_order_relaxed)) {
+      float result = not_computed;
+      // Without a result, for lack of memory, the threads that wait for it try themselves.
+      const ScopeGuard publish([&]() { results[s_idx].store(result, std::memory_order_relaxed); });
+      result = compute(s_idx);
+    }
   }
 
   float operator[](size_t s_idx) const {
-    prepare(s_idx);
-    float result;
-    // Another thread is at it, which takes a few microseconds.
-    while ((result = results[s_idx].load(std::memory_order_relaxed)) == begun)
+    for (;;) {
+      prepare(s_idx);
+      const float result = results[s_idx].load(std::memory_order_relaxed);
+      if (result != begun && result != not_computed)
+        return result;
+      // Another thread is at it, which takes a few microseconds.
       std::this_thread::yield();
-    return result;
+    }
   }
 
 private:

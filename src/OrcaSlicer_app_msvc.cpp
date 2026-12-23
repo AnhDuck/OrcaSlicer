@@ -274,7 +274,7 @@ int wmain(int argc, wchar_t **argv)
             force_mesa = false;
             continue;
         }
-        slices      |= wcsncmp(argv[i], L"--slice", 7) == 0;
+        slices      |= wcscmp(argv[i], L"--slice") == 0 || wcsncmp(argv[i], L"--slice=", 8) == 0;
         exports_3mf |= wcsncmp(argv[i], L"--export-3mf", 12) == 0;
 #endif /* SLIC3R_GUI */
         argv_extended.emplace_back(argv[i]);
