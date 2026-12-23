@@ -1439,6 +1439,9 @@ public:
     // window shows the prime tower as soon as it is calculated. So hide_plate_ahead() has to follow in the thread that calls apply(), and
     // before that thread reads the tower: it puts all of this aside until take_ahead().
     void process_plate_ahead(const std::function<void()> &export_gcode);
+    // Before process_objects_ahead(), in the thread that calls apply(), which reads the configuration at any time: continues what
+    // hide_plate_ahead() has put aside.
+    void resume_plate_ahead();
     void hide_plate_ahead();
     // Makes what was calculated ahead part of the slice that the user asks for. To be called before process(), in the thread that
     // calls apply(), as apply() may read all of this while process() runs.
@@ -1633,6 +1636,7 @@ private:
     PlateIdentity m_taken_plate;
     PlateIdentity plate_identity() const
         { return { m_plate_index, m_origin, m_plate_name, m_machine, m_no_check, m_calib_params.mode == CalibMode::Calib_None }; }
+    std::bitset<psCount> unfinished_steps();
     void swap_config(SlicedConfig &other);
     void swap_tower(Tower &other);
     // Makes the configuration and the tower of the slice and the steps that it finished, except the export, those of the print.
