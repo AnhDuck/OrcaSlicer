@@ -5,8 +5,8 @@
   fast.py quick                        compile with precompiled headers and put the program into builds/quick: only for trying
                                        and timing an idea, because its exceptions can crash (llvm/llvm-project#53486)
   fast.py deps PACKAGE...              build these dependencies, for those that changed since the ones in FAST_WORK/deps
-  fast.py fetch LABEL                  put the program that GitHub built from the current commit into builds/LABEL, instead of
-                                       compiling here. Push the branch first
+  fast.py fetch LABEL [COMMIT]         put the program that GitHub built from a commit, by default the current one, into
+                                       builds/LABEL, instead of compiling here. Push the branch first
   fast.py install LABEL                put the compiled program into builds/LABEL. Older builds go, except those in builds/keep.txt
   fast.py check LABEL [-n ROUNDS]      every case against the official release: speed, CPU, memory, same G-code.
                                        By day without the cases marked "night" in cases.json, which resemble others
@@ -184,8 +184,8 @@ def install(label, folder=BUILD):
     SPACE.installed(label)
 
 
-def fetch(label):
-    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, check=True).stdout.strip()
+def fetch(label, revision="HEAD"):
+    commit = subprocess.run(["git", "rev-parse", revision], cwd=REPO, capture_output=True, text=True, check=True).stdout.strip()
     runs = json.loads(subprocess.run(["gh", "run", "list", "-R", GITHUB, "--workflow", "fast.yml", "--commit", commit, "--json", "databaseId,status"],
                                      capture_output=True, text=True, check=True, creationflags=HIDDEN).stdout)
     target = WORK / "builds" / label

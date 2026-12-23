@@ -2986,6 +2986,11 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
     m_processor.set_machine(print->machine());
     m_writer.set_is_bbl_machine(print->is_BBL_printer());
     print->set_started(psGCodeExport);
+    // Plugins learn of the G-code that the user asks for.
+    const auto tell_plugins = [print](LifecycleEvent event, const LifecycleEventContext &ctx) {
+        if (!print->is_slicing_ahead())
+            fire_lifecycle_event(event, ctx);
+    };
 
     {
         LifecycleEventContext ctx;
@@ -2994,7 +2999,7 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
         ctx.code = LifecycleEvtCode::Ok;
         ctx.msg  = path;
         ctx.cancellation_check = [print]() { return print->canceled(); };
-        fire_lifecycle_event(LifecycleEvent::GCodeExportStarted, ctx);
+        tell_plugins(LifecycleEvent::GCodeExportStarted, ctx);
     }
 
     // check if any custom gcode contains keywords used by the gcode processor to
@@ -3049,7 +3054,7 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
             ctx.code = LifecycleEvtCode::Error;
             ctx.msg  = std::string(path) + "\n" + err_msg;
             ctx.cancellation_check = [print]() { return print->canceled(); };
-            fire_lifecycle_event(LifecycleEvent::GCodeExportFinished, ctx);
+            tell_plugins(LifecycleEvent::GCodeExportFinished, ctx);
         }
         throw Slic3r::RuntimeError(err_msg);
     }
@@ -3077,7 +3082,7 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
             ctx.code = LifecycleEvtCode::Error;
             ctx.msg  = std::string(path) + "\n" + ex.what();
             ctx.cancellation_check = [print]() { return print->canceled(); };
-            fire_lifecycle_event(LifecycleEvent::GCodeExportFinished, ctx);
+            tell_plugins(LifecycleEvent::GCodeExportFinished, ctx);
         }
         throw;
     }
@@ -3209,7 +3214,7 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
             ctx.code = LifecycleEvtCode::Error;
             ctx.msg  = std::string(path) + "\nFailed to rename the output G-code file: " + ret.message();
             ctx.cancellation_check = [print]() { return print->canceled(); };
-            fire_lifecycle_event(LifecycleEvent::GCodeExportFinished, ctx);
+            tell_plugins(LifecycleEvent::GCodeExportFinished, ctx);
         }
         throw Slic3r::RuntimeError(
             // TRN %1% is the temporary file path, %2% the output file path, %3% the system error message.
@@ -3230,7 +3235,7 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
         ctx.code = LifecycleEvtCode::Ok;
         ctx.msg  = path;
         ctx.cancellation_check = [print]() { return print->canceled(); };
-        fire_lifecycle_event(LifecycleEvent::GCodeExportFinished, ctx);
+        tell_plugins(LifecycleEvent::GCodeExportFinished, ctx);
     }
 
     // Orca: label_object_enabled reflects whether objects are labeled in the g-code (EXCLUDE_OBJECT /

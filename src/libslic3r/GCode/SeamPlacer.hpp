@@ -185,10 +185,11 @@ private:
   std::string m_precise_seam_warning;
 
   void gather_seam_candidates(const PrintObject *po, const SeamPlacerImpl::GlobalModelInfo &global_model_info,
-                              PreciseSeam::PreciseSeamWarnings* warnings = nullptr);
+                              PreciseSeam::PreciseSeamWarnings* warnings, const std::function<void()> &throw_if_canceled);
   void calculate_candidates_visibility(const PrintObject *po,
-                                       const SeamPlacerImpl::GlobalModelInfo &global_model_info);
-  void calculate_overhangs_and_layer_embedding(const PrintObject *po);
+                                       const SeamPlacerImpl::GlobalModelInfo &global_model_info,
+                                       const std::function<void()> &throw_if_canceled);
+  void calculate_overhangs_and_layer_embedding(const PrintObject *po, const std::function<void()> &throw_if_canceled);
   void align_seam_points(const PrintObject *po, const SeamPlacerImpl::SeamComparator &comparator,
                          const std::function<void()> &throw_if_canceled);
   std::vector<std::pair<size_t, size_t>> find_seam_string(const PrintObject *po,

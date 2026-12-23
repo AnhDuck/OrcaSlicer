@@ -1219,6 +1219,13 @@ public:
     void reserve(size_t lines_count) { m_gcode_lines_map.reserve(lines_count); }
 };
 
+// A slice ahead has to stop at once, also while the file is rewritten.
+static void throw_if_ahead_canceled(const Print *print)
+{
+    if (print != nullptr && print->is_slicing_ahead() && print->canceled())
+        throw CanceledException();
+}
+
 void GCodeProcessor::run_post_process()
 {
     FilePtr in{ boost::nowide::fopen(m_result.filename.c_str(), "rb") };
@@ -1852,6 +1859,7 @@ void GCodeProcessor::run_post_process()
         // Line buffer.
         assert(gcode_line.empty());
         for (;;) {
+            throw_if_ahead_canceled(m_print);
             size_t cnt_read = ::fread(buffer.data(), 1, buffer.size(), in.f);
             if (::ferror(in.f))
                 throw Slic3r::RuntimeError(_u8L("G-code processor post-process export failed.\nError while reading from file.\n"));
@@ -2155,6 +2163,7 @@ void GCodeProcessor::run_second_pass_injection()
     auto op_it = inserted_operation_lines.begin();
     std::vector<char> buffer(65536 * 10, 0);
     for (;;) {
+        throw_if_ahead_canceled(m_print);
         size_t cnt_read = ::fread(buffer.data(), 1, buffer.size(), in.f);
         if (::ferror(in.f))
             throw Slic3r::RuntimeError(_u8L("G-code processor pre-heat injection pass failed.\nError while reading from file.\n"));

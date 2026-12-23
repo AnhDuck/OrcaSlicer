@@ -4185,8 +4185,10 @@ void PartPlate::set_index(int index)
 	BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": plate_id update from %1% to %2%") % m_plate_index % index;
 
 	m_plate_index = index;
-	if (m_print != nullptr)
+	if (m_print != nullptr) {
+		BackgroundSlicingProcess::stop_any_ahead();
 		m_print->set_plate_index(index);
+	}
 }
 
 void PartPlate::clear(bool clear_sliced_result)
@@ -4266,8 +4268,10 @@ void PartPlate::set_pos_and_size(Vec3d& origin, int width, int depth, double hei
 		clear();
 	}
 
-    if (m_print)
+    if (m_print) {
+        BackgroundSlicingProcess::stop_any_ahead();
         m_print->set_plate_origin(origin);
+    }
 
 	m_origin = origin;
 	m_width = width;
@@ -4372,6 +4376,7 @@ void PartPlate::sync_plate_name_to_print()
 {
     if (m_print == nullptr || m_print->get_plate_name() == m_name)
         return;
+    BackgroundSlicingProcess::stop_any_ahead();
     // The G-code may hold the old name. Invalidate first so a running export stops.
     if (!(m_plater && m_plater->is_loading_project()) && uses_plate_name(m_print->full_print_config())) {
         m_print->set_gcode_file_invalidated();
@@ -5487,7 +5492,9 @@ void PartPlate::update_slice_result_valid_state(bool valid)
 //update current slice context into backgroud slicing process
 void PartPlate::update_slice_context(BackgroundSlicingProcess & process)
 {
-	auto statuscb = [this](const Slic3r::PrintBase::SlicingStatus& status) {
+	auto statuscb = [this, &process](const Slic3r::PrintBase::SlicingStatus& status) {
+		if (process.keep_quiet(status))
+			return;
 		Slic3r::SlicingStatusEvent *event = new Slic3r::SlicingStatusEvent(EVT_SLICING_UPDATE, 0, status);
 		//BBS: GUI refactor: add plate info befor message
 		if (status.message_type == Slic3r::PrintStateBase::SlicingDefaultNotification) {
@@ -5548,6 +5555,7 @@ int PartPlate::load_gcode_from_file(const std::string& filename)
 	}
 	DynamicPrintConfig full_config   = preset_bundle->full_config(false, filament_maps, f_volume_maps);
 	full_config.apply(m_config, true);
+	BackgroundSlicingProcess::stop_any_ahead();
 	m_print->apply(*m_model, full_config, false);
 
 	// BBS: use backup path to save temp gcode
@@ -6499,6 +6507,7 @@ void PartPlateList::clear(bool delete_plates, bool release_print_list, bool exce
 
 	if (release_print_list)
 	{
+		BackgroundSlicingProcess::stop_any_ahead();
 		for (std::map<int, PrintBase*>::iterator it = m_print_list.begin(); it != m_print_list.end(); ++it)
 		{
 			PrintBase* print = it->second;
@@ -6730,6 +6739,7 @@ int PartPlateList::destroy_print(int print_index)
 
 	if (print_index >= 0)
 	{
+		BackgroundSlicingProcess::stop_any_ahead();
 		std::map<int, PrintBase*>::iterator it = m_print_list.find(print_index);
 		if (it != m_print_list.end())
 		{

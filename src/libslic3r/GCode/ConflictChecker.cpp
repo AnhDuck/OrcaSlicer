@@ -206,16 +206,20 @@ ExtrusionLayer getExtrusionPathsFromSupportLayer(SupportLayer *supportLayer)
     return el;
 }
 
-ObjectExtrusions getAllLayersExtrusionPathsFromObject(PrintObject *obj)
+ObjectExtrusions getAllLayersExtrusionPathsFromObject(PrintObject *obj, const std::function<void()> &throw_if_canceled)
 {
     ObjectExtrusions oe;
 
     for (auto layerPtr : obj->layers()) {
+        throw_if_canceled();
         auto perimeters = getExtrusionPathsFromLayer(layerPtr->regions());
         oe.perimeters.insert(oe.perimeters.end(), std::make_move_iterator(perimeters.begin()), std::make_move_iterator(perimeters.end()));
     }
 
-    for (auto supportLayerPtr : obj->support_layers()) { oe.support.push_back(getExtrusionPathsFromSupportLayer(supportLayerPtr)); }
+    for (auto supportLayerPtr : obj->support_layers()) {
+        throw_if_canceled();
+        oe.support.push_back(getExtrusionPathsFromSupportLayer(supportLayerPtr));
+    }
 
     return oe;
 }
@@ -243,7 +247,8 @@ ConflictComputeOpt ConflictChecker::find_inter_of_lines(const LineWithIDs &lines
 }
 
 ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectPtrs                      objs,
-                                                                    std::optional<const FakeWipeTower *> wtdptr) // find the first intersection point of lines in different objects
+                                                                    std::optional<const FakeWipeTower *> wtdptr,
+                                                                    const std::function<void()>         &throw_if_canceled) // find the first intersection point of lines in different objects
 {
     if (objs.empty() && !wtdptr) { return {}; }
     
@@ -268,10 +273,11 @@ ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectP
         conflictQueue.emplace_back_bucket(std::move(wtels), wtdptr.value(), {wtdptr.value()->plate_origin.x(), wtdptr.value()->plate_origin.y()});
     }
     for (PrintObject *obj : objs) {
-        auto layers = getAllLayersExtrusionPathsFromObject(obj);
+        auto layers = getAllLayersExtrusionPathsFromObject(obj, throw_if_canceled);
         // Orca: check for collisions between all instances
         const auto& instances = obj->instances();
         for (size_t inst_idx = 0; inst_idx < instances.size(); ++inst_idx) {
+            throw_if_canceled();
             const PrintInstance& inst = instances[inst_idx];
             const bool is_last_instance = inst_idx + 1 == instances.size();
             if (is_last_instance) {
@@ -287,6 +293,7 @@ ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectP
     std::vector<LineWithIDs> layersLines;
     std::vector<float>       bottomZs;
     while (conflictQueue.valid()) {
+        throw_if_canceled();
         LineWithIDs lines = conflictQueue.getCurLines();
         float curBottomZ = conflictQueue.getCurrBottomZ();
         bottomZs.push_back(curBottomZ);
@@ -298,6 +305,7 @@ ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectP
     std::vector<ConflictComputeOpt> conflicts(layersLines.size());
     tbb::parallel_for(tbb::blocked_range<size_t>(0, layersLines.size()), [&](const tbb::blocked_range<size_t> &range) {
         for (size_t i = range.begin(); i < range.end(); i++) {
+            throw_if_canceled();
             conflicts[i] = find_inter_of_lines(layersLines[i]);
             if (conflicts[i].has_value())
                 break;

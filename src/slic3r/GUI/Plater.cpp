@@ -118,6 +118,7 @@
 #include <boost/uuid/uuid_io.hpp>
 
 #include <wx/colour.h>
+#include <wx/power.h>
 #include <wx/font.h>
 #include <wx/aui/framemanager.h>
 #include <wx/gdicmn.h>
@@ -151,6 +152,7 @@
 #include <wx/string.h>
 #include <wx/types.h>
 #include <wx/utils.h>
+#include <wx/mousestate.h>
 #include <wx/toplevel.h>
 #include <wx/tglbtn.h>
 #include <wx/wupdlock.h>
@@ -7620,6 +7622,26 @@ struct Plater::priv
 
     wxTimer                     background_process_timer;
     wxTimer                     auto_reslice_timer;
+    // Slices ahead after some time without input, and stops at the first press before anything else learns of it.
+    wxTimer                     ahead_timer;
+    struct AheadFilter : wxEventFilter
+    {
+        explicit AheadFilter(priv &p) : p(p) { wxEvtHandler::AddFilter(this); }
+        ~AheadFilter() override { wxEvtHandler::RemoveFilter(this); }
+        int FilterEvent(wxEvent &event) override
+        {
+            const wxEventType type = event.GetEventType();
+            if (type == wxEVT_LEFT_DOWN || type == wxEVT_LEFT_DCLICK || type == wxEVT_RIGHT_DOWN || type == wxEVT_MIDDLE_DOWN || type == wxEVT_MOUSEWHEEL ||
+                type == wxEVT_KEY_DOWN || type == wxEVT_CHAR_HOOK)
+                p.on_input();
+            return Event_Skip;
+        }
+        priv &p;
+    };
+    std::unique_ptr<AheadFilter> ahead_filter;
+    void on_input();
+    void schedule_slice_ahead();
+    void slice_ahead();
 
     std::string                 label_btn_export;
     std::string                 label_btn_send;
@@ -8293,6 +8315,8 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
 
     this->background_process_timer.SetOwner(this->q, 0);
     this->auto_reslice_timer.SetOwner(this->q, 0);
+    this->ahead_timer.SetOwner(this->q, 0);
+    this->ahead_filter = std::make_unique<AheadFilter>(*this);
     this->q->Bind(wxEVT_TIMER, [this](wxTimerEvent &evt)
     {
         if (&evt.GetTimer() == &this->background_process_timer) {
@@ -8301,6 +8325,8 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
         } else if (&evt.GetTimer() == &this->auto_reslice_timer) {
             this->auto_reslice_timer.Stop();
             this->trigger_auto_reslice_now();
+        } else if (&evt.GetTimer() == &this->ahead_timer) {
+            this->slice_ahead();
         } else {
             evt.Skip();
         }
@@ -8753,6 +8779,7 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
 
 Plater::priv::~priv()
 {
+    background_process.stop_ahead();
     if (config != nullptr)
         delete config;
     // Saves the database of visited (already shown) hints into hints.ini.
@@ -11793,6 +11820,42 @@ void Plater::priv::schedule_background_process()
     this->view3D->get_canvas3d()->set_config(this->config);
 }
 
+void Plater::priv::on_input()
+{
+    if (const double waited = background_process.stop_ahead(); waited > 0.)
+        BOOST_LOG_TRIVIAL(info) << boost::format("slicing ahead: stopped in %1% ms") % waited;
+    this->schedule_slice_ahead();
+}
+
+void Plater::priv::schedule_slice_ahead()
+{
+    if (wxGetApp().app_config->get_bool("slice_ahead"))
+        ahead_timer.Start(2000, wxTIMER_ONE_SHOT);
+}
+
+void Plater::priv::slice_ahead()
+{
+    if (!wxGetApp().app_config->get_bool("slice_ahead"))
+        return;
+    if (const wxMouseState mouse = wxGetMouseState(); mouse.LeftIsDown() || mouse.MiddleIsDown() || mouse.RightIsDown()) {
+        this->schedule_slice_ahead();
+        return;
+    }
+    PartPlate *plate = partplate_list.get_curr_plate();
+    if (m_is_slicing || background_process.running() || !m_worker.is_idle() || printer_technology != ptFFF || q->m_only_gcode || plate == nullptr ||
+        !plate->has_printable_instances() || !plate->can_slice() || plate->is_slice_result_valid() ||
+        process_completed_with_error == partplate_list.get_curr_plate_index() || wxGetApp().preset_bundle->get_printer_extruder_count() > 1 ||
+        background_process.get_current_plate() != plate || q->is_background_process_update_scheduled() || background_process.finished() ||
+        view3D->get_canvas3d()->get_gizmos_manager().get_current_type() != GLGizmosManager::Undefined || wxGetPowerType() == wxPOWER_BATTERY)
+        return;
+    // As before the slice that the user asks for: automatic brims read these tables.
+    const DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
+    Model::setExtruderParams(config, wxGetApp().preset_bundle->filament_presets.size());
+    Model::setPrintSpeedTable(config, partplate_list.get_current_fff_print().config());
+    if (background_process.start_ahead())
+        BOOST_LOG_TRIVIAL(info) << "slicing ahead: started";
+}
+
 void Plater::priv::schedule_auto_reslice_if_needed()
 {
     AppConfig* cfg = wxGetApp().app_config;
@@ -12081,6 +12144,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
     // bitmap of enum UpdateBackgroundProcessReturnState
     unsigned int return_state = 0;
 
+    background_process.stop_ahead();
     // If the update_background_process() was not called by the timer, kill the timer,
     // so the update_restart_background_process() will not be called again in vain.
     background_process_timer.Stop();
@@ -12306,6 +12370,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
 #endif
     }
 
+    this->schedule_slice_ahead();
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: exit, return_state=%2%")%__LINE__%return_state;
     return return_state;
 }
@@ -16117,6 +16182,7 @@ int Plater::priv::get_active_snapshot_index()
 
 void Plater::priv::take_snapshot(const std::string& snapshot_name, const UndoRedo::SnapshotType snapshot_type)
 {
+    background_process.stop_ahead();
     // A suppressed snapshot is still an edit.
     ++project_revision;
     if (m_prevent_snapshots > 0)
@@ -16265,6 +16331,7 @@ bool Plater::priv::up_to_date(bool saved, bool backup)
 
 void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator it_snapshot)
 {
+    background_process.stop_ahead();
     ++project_revision;
     // Make sure that no updating function calls take_snapshot until we are done.
     SuppressSnapshots snapshot_supressor(q);

@@ -354,6 +354,13 @@ std::vector<Preference> build_table()
                                     "immediately.")});
     delay.unit    = L("sec");
     delay.own_row = true;
+#ifdef _WIN32
+    // Only there do its threads get a lower priority than those of other programs.
+    t.checkbox("slice_ahead", L("Slice ahead while idle"),
+               {L("If enabled, OrcaSlicer starts to slice the current plate after 2 seconds without input, so that most of the work is done when "
+                  "you click Slice. It uses only processor time that other programs leave, stops when you click or type, and does not run on "
+                  "battery power.")});
+#endif
     t.checkbox("enable_primitive_size_dialog", L("Show options when adding a primitive"),
                {L("If enabled, a dialog asks for the dimensions of a primitive shape before it is added.")});
     t.checkbox("enable_high_low_temp_mixed_printing", L("Remove mixed temperature restriction"),

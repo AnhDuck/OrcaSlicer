@@ -2023,8 +2023,10 @@ std::vector<Polygons> slice_mesh(
         // However facets_edges assigns a single edge ID to two triangles only, thus when factoring facets_edges out, one will have
         // to make sure that no code relies on it.
         std::vector<Vec3i32> face_edge_ids = its_face_edge_ids(mesh);
+        throw_on_cancel();
         // Orca: Keep the coplanarity classification aligned with the edge IDs used to chain this slice.
         coplanar = coplanar_edges(mesh, face_edge_ids, params.trafo);
+        throw_on_cancel();
         if (zs.size() <= 1) {
             // It likely is not worthwile to copy the vertices. Apply the transformation in place.
             if (is_identity(params.trafo)) {

@@ -42,10 +42,17 @@
 #include "libslic3r/Utils.hpp"
 #include "PostProcessor.hpp"
 #include "libslic3r/Format/SL1.hpp"
+#include "libslic3r/LifecycleEvents.hpp"
 #include "libslic3r/Thread.hpp"
 #include "libslic3r/libslic3r.h"
 
+#include <tbb/task_arena.h>
+#include <tbb/task_scheduler_observer.h>
+
 #include <cassert>
+#include <chrono>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <cctype>
 
@@ -259,7 +266,11 @@ void BackgroundSlicingProcess::process_fff()
         m_gcode_result->reset();
 
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" %1%: gcode_result reseted, will start print::process") % __LINE__;
-        m_print->process();
+        {
+            // Also if it fails, as without slicing ahead.
+            ScopeGuard guard([this]() { this->show_quiet_warnings(); });
+            m_print->process();
+        }
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__
                                 << boost::format(" %1%: after print::process, send slicing complete event to gui...") % __LINE__;
         if (m_current_plate->get_real_filament_map_mode(preset_bundle.project_config) < FilamentMapMode::fmmManual) {
@@ -287,8 +298,9 @@ void BackgroundSlicingProcess::process_fff()
 
         // BBS: add plate index into render params
         m_temp_output_path = this->get_current_plate()->get_tmp_gcode_path();
-        m_fff_print->export_gcode(m_temp_output_path, m_gcode_result,
-                                  [this](const ThumbnailsParams& params) { return this->render_thumbnails(params); });
+        if (!this->take_ahead_gcode())
+            m_fff_print->export_gcode(m_temp_output_path, m_gcode_result,
+                                      [this](const ThumbnailsParams& params) { return this->render_thumbnails(params); });
         // Orca: BBL printers post-process the g-code in place here, in the file the G-code viewer maps, so
         // the preview re-reads its moves and line offsets from the edited file. The rest of m_gcode_result,
         // including nozzle_group_result (consumed by the H2C print-dispatch nozzle mapping), is kept.
@@ -566,8 +578,199 @@ void BackgroundSlicingProcess::join_background_thread()
     }
 }
 
+bool BackgroundSlicingProcess::keep_quiet(const PrintBase::SlicingStatus &status)
+{
+    if (!m_quiet)
+        return false;
+    if (status.flags & (PrintBase::SlicingStatus::UPDATE_PRINT_STEP_WARNINGS | PrintBase::SlicingStatus::UPDATE_PRINT_OBJECT_STEP_WARNINGS)) {
+        std::lock_guard<std::mutex> lock(m_quiet_mutex);
+        m_quiet_warnings.emplace_back(m_ahead_print, status);
+    }
+    return true;
+}
+
+void BackgroundSlicingProcess::show_quiet_warnings()
+{
+    std::lock_guard<std::mutex> lock(m_quiet_mutex);
+    for (const auto &[print, status] : m_quiet_warnings)
+        if (print == m_print)
+            wxQueueEvent(GUI::wxGetApp().mainframe->m_plater, new SlicingStatusEvent(GUI::EVT_SLICING_UPDATE, 0, status));
+    this->forget_quiet_warnings();
+}
+
+void BackgroundSlicingProcess::forget_quiet_warnings()
+{
+    m_quiet_warnings.erase(std::remove_if(m_quiet_warnings.begin(), m_quiet_warnings.end(), [this](const auto &warning) { return warning.first == m_print; }),
+                           m_quiet_warnings.end());
+}
+
+// The threads of a slice ahead leave the processor to everybody else, until the window waits for them to stop: at the lowest
+// priority they would not even get to see that they are to stop while other programs keep all cores busy.
+class BackgroundSlicingProcess::LowPriority : public tbb::task_scheduler_observer
+{
+public:
+    explicit LowPriority(tbb::task_arena &arena) : tbb::task_scheduler_observer(arena) { this->observe(true); }
+    ~LowPriority() override { this->observe(false); }
+
+#ifdef _WIN32
+    void on_scheduler_entry(bool) override
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_ended && m_threads.insert(::GetCurrentThreadId()).second)
+            ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    }
+    void on_scheduler_exit(bool) override
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_threads.erase(::GetCurrentThreadId()) != 0)
+            ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    }
+    void end()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_ended = true;
+        // They all live, as a thread leaves the set before it leaves the arena.
+        for (const DWORD id : m_threads)
+            if (const HANDLE thread = ::OpenThread(THREAD_SET_INFORMATION, FALSE, id); thread != nullptr) {
+                ::SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+                ::CloseHandle(thread);
+            }
+        m_threads.clear();
+    }
+
+private:
+    std::mutex      m_mutex;
+    std::set<DWORD> m_threads;
+    bool            m_ended = false;
+#else
+    void end() {}
+#endif
+};
+
+BackgroundSlicingProcess *BackgroundSlicingProcess::s_ahead = nullptr;
+
+bool BackgroundSlicingProcess::start_ahead()
+{
+    if (m_ahead_print != nullptr && !m_ahead_running)
+        this->stop_ahead(); // It is done.
+    if (m_ahead_gcode && m_ahead_gcode->print == m_print && m_fff_print->is_plate_ahead_finished())
+        return false;
+    if (m_ahead_print != nullptr || (m_state != STATE_INITIAL && m_state != STATE_IDLE) || m_print == nullptr || m_print != m_fff_print || m_print->empty())
+        return false;
+    m_ahead_print   = m_fff_print;
+    m_ahead_running = true;
+    m_quiet         = true;
+    s_ahead         = this;
+    auto arena      = std::make_shared<tbb::task_arena>(tbb::task_arena::automatic, 1, tbb::task_arena::priority::low);
+    arena->initialize();
+    m_low_priority  = std::make_unique<LowPriority>(*arena);
+    m_ahead_gcode.reset();
+    m_ahead_gcode.reset(new AheadGCode{m_fff_print, m_current_plate->get_tmp_gcode_path() + ".ahead"});
+    m_ahead = create_thread([this, arena, print = m_fff_print, gcode = m_ahead_gcode.get()] {
+        set_current_thread_name("slicing_ahead");
+        try {
+            arena->execute([&] {
+                print->process_objects_ahead();
+                print->process_plate_ahead([&] {
+                    print->export_gcode(gcode->path, &gcode->result, [this](const ThumbnailsParams &params) { return this->render_ahead_thumbnails(params); });
+                });
+            });
+        } catch (...) {
+            // Canceled, or an error that the user gets to see when the slice they ask for comes to it.
+        }
+        m_ahead_running = false;
+        // Everything looks unsliced again as soon as possible.
+        GUI::wxGetApp().mainframe->m_plater->CallAfter([] {
+            if (s_ahead != nullptr && !s_ahead->m_ahead_running)
+                s_ahead->stop_ahead();
+        });
+    });
+    return true;
+}
+
+double BackgroundSlicingProcess::stop_ahead()
+{
+    if (m_ahead_print == nullptr)
+        return 0.;
+    const auto begin = std::chrono::steady_clock::now();
+    m_ahead_print->cancel_internal();
+    m_low_priority->end();
+    std::shared_ptr<UITask> ui_task;
+    {
+        std::lock_guard<std::mutex> lock(m_ahead_mutex);
+        ui_task = m_ahead_ui_task;
+    }
+    cancel_ui_task(ui_task);
+    m_ahead.join();
+    m_low_priority.reset();
+    m_ahead_print->hide_plate_ahead();
+    m_ahead_print->restart();
+    m_ahead_print = nullptr;
+    s_ahead       = nullptr;
+    m_quiet       = false;
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+}
+
+BackgroundSlicingProcess::AheadGCode::~AheadGCode()
+{
+    // The export leaves the others when it is stopped or fails.
+    for (const char *suffix : {"", ".tmp", ".tmp.postprocess", ".tmp.preheat"})
+        boost::nowide::remove((path + suffix).c_str());
+}
+
+bool BackgroundSlicingProcess::take_ahead_gcode()
+{
+    const std::unique_ptr<AheadGCode> gcode = std::move(m_taken_gcode);
+    // Plugins are told what Print::export_gcode() tells them.
+    const auto tell_plugins = [this](LifecycleEvent event, const std::string &error = {}) {
+        LifecycleEventContext ctx;
+        ctx.id                 = std::to_string(m_fff_print->model().id().id);
+        ctx.name               = m_fff_print->get_model_name();
+        ctx.code               = error.empty() ? LifecycleEvtCode::Ok : LifecycleEvtCode::Error;
+        ctx.msg                = m_temp_output_path + error;
+        ctx.cancellation_check = [print = m_fff_print]() { return print->canceled(); };
+        fire_lifecycle_event(event, ctx);
+    };
+    if (!gcode || !m_fff_print->take_gcode_ahead([this, &gcode, &tell_plugins] {
+            tell_plugins(LifecycleEvent::GCodeExportStarted);
+            boost::nowide::remove(m_temp_output_path.c_str());
+            if (const std::error_code error = rename_file(gcode->path, m_temp_output_path)) {
+                tell_plugins(LifecycleEvent::GCodeExportFinished, "\nFailed to rename the output G-code file: " + error.message());
+                return false;
+            }
+            *m_gcode_result          = std::move(gcode->result);
+            m_gcode_result->filename = m_temp_output_path;
+            // Print::export_gcode() writes it into the result by itself, and the assignment leaves it out.
+            m_gcode_result->conflict_result = gcode->result.conflict_result;
+            return true;
+        }))
+        return false;
+    BOOST_LOG_TRIVIAL(info) << "slicing ahead: G-code taken over";
+    tell_plugins(LifecycleEvent::GCodeExportFinished);
+    return true;
+}
+
+ThumbnailsList BackgroundSlicingProcess::render_ahead_thumbnails(const ThumbnailsParams &params)
+{
+    ThumbnailsList thumbnails;
+    const auto     ctx = std::make_shared<UITask>();
+    {
+        // stop_ahead() cancels the print before it looks for a task.
+        std::lock_guard<std::mutex> lock(m_ahead_mutex);
+        if (!m_thumbnail_cb || m_ahead_print->canceled())
+            return thumbnails;
+        m_ahead_ui_task = ctx;
+    }
+    run_ui_task([this, &params, &thumbnails]() { thumbnails = m_thumbnail_cb(params); }, ctx);
+    std::lock_guard<std::mutex> lock(m_ahead_mutex);
+    m_ahead_ui_task.reset();
+    return thumbnails;
+}
+
 bool BackgroundSlicingProcess::start()
 {
+    // What is done is taken over, a step that is running starts again.
+    this->stop_ahead();
     if (m_print->empty()) {
         if (!m_current_plate || !m_current_plate->is_slice_result_valid())
             // The print is empty (no object in Model, or all objects are out of the print bed).
@@ -594,6 +797,12 @@ bool BackgroundSlicingProcess::start()
         return false;
     if (!this->idle())
         throw Slic3r::RuntimeError("Cannot start a background task, the worker thread is not idle.");
+    m_taken_gcode.reset();
+    if (m_print == m_fff_print) {
+        m_fff_print->take_ahead();
+        if (m_ahead_gcode && m_ahead_gcode->print == m_fff_print)
+            m_taken_gcode = std::move(m_ahead_gcode);
+    }
     m_state = STATE_STARTED;
     m_print->set_cancel_callback([this]() { this->stop_internal(); });
     lck.unlock();
@@ -605,6 +814,7 @@ bool BackgroundSlicingProcess::start()
 bool BackgroundSlicingProcess::stop()
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", enter" << std::endl;
+    this->stop_ahead();
     // m_print->state_mutex() shall NOT be held. Unfortunately there is no interface to test for it.
     std::unique_lock<std::mutex> lck(m_mutex);
     if (m_state == STATE_INITIAL) {
@@ -694,27 +904,30 @@ bool BackgroundSlicingProcess::execute_ui_task(std::function<void()> task)
     bool result = false;
     if (running) {
         std::shared_ptr<UITask> ctx = m_ui_task;
-        GUI::wxGetApp().mainframe->m_plater->CallAfter([task, ctx]() {
-            // Running on the UI thread, thus ctx->state does not need to be guarded with mutex against ::cancel_ui_task().
-            assert(ctx->state == UITask::Planned || ctx->state == UITask::Canceled);
-            if (ctx->state == UITask::Planned) {
-                task();
-                std::unique_lock<std::mutex> lck(ctx->mutex);
-                ctx->state = UITask::Finished;
-            }
-            // Wake up the worker thread from the UI thread.
-            ctx->condition.notify_all();
-        });
-
-        {
-            std::unique_lock<std::mutex> lock(ctx->mutex);
-            ctx->condition.wait(lock, [&ctx] { return ctx->state == UITask::Finished || ctx->state == UITask::Canceled; });
-        }
+        run_ui_task(task, ctx);
         result = ctx->state == UITask::Finished;
         m_ui_task.reset();
     }
 
     return result;
+}
+
+void BackgroundSlicingProcess::run_ui_task(std::function<void()> task, std::shared_ptr<UITask> ctx)
+{
+    GUI::wxGetApp().mainframe->m_plater->CallAfter([task, ctx]() {
+        // Running on the UI thread, thus ctx->state does not need to be guarded with mutex against ::cancel_ui_task().
+        assert(ctx->state == UITask::Planned || ctx->state == UITask::Canceled);
+        if (ctx->state == UITask::Planned) {
+            task();
+            std::unique_lock<std::mutex> lck(ctx->mutex);
+            ctx->state = UITask::Finished;
+        }
+        // Wake up the worker thread from the UI thread.
+        ctx->condition.notify_all();
+    });
+
+    std::unique_lock<std::mutex> lock(ctx->mutex);
+    ctx->condition.wait(lock, [&ctx] { return ctx->state == UITask::Finished || ctx->state == UITask::Canceled; });
 }
 
 // To be called on the UI thread from ::stop() and ::stop_internal().
@@ -751,12 +964,19 @@ Print::ApplyStatus BackgroundSlicingProcess::apply(const Model& model, const Dyn
 {
     assert(m_print != nullptr);
     assert(config.opt_enum<PrinterTechnology>("printer_technology") == m_print->technology());
+    this->stop_ahead();
     // TODO: add partplate config
     DynamicPrintConfig new_config = config;
     new_config.apply(*m_current_plate->config());
     if (m_print == m_fff_print)
         m_fff_print->set_machine(Machine::from_bambu_flag(GUI::wxGetApp().preset_bundle->is_bbl_vendor()));
     Print::ApplyStatus invalidated = m_print->apply(model, new_config);
+    if (invalidated != PrintBase::APPLY_STATUS_UNCHANGED) {
+        std::lock_guard<std::mutex> lock(m_quiet_mutex);
+        this->forget_quiet_warnings();
+        if (m_ahead_gcode && m_ahead_gcode->print == m_print)
+            m_ahead_gcode.reset();
+    }
 
     // Orca: prevent resetting under gcode viewer mode
     if (invalidated != PrintBase::APPLY_STATUS_UNCHANGED) {

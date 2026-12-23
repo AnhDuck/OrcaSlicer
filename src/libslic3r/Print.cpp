@@ -5,8 +5,10 @@
 #endif
 
 #include "PrintBase.hpp"
+#include <atomic>
 #include <utility>
 #include <string>
+#include <initializer_list>
 #include <mutex>
 #include <vector>
 #include "libslic3r.h"
@@ -21,7 +23,9 @@
 #include <map>
 #include <cmath>
 #include <Eigen/Geometry>
+#include <cctype>
 #include <set>
+#include <string_view>
 #include "Slicing.hpp"
 #include <cstdlib>
 #include "TriangleSelector.hpp"
@@ -3615,6 +3619,167 @@ std::map<ObjectID, unsigned int> getObjectExtruderMap(const Print& print) {
     return objectExtruderMap;
 }
 
+void Print::process_objects_ahead()
+{
+    // The last of the steps before those of the plate.
+    if (std::all_of(m_objects.begin(), m_objects.end(), [](const PrintObject *object) { return object->is_step_done(posDetectOverhangsForLift); }))
+        return;
+    m_ahead = Ahead::Objects;
+    ScopeGuard guard([this]() { m_ahead = Ahead::No; });
+    this->process();
+}
+
+// Whether custom G-code reads the clock. Such G-code has to be written when the user asks for it.
+static bool reads_clock(const std::string &gcode)
+{
+    static const std::set<std::string_view> values{"timestamp", "year", "month", "day", "hour", "minute", "second"};
+    const auto is_name = [](unsigned char c) { return std::isalnum(c) != 0 || c == '_'; };
+    int        depth   = 0;
+    for (size_t begin = 0, end; begin < gcode.size(); begin = end) {
+        end = begin + 1;
+        if (gcode[begin] == '{' || gcode[begin] == '[')
+            ++ depth;
+        else if (gcode[begin] == '}' || gcode[begin] == ']')
+            depth = std::max(depth - 1, 0); // Comments may hold brackets without a partner.
+        else if (is_name(gcode[begin])) {
+            while (end < gcode.size() && is_name(gcode[end]))
+                ++ end;
+            if (depth > 0 && values.count(std::string_view(gcode).substr(begin, end - begin)) != 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool reads_clock(const DynamicPrintConfig &config, const Model &model)
+{
+    for (const std::string &key : config.keys())
+        if (key.find("gcode") != std::string::npos) {
+            const ConfigOption *option = config.option(key);
+            if (const auto *text = dynamic_cast<const ConfigOptionString *>(option); text != nullptr && reads_clock(text->value))
+                return true;
+            if (const auto *texts = dynamic_cast<const ConfigOptionStrings *>(option);
+                texts != nullptr && std::any_of(texts->values.begin(), texts->values.end(), [](const std::string &text) { return reads_clock(text); }))
+                return true;
+        }
+    const CustomGCode::Info info = model.get_curr_plate_custom_gcodes();
+    return std::any_of(info.gcodes.begin(), info.gcodes.end(), [](const CustomGCode::Item &item) { return reads_clock(item.extra); });
+}
+
+void Print::process_plate_ahead(const std::function<void()> &export_gcode)
+{
+    if (m_objects.empty() || m_pipeline_plugin_active || this->has_wipe_tower() || m_config.belt_printer.value || m_config.nozzle_diameter.size() != 1 ||
+        m_config.print_sequence != PrintSequence::ByLayer || m_calib_params.mode != CalibMode::Calib_None)
+        return;
+    std::bitset<psCount> unfinished;
+    for (int step = 0; step < int(psCount); ++ step)
+        unfinished.set(step, !this->is_step_done(PrintStep(step)));
+    if (m_plate_ahead) {
+        const std::bitset<psCount> finished = m_plate_ahead->steps;
+        m_plate_ahead->plate  = this->plate_identity();
+        m_plate_ahead->steps  = unfinished;
+        m_plate_ahead->hidden = false;
+        // This may be canceled. hide_plate_ahead() then finds everything it has to put back.
+        this->show_plate_ahead(*m_plate_ahead, finished);
+    } else
+        m_plate_ahead = std::make_unique<PlateAhead>(PlateAhead{
+            {m_config, m_full_print_config, m_ori_full_print_config, m_placeholder_parser, m_nozzle_group_result, m_layered_nozzle_group_result,
+             m_has_auto_filament_map_result},
+            this->plate_identity(), unfinished, false, {}});
+    m_ahead = Ahead::Plate;
+    ScopeGuard guard([this]() { m_ahead = Ahead::No; });
+    this->process();
+    if (!reads_clock(m_full_print_config, m_model))
+        export_gcode();
+}
+
+void Print::take_ahead()
+{
+    for (PrintObject *object : m_objects)
+        object->m_ahead_steps.reset();
+    m_taken_ahead = false;
+    const std::unique_ptr<PlateAhead> plate = std::move(m_plate_ahead);
+    if (!plate)
+        return;
+    this->show_plate_ahead(*plate, plate->steps);
+    m_taken_export_warnings = plate->warnings[psGCodeExport];
+    m_taken_plate           = plate->plate;
+    m_taken_ahead           = plate->steps.test(psGCodeExport);
+}
+
+bool Print::take_gcode_ahead(const std::function<bool()> &take_file)
+{
+    // What apply() changes before the step is started clears the flag, and what it changes after that cancels the step.
+    // The window sets the name and the place of the plate without apply().
+    if (!m_taken_ahead || !this->set_started(psGCodeExport) || !m_taken_ahead.exchange(false) || m_taken_plate != this->plate_identity() || !take_file())
+        return false;
+    this->add_current_warnings(m_taken_export_warnings);
+    this->set_done(psGCodeExport);
+    return true;
+}
+
+void Print::add_current_warnings(const std::vector<PrintStateBase::Warning> &warnings)
+{
+    for (const PrintStateBase::Warning &warning : warnings)
+        if (warning.current)
+            this->active_step_add_warning(warning.level, warning.message, PrintStateBase::SlicingNotificationType(warning.message_id));
+}
+
+void Print::swap_config(SlicedConfig &other)
+{
+    std::swap(m_config, other.config);
+    std::swap(m_full_print_config, other.full);
+    std::swap(m_ori_full_print_config, other.original);
+    std::swap(m_placeholder_parser, other.parser);
+    std::swap(m_nozzle_group_result, other.nozzles);
+    std::swap(m_layered_nozzle_group_result, other.layered_nozzles);
+    std::swap(m_has_auto_filament_map_result, other.has_auto_filament_map);
+    this->update_filament_self_index_cache();
+}
+
+void Print::hide_plate_ahead()
+{
+    // Steps that change the walls and the infill in place, or add to them, would do so twice if they were continued after a stop.
+    {
+        std::scoped_lock<std::mutex> lock(this->state_mutex());
+        for (PrintObject *object : m_objects) {
+            const auto stopped = [object](std::initializer_list<PrintObjectStep> steps) {
+                return std::any_of(steps.begin(), steps.end(), [object](PrintObjectStep step) { return object->is_step_started_unguarded(step); });
+            };
+            if (stopped({posPrepareInfill, posIroning, posContouring, posSimplifyPath, posSimplifyInfill}))
+                object->invalidate_step(posPerimeters);
+            if (stopped({posSimplifySupportPath}))
+                object->invalidate_step(posSupportMaterial);
+            object->update_slicing_parameters();
+        }
+    }
+    if (!m_plate_ahead || m_plate_ahead->hidden)
+        return;
+    m_plate_ahead->hidden = true;
+    // The filament grouping is written by psWipeTower, which other steps can only follow.
+    const bool grouped = this->is_step_done(psWipeTower);
+    for (int step = 0; step < int(psCount); ++ step)
+        if (m_plate_ahead->steps.test(step)) {
+            const PrintStateBase::StateWithWarnings state = this->step_state_with_warnings(PrintStep(step));
+            m_plate_ahead->steps.set(step, state.state == PrintStateBase::DONE);
+            m_plate_ahead->warnings[step] = state.warnings;
+            this->invalidate_step_from_worker(PrintStep(step));
+        }
+    this->swap_config(m_plate_ahead->config);
+    if (!grouped)
+        m_plate_ahead.reset();
+}
+
+void Print::show_plate_ahead(PlateAhead &plate, const std::bitset<psCount> &finished)
+{
+    this->swap_config(plate.config);
+    for (int step = 0; step < int(psCount); ++ step)
+        if (step != psGCodeExport && finished.test(step) && this->set_started(PrintStep(step))) {
+            this->add_current_warnings(plate.warnings[step]);
+            this->set_done(PrintStep(step));
+        }
+}
+
 // Slicing process, running at a background thread.
 void Print::process(long long *time_cost_with_cache, bool use_cache)
 {
@@ -3638,6 +3803,14 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     if (m_objects.empty())
         return;
     m_map_assigns_tools_sliced = this->filament_map_assigns_tools();
+    // A plugin takes part in the slice that the user asks for.
+    if (m_ahead != Ahead::No && m_pipeline_plugin_active)
+        return;
+    if (m_ahead != Ahead::No)
+        for (PrintObject *obj : m_objects)
+            for (int step = 0; step < int(posCount); ++ step)
+                if (!obj->is_step_done(PrintObjectStep(step)))
+                    obj->m_ahead_steps.set(step);
 
     // Belt purge prism: _plan_belt_purge() (psWipeTower) truncates the prism's
     // layers and drops its unclaimed fills, stashing both so a replan can undo
@@ -3652,13 +3825,22 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         for (PrintObject *obj : m_objects)
             obj->belt_undo_purge_plan();
 
-    {
+    // Plugins learn of the slice that the user asks for.
+    auto tell_plugins = [this](LifecycleEvent event) {
+        if (m_ahead != Ahead::No)
+            return;
         LifecycleEventContext ctx;
         ctx.id = std::to_string(m_model.id().id);
         ctx.name = get_model_name();
         ctx.code = LifecycleEvtCode::Ok;
         ctx.cancellation_check = [this]() { return canceled(); };
-        fire_lifecycle_event(LifecycleEvent::SliceStarted, ctx);
+        fire_lifecycle_event(event, ctx);
+    };
+    tell_plugins(LifecycleEvent::SliceStarted);
+    if (m_ahead == Ahead::No && m_taken_ahead) {
+        // Everything has been done ahead.
+        tell_plugins(LifecycleEvent::SliceGeometryFinished);
+        return;
     }
 
     for (PrintObject *obj : m_objects)
@@ -3970,8 +4152,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             obj->copy_layers_overhang_from_shared_object();
         }
     }
-
-
+    if (m_ahead == Ahead::Objects)
+        return;
 
     if (this->set_started(psWipeTower)) {
         {
@@ -4332,7 +4514,11 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             m_fake_wipe_tower.set_pos({m_config.wipe_tower_x.get_at(m_plate_index), m_config.wipe_tower_y.get_at(m_plate_index)});
             wipe_tower_opt = std::make_optional<const FakeWipeTower *>(&m_fake_wipe_tower);
         }
-        auto            conflictRes = ConflictChecker::find_inter_of_lines_in_diff_objs(m_objects, wipe_tower_opt);
+        auto            conflictRes = ConflictChecker::find_inter_of_lines_in_diff_objs(m_objects, wipe_tower_opt, [this] {
+            // The window waits for a slice ahead to stop.
+            if (m_ahead != Ahead::No)
+                this->throw_if_canceled();
+        });
         auto            endTime     = Clock::now();
         volatile double seconds     = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count() / (double) 1000;
         BOOST_LOG_TRIVIAL(info) << "gcode path conflicts check takes " << seconds << " secs.";
@@ -4346,15 +4532,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     SeamPlacer::finish(*seam_preparation);
 
     BOOST_LOG_TRIVIAL(info) << "Slicing process finished." << log_memory_info();
-
-    {
-        LifecycleEventContext ctx;
-        ctx.id = std::to_string(m_model.id().id);
-        ctx.name = get_model_name();
-        ctx.code = LifecycleEvtCode::Ok;
-        ctx.cancellation_check = [this]() { return canceled(); };
-        fire_lifecycle_event(LifecycleEvent::SliceGeometryFinished, ctx);
-    }
+    tell_plugins(LifecycleEvent::SliceGeometryFinished);
 }
 
 // G-code export process, running at a background thread.

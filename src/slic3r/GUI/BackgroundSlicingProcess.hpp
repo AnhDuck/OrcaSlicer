@@ -1,7 +1,12 @@
 #ifndef slic3r_GUI_BackgroundSlicingProcess_hpp_
 #define slic3r_GUI_BackgroundSlicingProcess_hpp_
 
+#include <atomic>
 #include <exception>
+#include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
 #include <cassert>
 #include <cstddef>
 #include "libslic3r/Config.hpp"
@@ -101,7 +106,7 @@ public:
 	// Stop the background processing and finalize the bacgkround processing thread, remove temp files.
 	~BackgroundSlicingProcess();
 
-	void set_fff_print(Print *print) { m_fff_print = print; }
+	void set_fff_print(Print *print) { if (print != m_fff_print) this->stop_ahead(); m_fff_print = print; }
     void set_sla_print(SLAPrint *print) { m_sla_print = print; m_sla_print->set_printer(&m_sla_archive); }
 	void set_thumbnail_cb(ThumbnailsGeneratorCallback cb) { m_thumbnail_cb = cb; }
 	void set_gcode_result(GCodeProcessorResult* result) { m_gcode_result = result; }
@@ -151,6 +156,17 @@ public:
 	// Cancel the background processing and reset the print. Returns false if the background processing was not running.
 	// Useful when the Model or configuration is being changed drastically.
 	bool reset();
+
+	// Slicing ahead: slices the plate as far as Print allows while the user looks at it, and tells nobody. For all others the
+	// process is idle meanwhile. Whatever is done by then is used by the next start(), if apply() found that nothing changed.
+	// Only from the UI thread, as the following.
+	bool start_ahead();
+	// Has to be called before anything else touches the model or the print. Returns the milliseconds it waited.
+	double stop_ahead();
+	// The same for a caller that changes the print of a plate and may not know the process, or run before it is made.
+	static void stop_any_ahead() { if (s_ahead != nullptr) s_ahead->stop_ahead(); }
+	// For the status callback of the print: true if this status is not to be shown, now or at all.
+	bool keep_quiet(const PrintBase::SlicingStatus &status);
 
 	// Apply config over the print. Returns false, if the new config values caused any of the already
 	// processed steps to be invalidated, therefore the task will need to be restarted.
@@ -296,6 +312,40 @@ private:
 	GUI::PartPlate* m_current_plate;
 	PrinterTechnology m_printer_tech = ptUnknown;
 	bool m_internal_cancelled = false;
+
+	class LowPriority;
+	boost::thread				m_ahead;
+	std::unique_ptr<LowPriority> m_low_priority;
+	// The process that slices ahead, if one does.
+	static BackgroundSlicingProcess *s_ahead;
+	// The print that m_ahead works on. Null if there is no such thread.
+	Print					   *m_ahead_print = nullptr;
+	// The G-code of Print::process_plate_ahead().
+	struct AheadGCode
+	{
+		const Print			   *print;
+		std::string				path;
+		GCodeProcessorResult	result;
+		~AheadGCode();
+	};
+	std::unique_ptr<AheadGCode> m_ahead_gcode;
+	// Handed to the worker thread by start().
+	std::unique_ptr<AheadGCode> m_taken_gcode;
+	// Makes it the G-code of the plate. Returns false if there is none that is still valid.
+	bool						take_ahead_gcode();
+	// The thumbnails that m_ahead waits for. Guarded by m_ahead_mutex.
+	std::shared_ptr<UITask>		m_ahead_ui_task;
+	std::mutex					m_ahead_mutex;
+	ThumbnailsList				render_ahead_thumbnails(const ThumbnailsParams &params);
+	static void					run_ui_task(std::function<void()> task, std::shared_ptr<UITask> ctx);
+	std::atomic<bool>			m_ahead_running{ false };
+	std::atomic<bool>			m_quiet{ false };
+	// Warnings of steps that were calculated ahead, and of which print, to be shown when the user asks for the slice.
+	std::vector<std::pair<const PrintBase*, PrintBase::SlicingStatus>> m_quiet_warnings;
+	std::mutex					m_quiet_mutex;
+	void						show_quiet_warnings();
+	// Those of m_print. m_quiet_mutex has to be locked.
+	void						forget_quiet_warnings();
 
     PrintState<BackgroundSlicingProcessStep, bspsCount>   	m_step_state;
 	bool                set_step_started(BackgroundSlicingProcessStep step);

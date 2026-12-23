@@ -46,6 +46,7 @@
 
 #include <Eigen/Core>
 #include <algorithm>
+#include <tuple>
 #include <cstddef>
 #include <cassert>
 #include <cstdlib>
@@ -3529,6 +3530,8 @@ void ModelInstance::transform_polygon(Polygon* polygon) const
 // BBS set print speed table and find maximum speed
 void Model::setPrintSpeedTable(const DynamicPrintConfig& config, const PrintConfig& print_config) {
     //Slic3r::DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
+    // The table is written only when it changes, as a slice may be reading it.
+    GlobalSpeedMap printSpeedMap = Model::printSpeedMap;
     printSpeedMap.maxSpeed = 0;
     if (config.has("inner_wall_speed")) {
         printSpeedMap.perimeterSpeed = config.opt_float_nullable("inner_wall_speed", 0);
@@ -3582,11 +3585,19 @@ void Model::setPrintSpeedTable(const DynamicPrintConfig& config, const PrintConf
     }
     if (!exclude_polys.empty())
         printSpeedMap.bed_poly = diff({ printSpeedMap.bed_poly }, exclude_polys)[0];
+
+    const auto values = [](const GlobalSpeedMap &map) {
+        return std::tie(map.perimeterSpeed, map.externalPerimeterSpeed, map.infillSpeed, map.solidInfillSpeed, map.topSolidInfillSpeed,
+                        map.supportSpeed, map.maxSpeed, map.bed_poly.points);
+    };
+    if (values(printSpeedMap) != values(Model::printSpeedMap))
+        Model::printSpeedMap = std::move(printSpeedMap);
 }
 
 // find temperature of heatend and bed and matierial of an given extruder
 void Model::setExtruderParams(const DynamicPrintConfig& config, int extruders_count) {
-    extruderParamsMap.clear();
+    // The table is written only when it changes, as a slice may be reading it.
+    std::map<size_t, ExtruderParams> params;
     //Slic3r::DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
     // BBS
     //int numExtruders = wxGetApp().preset_bundle->filament_presets.size();
@@ -3610,9 +3621,15 @@ void Model::setExtruderParams(const DynamicPrintConfig& config, int extruders_co
             bedTemp = config.opt_int(get_bed_temp_key(curr_bed_type), i);
         }
 #endif
-        if (i == 0) extruderParamsMap.insert({ i,{matName, bedTemp, endTemp} });
-        extruderParamsMap.insert({ i + 1,{matName, bedTemp, endTemp} });
+        if (i == 0) params.insert({ i,{matName, bedTemp, endTemp} });
+        params.insert({ i + 1,{matName, bedTemp, endTemp} });
     }
+    const auto same = [](const auto &a, const auto &b) {
+        return a.first == b.first && a.second.materialName == b.second.materialName && a.second.bedTemp == b.second.bedTemp &&
+               a.second.heatEndTemp == b.second.heatEndTemp;
+    };
+    if (!std::equal(params.begin(), params.end(), extruderParamsMap.begin(), extruderParamsMap.end(), same))
+        extruderParamsMap = std::move(params);
 }
 
 static void get_real_filament_id(const unsigned char &id, std::string &result) {

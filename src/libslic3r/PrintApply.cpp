@@ -1356,6 +1356,16 @@ void Print::update_shrinkage_compensation(size_t num_extruders, std::vector<int>
         set_compensation(extruders.front());
 }
 
+static bool same_names(const Model &a, const Model &b)
+{
+    const auto same_volume = [](const ModelVolume *l, const ModelVolume *r) { return l->name == r->name; };
+    const auto same_object = [&same_volume](const ModelObject *l, const ModelObject *r) {
+        return l->name == r->name && l->input_file == r->input_file &&
+               std::equal(l->volumes.begin(), l->volumes.end(), r->volumes.begin(), r->volumes.end(), same_volume);
+    };
+    return std::equal(a.objects.begin(), a.objects.end(), b.objects.begin(), b.objects.end(), same_object);
+}
+
 Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_config, bool extruder_applied)
 {
 #ifdef _DEBUG
@@ -1571,6 +1581,14 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // for any multi-extruder printer and permanently invalidate fresh slice results.
     print_diff.erase(std::remove(print_diff.begin(), print_diff.end(), "filament_map_2"), print_diff.end());
     t_config_option_keys full_config_diff = full_print_config_diffs(m_full_print_config, new_full_config, this->m_plate_index);
+    // G-code made ahead lists the prime towers of the other plates as well, which the comparison leaves out.
+    if (m_plate_ahead)
+        for (const char *key : {"wipe_tower_x", "wipe_tower_y"}) {
+            const ConfigOption *opt_old = m_full_print_config.option(key);
+            const ConfigOption *opt_new = new_full_config.option(key);
+            if (opt_old != nullptr && opt_new != nullptr && *opt_old != *opt_new)
+                full_config_diff.emplace_back(key);
+        }
     // Collect changes to object and region configs.
     t_config_option_keys object_diff      = m_default_object_config.diff(new_full_config);
     t_config_option_keys region_diff      = m_default_region_config.diff(new_full_config);
@@ -1701,6 +1719,13 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 
     // Grab the lock for the Print / PrintObject milestones.
 	std::scoped_lock<std::mutex> lock(this->state_mutex());
+
+    // Names get into the G-code and the warnings. A slice that was asked for stays valid with the old ones.
+    const bool renamed_ahead = !same_names(m_model, model) &&
+        (m_plate_ahead || std::any_of(m_objects.begin(), m_objects.end(), [](const PrintObject *object) { return object->m_ahead_steps.any(); }));
+    // The export of that slice writes the names that are current when it starts.
+    if (m_taken_ahead && !same_names(m_model, model))
+        m_taken_ahead = false;
 
     // The device-owned AMS inventory, reported capabilities and the keys the static PrintConfig lacks feed filament
     // grouping, so a change to any of them invalidates the grouping steps.
@@ -2371,6 +2396,16 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         m_ori_full_print_config.apply_only(new_full_config, new_changed_keys, true);
         m_full_print_config = std::move(new_full_config);
         update_filament_self_index_cache();
+    }
+
+    if (renamed_ahead || (m_plate_ahead && m_plate_ahead->plate != this->plate_identity()))
+        update_apply_status(true);
+    if (apply_status != APPLY_STATUS_UNCHANGED) {
+        m_plate_ahead.reset();
+        m_taken_ahead = false;
+        for (PrintObject *object : m_objects)
+            if (object->invalidate_ahead_steps())
+                update_apply_status(true);
     }
 
     // Update SlicingParameters for each object where the SlicingParameters is not valid.
