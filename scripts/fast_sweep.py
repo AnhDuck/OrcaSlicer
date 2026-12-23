@@ -328,10 +328,12 @@ def public_base(program, folder):
     filament = presets / "filament" / "Generic PLA.json"
     folder.mkdir(parents=True, exist_ok=True)
     with open(folder / "base.txt", "wb") as log:
-        subprocess.run([str(program), "--datadir", str(folder / "data"), "--outputdir", str(folder), "--export-3mf", "base.3mf",
-                        "--load-settings", f"{presets / 'machine' / 'Bambu Lab P1S 0.4 nozzle.json'};{presets / 'process' / '0.20mm Standard @BBL X1C.json'}",
-                        "--load-filaments", f"{filament};{filament}", str(MESHES / "20mm_cube.obj")],
-                       stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=folder)
+        code = subprocess.run([str(program), "--datadir", str(folder / "data"), "--outputdir", str(folder), "--export-3mf", "base.3mf",
+                               "--load-settings", f"{presets / 'machine' / 'Bambu Lab P1S 0.4 nozzle.json'};{presets / 'process' / '0.20mm Standard @BBL X1C.json'}",
+                               "--load-filaments", f"{filament};{filament}", str(MESHES / "20mm_cube.obj")],
+                              stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=folder).returncode
+    if code or not (folder / "base.3mf").exists():
+        sys.exit(f"The base project could not be made, exit code {code & 0xFFFFFFFF:#x}:\n" + (folder / "base.txt").read_text(errors="replace")[-3000:])
     return folder / "base.3mf"
 
 
