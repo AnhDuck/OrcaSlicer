@@ -4110,9 +4110,12 @@ void GCodeProcessor::add_deposits(const std::vector<Deposit> &deposits)
 void GCodeProcessor::reserve_moves(double progress)
 {
     std::vector<GCodeProcessorResult::MoveVertex> &moves = m_result.moves;
+    if (progress <= 0. || progress >= 1.)
+        return;
     // Grown to the expected size once the capacity runs short, instead of being copied each time it grows by a half.
-    if (progress > 0. && progress < 1. && moves.capacity() - moves.size() < moves.size() / 10)
-        moves.reserve(std::min(size_t(1.1 * double(moves.size()) / progress), 8 * moves.size()));
+    const double expected = double(moves.size()) / progress;
+    if (double(moves.capacity()) < expected && moves.capacity() - moves.size() < moves.size() / 10)
+        moves.reserve(size_t(std::min(1.1 * expected, 8. * double(moves.size()))));
 }
 
 void GCodeProcessor::configure_exclusion_volume_path_check(const PrintConfig &config)

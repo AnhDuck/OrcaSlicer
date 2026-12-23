@@ -73,6 +73,8 @@
 #include <cstdint>
 #include <cstdarg>
 #include <cstdlib>
+#include <numeric>
+#include <deque>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
@@ -2805,6 +2807,18 @@ static void set_mass_locator(GCodeProcessor &processor, const Print &print)
         std::vector<IslandLocator>       islands;
         // Per instance, whether its widened box reaches another's, so that the box of an island proves nothing.
         std::vector<bool> crowded;
+        // Copies of the locators in use. They index the outlines they test, which takes much memory for a detailed layer.
+        std::deque<std::pair<size_t, IslandLocator>> in_use{};
+
+        const IslandLocator &locator(size_t layer)
+        {
+            for (const auto &[in_use_layer, islands_in_use] : in_use)
+                if (in_use_layer == layer)
+                    return islands_in_use;
+            if (in_use.size() == 4)
+                in_use.pop_front();
+            return in_use.emplace_back(layer, islands[layer]).second;
+        }
     };
     std::vector<Object>                           objects;
     std::vector<GCodeProcessorResult::ObjectMass> object_masses;
@@ -2916,22 +2930,23 @@ static void set_mass_locator(GCodeProcessor &processor, const Print &print)
         const double z = point.z() - z_tolerance;
         // Extrusions mostly follow each other on one island.
         if (last) {
-            const Object &o = objects[last->object];
+            Object &o = objects[last->object];
             if (!(o.print_zs[last->layer] < z) && (last->layer == 0 || o.print_zs[last->layer - 1] < z) &&
-                o.islands[last->layer].holds(last->island, local(last->object, last->instance), o.crowded[last->instance]))
+                o.locator(last->layer).holds(last->island, local(last->object, last->instance), o.crowded[last->instance]))
                 return location(*last);
         }
         // Outside the islands of instances crowding each other, the nearest outline.
         std::optional<Hit> nearest;
         double             distance = std::numeric_limits<double>::max();
         for (size_t object = 0; object < objects.size(); ++object) {
-            const Object &o = objects[object];
-            const auto    above = std::lower_bound(o.print_zs.begin(), o.print_zs.end(), z);
+            Object    &o     = objects[object];
+            const auto above = std::lower_bound(o.print_zs.begin(), o.print_zs.end(), z);
             if (above == o.print_zs.end())
                 continue;
             const size_t layer = size_t(above - o.print_zs.begin());
+            const IslandLocator &islands = o.locator(layer);
             for (size_t instance = 0; instance < o.object->instances().size(); ++instance) {
-                const auto [island, d] = o.islands[layer].find(local(object, instance), o.crowded[instance]);
+                const auto [island, d] = islands.find(local(object, instance), o.crowded[instance]);
                 if (island < 0)
                     continue;
                 const Hit hit{ object, instance, layer, size_t(island) };
@@ -5595,6 +5610,25 @@ static bool overhang_fan_enabled(const PrintConfig &config, bool cooling_markers
     return cooling_markers && any_enabled(config.enable_overhang_bridge_fan);
 }
 
+// The points of the paths that these layers print, for all copies of their objects.
+static size_t count_path_points(const std::vector<GCode::LayerToPrint> &layers)
+{
+    size_t points = 1;
+    for (const GCode::LayerToPrint &layer : layers) {
+        size_t     layer_points = 0;
+        const auto add          = [&layer_points](const ExtrusionPath &path) { layer_points += path.polyline.points.size(); };
+        if (layer.object_layer != nullptr)
+            for (const LayerRegion *region : layer.object_layer->regions()) {
+                for_each_extrusion_path(region->perimeters, add);
+                for_each_extrusion_path(region->fills, add);
+            }
+        if (layer.support_layer != nullptr)
+            for_each_extrusion_path(layer.support_layer->support_fills, add);
+        points += layer_points * (layer.original_object == nullptr ? 1 : layer.original_object->instances().size());
+    }
+    return points;
+}
+
 // Slows consecutive layers down side by side.
 static auto cooling_filter(CoolingBuffer &cooling_buffer)
 {
@@ -5615,16 +5649,32 @@ static auto cooling_filter(CoolingBuffer &cooling_buffer)
 
 // Writes each layer to the file, runs the G-code analyser on it and weighs what it extrudes, side by side for consecutive
 // layers.
-template<class OutputStream> static auto output_filter(OutputStream &output_stream, size_t layer_count)
+// `layer_points` tells how much of the G-code each layer makes.
+template<class OutputStream> static auto output_filter(OutputStream &output_stream, std::vector<size_t> layer_points)
 {
+    struct Progress
+    {
+        std::vector<size_t> layer_points;
+        double              total;
+        // The moves that objects printed before these layers made.
+        size_t              first_move;
+        size_t              layer{ 0 };
+        double              done{ 0. };
+    };
+    const double total    = std::accumulate(layer_points.begin(), layer_points.end(), 0.);
+    const auto   progress = std::make_shared<Progress>(Progress{ std::move(layer_points), total, output_stream.processor().result().moves.size() });
     return make_layer_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
                [&output_stream](std::string gcode) {
                    output_stream.write_to_file(gcode);
                    return gcode;
                }) &
            make_layer_filter<std::string, std::vector<GCodeProcessor::Deposit>>(slic3r_tbb_filtermode::serial_in_order,
-               [&processor = output_stream.processor(), layer_count, layers_done = std::make_shared<size_t>(0)](const std::string &gcode) {
-                   processor.reserve_moves(double((*layers_done)++) / double(layer_count));
+               [&processor = output_stream.processor(), progress](const std::string &gcode) {
+                   const double moves = double(processor.result().moves.size()), first = double(progress->first_move);
+                   if (progress->done > 0. && moves > first)
+                       processor.reserve_moves(moves / (first + (moves - first) * progress->total / progress->done));
+                   if (progress->layer < progress->layer_points.size())
+                       progress->done += double(progress->layer_points[progress->layer++]);
                    return processor.process_buffer_deferring_deposits(gcode);
                }) &
            tbb::make_filter<std::vector<std::vector<GCodeProcessor::Deposit>>, void>(slic3r_tbb_filtermode::serial_in_order,
@@ -5714,7 +5764,9 @@ void GCode::process_layers(
             }
         );
     
-    const auto output = output_filter(output_stream, layers_to_print.size() + (m_pressure_equalizer ? 1 : 0));
+    std::vector<size_t> layer_points(layers_to_print.size());
+    tbb::parallel_for(size_t(0), layer_points.size(), [&](size_t i) { layer_points[i] = count_path_points(layers_to_print[i].second); });
+    const auto output = output_filter(output_stream, std::move(layer_points));
 
     const auto fan_mover = make_layer_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
             [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
@@ -5824,7 +5876,9 @@ void GCode::process_layers(
         }
     );
     
-    const auto output = output_filter(output_stream, layers_to_print.size() + (m_pressure_equalizer ? 1 : 0));
+    std::vector<size_t> layer_points(layers_to_print.size());
+    tbb::parallel_for(size_t(0), layer_points.size(), [&](size_t i) { layer_points[i] = count_path_points({ layers_to_print[i] }); });
+    const auto output = output_filter(output_stream, std::move(layer_points));
 
     const auto fan_mover = make_layer_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
         [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {

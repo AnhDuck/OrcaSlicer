@@ -35,6 +35,9 @@ void *allocate(std::size_t size, std::align_val_t alignment)
     return allocate_or_throw([size, alignment] { return scalable_aligned_malloc(size, std::size_t(alignment)); });
 }
 
+// Large blocks go back to the system when they are freed. By default the allocator keeps up to several hundred MB of them.
+const int large_blocks_not_kept = scalable_allocation_mode(TBBMALLOC_SET_SOFT_HEAP_LIMIT, 1);
+
 void release(void *ptr) noexcept { __TBB_malloc_safer_free(ptr, std::free); }
 void release_aligned(void *ptr) noexcept { __TBB_malloc_safer_free(ptr, _aligned_free); }
 
