@@ -460,14 +460,14 @@ std::string CoolingBuffer::finish_layer(SlowedLayer &layer)
 
 // The kind of a line that sets a limit the time estimate follows, such as "M204 P T" or "SET_VELOCITY_LIMIT ACCEL",
 // from its command and parameter names; empty for any other line.
-static std::string motion_setting_kind(const std::string &line)
+static std::string motion_setting_kind(std::string_view line)
 {
     const size_t start = line.empty() || (line.front() != ' ' && line.front() != '\t') ? 0 : line.find_first_not_of(" \t");
     if (start >= line.size() || (line[start] != 'M' && line[start] != 'S'))
         return {};
     static constexpr std::array<std::string_view, 7> commands{ "M201", "M203", "M204", "M205", "M221", "M566", "SET_VELOCITY_LIMIT" };
     const size_t           end     = std::min(line.find(';'), line.size());
-    const std::string_view command = std::string_view(line).substr(start, std::min(line.find_first_of(" \t", start), end) - start);
+    const std::string_view command = line.substr(start, std::min(line.find_first_of(" \t", start), end) - start);
     if (std::find(commands.begin(), commands.end(), command) == commands.end())
         return {};
     std::vector<std::string_view> names;
@@ -477,7 +477,7 @@ static std::string motion_setting_kind(const std::string &line)
             break;
         const size_t word_end = std::min(line.find_first_of(" \t", word), end);
         const size_t equals   = line.find('=', word);
-        names.emplace_back(std::string_view(line).substr(word, equals < word_end ? equals - word : 1));
+        names.emplace_back(line.substr(word, equals < word_end ? equals - word : 1));
         word = word_end;
     }
     std::sort(names.begin(), names.end());
@@ -487,10 +487,10 @@ static std::string motion_setting_kind(const std::string &line)
     return kind;
 }
 
-void CoolingBuffer::remember_motion_setting(const std::string &line)
+void CoolingBuffer::remember_motion_setting(std::string_view line)
 {
     if (std::string kind = motion_setting_kind(line); ! kind.empty())
-        m_motion_settings[std::move(kind)] = { m_motion_settings_count ++, line };
+        m_motion_settings[std::move(kind)] = { m_motion_settings_count ++, std::string(line) };
 }
 
 void CoolingBuffer::remember_motion_settings(const std::string &gcode)
@@ -498,7 +498,7 @@ void CoolingBuffer::remember_motion_settings(const std::string &gcode)
     for (size_t begin = 0; begin < gcode.size();) {
         const size_t end      = std::min(gcode.find('\n', begin), gcode.size());
         const size_t line_end = end > begin && gcode[end - 1] == '\r' ? end - 1 : end;
-        this->remember_motion_setting(gcode.substr(begin, line_end - begin));
+        this->remember_motion_setting(std::string_view(gcode).substr(begin, line_end - begin));
         begin = end + 1;
     }
 }
@@ -541,6 +541,7 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(SlowedLayer
     PerExtruderAdjustments *adjustment  = &per_extruder_adjustments[map_extruder_to_per_extruder_adjustment[current_extruder]];
     const char       *line_start = gcode.c_str();
     const char       *line_end   = line_start;
+    const char *const gcode_end  = line_start + strlen(line_start);
     // Index of an existing CoolingLine of the current adjustment, which holds the feedrate setting command
     // for a sequence of extrusion moves.
     size_t            active_speed_modifier = size_t(-1);
@@ -552,26 +553,29 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(SlowedLayer
     bool        changed_filament  = false;
     std::string layer_start_setup = this->timer_setup(current_extruder, current_pos);
 
-    for (; *line_start != 0; line_start = line_end)
+    const auto starts_with = [](std::string_view text, std::string_view prefix) { return text.substr(0, prefix.size()) == prefix; };
+    for (; line_start != gcode_end; line_start = line_end)
     {
-        while (*line_end != '\n' && *line_end != 0)
-            ++ line_end;
+        line_end = static_cast<const char *>(memchr(line_start, '\n', gcode_end - line_start));
+        if (line_end == nullptr)
+            line_end = gcode_end;
         // sline will not contain the trailing '\n'.
-        std::string sline(line_start, line_end);
+        const std::string_view sline(line_start, line_end - line_start);
+        const char *const      sline_end = line_end;
         // CoolingLine will contain the trailing '\n'.
         if (*line_end == '\n')
             ++ line_end;
         CoolingLine line(0, line_start - gcode.c_str(), line_end - gcode.c_str());
         this->remember_motion_setting(sline);
-        if (boost::starts_with(sline, "G0 "))
+        if (starts_with(sline, "G0 "))
             line.type = CoolingLine::TYPE_G0;
-        else if (boost::starts_with(sline, "G1 "))
+        else if (starts_with(sline, "G1 "))
             line.type = CoolingLine::TYPE_G1;
-        else if (boost::starts_with(sline, "G92 "))
+        else if (starts_with(sline, "G92 "))
             line.type = CoolingLine::TYPE_G92;
-        else if (boost::starts_with(sline, "G2 "))
+        else if (starts_with(sline, "G2 "))
             line.type = CoolingLine::TYPE_G2;
-        else if (boost::starts_with(sline, "G3 "))
+        else if (starts_with(sline, "G3 "))
             line.type = CoolingLine::TYPE_G3;
         if (line.type) {
             // G0, G1 or G92
@@ -579,12 +583,14 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(SlowedLayer
             if (m_config.use_relative_e_distances.value)
                 // Reset extruder accumulator before the copy, so a line without an E word does not repeat the last one.
                 current_pos[3] = 0.f;
-            std::vector<float> new_pos(current_pos);
+            std::array<float, 7> new_pos;
+            assert(current_pos.size() == new_pos.size());
+            std::copy_n(current_pos.begin(), new_pos.size(), new_pos.begin());
             const char *c = sline.data() + 3;
             for (;;) {
                 // Skip whitespaces.
-                for (; *c == ' ' || *c == '\t'; ++ c);
-                if (*c == 0 || *c == ';')
+                for (; c != sline_end && (*c == ' ' || *c == '\t'); ++ c);
+                if (c == sline_end || *c == ';')
                     break;
 
                 //BBS: Parse the axis.
@@ -593,7 +599,7 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(SlowedLayer
                               (*c == 'I') ? 5 : (*c == 'J') ? 6 : size_t(-1);
                 if (axis != size_t(-1)) {
                     ++ c;
-                    new_pos[axis] = float(atof_decimal_point(std::string_view(c, sline.data() + sline.size() - c)));
+                    new_pos[axis] = float(atof_decimal_point(std::string_view(c, sline_end - c)));
                     if (axis == 4) {
                         // Convert mm/min to mm/sec.
                         new_pos[4] /= 60.f;
@@ -606,16 +612,19 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(SlowedLayer
                     }
                 }
                 // Skip this word.
-                for (; *c != ' ' && *c != '\t' && *c != 0; ++ c);
+                for (; c != sline_end && *c != ' ' && *c != '\t'; ++ c);
             }
-            bool external_perimeter = boost::contains(sline, ";_EXTERNAL_PERIMETER");
-            bool wipe               = boost::contains(sline, ";_WIPE");
+            // The tags follow the moves as comments.
+            const std::string_view tags = sline.substr(std::min(sline.find(';'), sline.size()));
+            const bool external_perimeter = tags.find(";_EXTERNAL_PERIMETER") != std::string_view::npos;
+            const bool wipe               = tags.find(";_WIPE") != std::string_view::npos;
+            const bool sets_speed         = tags.find(";_EXTRUDE_SET_SPEED") != std::string_view::npos;
             if (external_perimeter)
                 line.type |= CoolingLine::TYPE_EXTERNAL_PERIMETER;
             if (wipe)
                 line.type |= CoolingLine::TYPE_WIPE;
 
-            if (! layer_had_extrusion && boost::contains(sline, ";_EXTRUDE_SET_SPEED")) {
+            if (! layer_had_extrusion && sets_speed) {
                 layer_had_extrusion = true;
                 if (changed_filament) {
                     layer.timed_from  = line.line_start;
@@ -636,7 +645,7 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(SlowedLayer
             
             // ORCA: Dont slowdown external perimeters for layer time works by not marking the external perimeter as adjustable, 
             // hence the slowdown algorithm ignores it.
-            if (boost::contains(sline, ";_EXTRUDE_SET_SPEED") && ! wipe && adjust_external) {
+            if (sets_speed && ! wipe && adjust_external) {
                 line.type |= CoolingLine::TYPE_ADJUSTABLE;
                 active_speed_modifier = adjustment->lines.size();
             }
@@ -692,11 +701,11 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(SlowedLayer
                     line.type = 0;
                 }
             }
-            current_pos = std::move(new_pos);
-        } else if (boost::starts_with(sline, ";_EXTRUDE_END")) {
+            std::copy(new_pos.begin(), new_pos.end(), current_pos.begin());
+        } else if (starts_with(sline, ";_EXTRUDE_END")) {
             line.type = CoolingLine::TYPE_EXTRUDE_END;
             active_speed_modifier = size_t(-1);
-        } else if (boost::starts_with(sline, m_toolchange_prefix)) {
+        } else if (starts_with(sline, m_toolchange_prefix)) {
             unsigned int new_extruder = 0;
             auto ret = std::from_chars(sline.data() + m_toolchange_prefix.size(), sline.data() + sline.size(), new_extruder);
             if (std::errc::invalid_argument != ret.ec) {
@@ -716,35 +725,35 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(SlowedLayer
                         BOOST_LOG_TRIVIAL(error) << "CoolingBuffer encountered an invalid toolchange, maybe from a custom gcode: " << sline;
                 }
             }
-        } else if (boost::starts_with(sline, ";_OVERHANG_FAN_START")) {
+        } else if (starts_with(sline, ";_OVERHANG_FAN_START")) {
             line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
-        } else if (boost::starts_with(sline, ";_OVERHANG_FAN_END")) {
+        } else if (starts_with(sline, ";_OVERHANG_FAN_END")) {
             line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
-        } else if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_START")) { // ORCA: Add support for separate internal bridge fan speed control
+        } else if (starts_with(sline, ";_INTERNAL_BRIDGE_FAN_START")) { // ORCA: Add support for separate internal bridge fan speed control
             line.type = CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START;
-        } else if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_END")) { // ORCA: Add support for separate internal bridge fan speed control
+        } else if (starts_with(sline, ";_INTERNAL_BRIDGE_FAN_END")) { // ORCA: Add support for separate internal bridge fan speed control
             line.type = CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_END;
-        } else if (boost::starts_with(sline, ";_SUPP_INTERFACE_FAN_START")) {
+        } else if (starts_with(sline, ";_SUPP_INTERFACE_FAN_START")) {
             line.type = CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_START;
-        } else if (boost::starts_with(sline, ";_SUPP_INTERFACE_FAN_END")) {
+        } else if (starts_with(sline, ";_SUPP_INTERFACE_FAN_END")) {
             line.type = CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_END;
-        } else if (boost::starts_with(sline, ";_IRONING_FAN_START")) { // ORCA: Add support for ironing fan speed control
+        } else if (starts_with(sline, ";_IRONING_FAN_START")) { // ORCA: Add support for ironing fan speed control
             line.type = CoolingLine::TYPE_IRONING_FAN_START;
-        } else if (boost::starts_with(sline, ";_IRONING_FAN_END")) { // ORCA: Add support for ironing fan speed control
+        } else if (starts_with(sline, ";_IRONING_FAN_END")) { // ORCA: Add support for ironing fan speed control
             line.type = CoolingLine::TYPE_IRONING_FAN_END;
-        } else if (boost::starts_with(sline, ";_BELT_BAND_START")) {
+        } else if (starts_with(sline, ";_BELT_BAND_START")) {
             line.type = CoolingLine::TYPE_BELT_BAND_START;
-        } else if (boost::starts_with(sline, ";_BELT_BAND_END")) {
+        } else if (starts_with(sline, ";_BELT_BAND_END")) {
             line.type = CoolingLine::TYPE_BELT_BAND_END;
-        } else if (boost::starts_with(sline, "G4 ")) {
+        } else if (starts_with(sline, "G4 ")) {
             // Parse the wait time.
             line.type = CoolingLine::TYPE_G4;
             size_t pos_S = sline.find('S', 3);
             size_t pos_P = sline.find('P', 3);
             line.time = line.time_max = float(
-                (pos_S > 0) ? atof_decimal_point(sline.c_str() + pos_S + 1) :
-                (pos_P > 0) ? atof_decimal_point(sline.c_str() + pos_P + 1) * 0.001 : 0.);
-        } else if (boost::starts_with(sline, ";_FORCE_RESUME_FAN_SPEED")) {
+                (pos_S > 0) ? atof_decimal_point(sline.substr(pos_S + 1)) :
+                (pos_P > 0) ? atof_decimal_point(sline.substr(pos_P + 1)) * 0.001 : 0.);
+        } else if (starts_with(sline, ";_FORCE_RESUME_FAN_SPEED")) {
             line.type = CoolingLine::TYPE_FORCE_RESUME_FAN;
         }
 

@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <tbb/concurrent_queue.h>
 #include <cfloat>
 #include <utility>
@@ -57,7 +58,7 @@ private:
     float       slow_down_layer(const SlowedLayer &layer, std::vector<PerExtruderAdjustments> &per_extruder_adjustments) const;
     // ORCA: The time of the layer's timed part, with acceleration, as the preview estimates it.
     float       estimate_layer_time(const SlowedLayer &layer, const std::vector<PerExtruderAdjustments> &per_extruder_adjustments) const;
-    void        remember_motion_setting(const std::string &line);
+    void        remember_motion_setting(std::string_view line);
     // ORCA: The G-code that puts the layer timer in the machine state with this extruder at this position.
     std::string timer_setup(unsigned int extruder, const std::vector<float> &position) const;
     // Apply slow down over G-code lines stored in per_extruder_adjustments, enable fan if needed.
