@@ -960,6 +960,77 @@ bool PresetBundle::resolve_preset_config_type(DynamicPrintConfig &config, Preset
     return true;
 }
 
+bool PresetBundle::resolve_from_vendor_cache(DynamicPrintConfig &config, const boost::filesystem::path &root_dir, const std::string &vendor_id,
+                                             Preset::Type type, const std::string &name)
+{
+    if (validation_mode)
+        return false;
+    auto cache_path = [&root_dir](const std::string &id) { return (root_dir / (id + ".opc")).string(); };
+    auto read_cache = [&cache_path](const std::string &id) {
+        auto data = std::make_unique<VendorCacheData>();
+        return VendorCacheFile::load(cache_path(id), id, Semver::inf(), *data) && data->parse_errors == 0 ? std::move(data) : nullptr;
+    };
+    auto entries_of = [type](VendorCacheData &data) -> std::vector<CachedPreset> & {
+        return type == Preset::TYPE_PRINTER ? data.machine_entries : type == Preset::TYPE_PRINT ? data.process_entries : data.filament_entries;
+    };
+    // The entries of the given names and of all they are made of. The names of the latter are added.
+    auto with_sources = [&entries_of](VendorCacheData &data, std::set<std::string> &names) {
+        std::vector<const CachedPreset *> found;
+        // An entry comes after those it is made of.
+        const std::vector<CachedPreset> &entries = entries_of(data);
+        for (auto entry = entries.rbegin(); entry != entries.rend(); ++ entry)
+            if (names.count(entry->name) != 0) {
+                found.emplace_back(&*entry);
+                names.insert(entry->includes.begin(), entry->includes.end());
+                if (! entry->inherits.empty())
+                    names.insert(entry->inherits);
+            }
+        VendorCacheData out;
+        out.vendors = data.vendors;
+        for (auto entry = found.rbegin(); entry != found.rend(); ++ entry)
+            entries_of(out).emplace_back(**entry);
+        return out;
+    };
+
+    // Only filaments build on the filament library.
+    const std::string library_id  = ORCA_FILAMENT_LIBRARY;
+    const bool        use_library = type == Preset::TYPE_FILAMENT && vendor_id != library_id;
+    if (use_library && ! fs::is_regular_file(cache_path(library_id)))
+        return false;
+    std::vector<std::string> to_read;
+    for (const std::string &id : { vendor_id, use_library ? library_id : vendor_id })
+        if (m_source_vendor_caches.try_emplace(cache_path(id)).second)
+            to_read.emplace_back(id);
+    tbb::parallel_for(size_t(0), to_read.size(), [&](size_t i) { m_source_vendor_caches.find(cache_path(to_read[i]))->second = read_cache(to_read[i]); });
+
+    std::set<std::string> names { name };
+    auto install = [&](PresetBundle &bundle, const std::string &id, const PresetBundle *base) {
+        const std::unique_ptr<VendorCacheData> &data = m_source_vendor_caches.at(cache_path(id));
+        bundle.m_preserve_vendor_source_paths = true;
+        return data && bundle.install_vendor_cache(cache_path(id), id, with_sources(*data, names), base) && bundle.error_count() == 0;
+    };
+    // The names are complete once the vendor's own are gathered.
+    PresetBundle library;
+    if (use_library) {
+        const std::unique_ptr<VendorCacheData> &data = m_source_vendor_caches.at(cache_path(vendor_id));
+        if (! data)
+            return false;
+        with_sources(*data, names);
+        if (! install(library, library_id, nullptr))
+            return false;
+    }
+    PresetBundle vendor;
+    names = { name };
+    if (! install(vendor, vendor_id, use_library ? &library : nullptr))
+        return false;
+    const PresetCollection &collection = type == Preset::TYPE_PRINTER ? vendor.printers : type == Preset::TYPE_PRINT ? vendor.prints : vendor.filaments;
+    const Preset           *preset     = collection.find_preset(name, false);
+    if (preset == nullptr)
+        return false;
+    config = preset->config;
+    return true;
+}
+
 bool PresetBundle::resolve_system_preset(DynamicPrintConfig &config, Preset::Type type, const std::string &name,
                                          ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error)
 {
@@ -978,6 +1049,10 @@ bool PresetBundle::resolve_system_preset(DynamicPrintConfig &config, Preset::Typ
     const bool cache_only = !fs::is_regular_file(root_dir / (vendor_id + ".json"));
 
     try {
+        if (cache_only && resolve_from_vendor_cache(config, root_dir, vendor_id, type, name)) {
+            error.clear();
+            return true;
+        }
         const PresetBundle *vendor = load_source_vendor(root_dir, vendor_id, compatibility_rule, error, cache_only);
         if (vendor == nullptr)
             return false;
