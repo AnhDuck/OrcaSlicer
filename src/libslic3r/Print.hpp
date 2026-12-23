@@ -956,6 +956,8 @@ struct WipeTowerData
         wipe_tower_mesh_data  = std::nullopt;
     }
     void construct_mesh(float width, float depth, float height, float brim_width, bool is_rib_wipe_tower, float rib_width, float rib_length, bool fillet_wall, float cone_angle = 0.f);
+    // Including the contents of the tool ordering that each of them refers to.
+    void swap(WipeTowerData &other);
 
 private:
 	// Only allow the WipeTowerData to be instantiated internally by Print, 
@@ -1434,9 +1436,12 @@ public:
     // apply() drops these steps after any change, as a step that is calculated again after others did not always give what a fresh slice does.
     void process_objects_ahead();
     // Then the steps of the whole plate, with export_gcode at the end. They write the filament grouping back into the configuration, and the
-    // window shows the prime tower as soon as it is calculated. So plates with a tower are left out, and hide_plate_ahead() has to
-    // follow in the thread that calls apply(): it puts all of this aside until take_ahead().
+    // window shows the prime tower as soon as it is calculated. So hide_plate_ahead() has to follow in the thread that calls apply(), and
+    // before that thread reads the tower: it puts all of this aside until take_ahead().
     void process_plate_ahead(const std::function<void()> &export_gcode);
+    // Before process_objects_ahead(), in the thread that calls apply(), which reads the configuration at any time: continues what
+    // hide_plate_ahead() has put aside.
+    void resume_plate_ahead();
     void hide_plate_ahead();
     // Makes what was calculated ahead part of the slice that the user asks for. To be called before process(), in the thread that
     // calls apply(), as apply() may read all of this while process() runs.
@@ -1603,6 +1608,13 @@ private:
         std::shared_ptr<MultiNozzleUtils::LayeredNozzleGroupResult> layered_nozzles;
         bool               has_auto_filament_map;
     };
+    // What psWipeTower calculates.
+    struct Tower
+    {
+        ToolOrdering  tool_ordering;
+        WipeTowerData data{tool_ordering};
+        FakeWipeTower fake;
+    };
     // What the G-code depends on and apply() does not compare.
     using PlateIdentity = std::tuple<int, Vec3d, std::string, Machine, bool, bool>;
     struct PlateAhead
@@ -1614,6 +1626,8 @@ private:
         std::bitset<psCount> steps;
         bool                 hidden { false };
         std::vector<PrintStateBase::Warning> warnings[psCount];
+        // Like the configuration, if psWipeTower is one of the steps.
+        std::unique_ptr<Tower> tower;
     };
     std::unique_ptr<PlateAhead> m_plate_ahead;
     // take_ahead() has found everything done but the export, which take_gcode_ahead() finishes. Cleared by apply() if anything changes.
@@ -1622,8 +1636,10 @@ private:
     PlateIdentity m_taken_plate;
     PlateIdentity plate_identity() const
         { return { m_plate_index, m_origin, m_plate_name, m_machine, m_no_check, m_calib_params.mode == CalibMode::Calib_None }; }
+    std::bitset<psCount> unfinished_steps();
     void swap_config(SlicedConfig &other);
-    // Makes the configuration of the slice and the steps that it finished, except the export, those of the print.
+    void swap_tower(Tower &other);
+    // Makes the configuration and the tower of the slice and the steps that it finished, except the export, those of the print.
     void show_plate_ahead(PlateAhead &plate, const std::bitset<psCount> &finished);
     // To the step that is running.
     void add_current_warnings(const std::vector<PrintStateBase::Warning> &warnings);
@@ -1731,7 +1747,7 @@ private:
     int     m_modified_count {0};
     //BBS
     ConflictResultOpt m_conflict_result;
-    FakeWipeTower     m_fake_wipe_tower;
+    FakeWipeTower     m_fake_wipe_tower {};
     bool              m_has_auto_filament_map_result{false};
     
     std::vector<std::set<int>> m_geometric_unprintable_filaments;

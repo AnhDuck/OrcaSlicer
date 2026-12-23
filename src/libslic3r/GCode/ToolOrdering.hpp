@@ -424,7 +424,7 @@ private:
     // Map: extruder_id -> print_z (z coordinate) of the last layer it is used on
     std::map<unsigned int, coordf_t> m_last_layer_per_extruder;
     const PrintObject*         m_print_object_ptr = nullptr;
-    Print*                     m_print;
+    Print*                     m_print = nullptr;
     bool                       m_sorted = false;
 
     FilamentChangeStats        m_stats_by_single_extruder;
@@ -438,7 +438,7 @@ private:
     MultiNozzleUtils::NozzleStatusRecorder     m_initial_nozzle_status;
     MultiNozzleUtils::NozzleStatusRecorder     m_nozzle_status;
 
-    int                        most_used_extruder;
+    int                        most_used_extruder = 0;
 };
 
 // Parse the user defined cyclic toolchange sequence ("3,2 , 1 , 4") into 0-based filament indices.

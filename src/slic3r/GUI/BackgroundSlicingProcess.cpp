@@ -666,6 +666,7 @@ bool BackgroundSlicingProcess::start_ahead()
     m_low_priority  = std::make_unique<LowPriority>(*arena);
     m_ahead_gcode.reset();
     m_ahead_gcode.reset(new AheadGCode{m_fff_print, m_current_plate->get_tmp_gcode_path() + ".ahead"});
+    m_ahead_print->resume_plate_ahead();
     m_ahead = create_thread([this, arena, print = m_fff_print, gcode = m_ahead_gcode.get()] {
         set_current_thread_name("slicing_ahead");
         try {
@@ -953,6 +954,7 @@ StringObjectException BackgroundSlicingProcess::validate(std::vector<StringObjec
 {
     assert(m_print != nullptr);
     assert(m_print == m_fff_print);
+    this->stop_ahead();
 
     m_fff_print->set_machine(Machine::from_bambu_flag(GUI::wxGetApp().preset_bundle->is_bbl_vendor()));
     return m_print->validate(warnings, collison_polygons, height_polygons);

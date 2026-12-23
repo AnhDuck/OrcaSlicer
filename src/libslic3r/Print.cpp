@@ -3666,26 +3666,39 @@ static bool reads_clock(const DynamicPrintConfig &config, const Model &model)
     return std::any_of(info.gcodes.begin(), info.gcodes.end(), [](const CustomGCode::Item &item) { return reads_clock(item.extra); });
 }
 
-void Print::process_plate_ahead(const std::function<void()> &export_gcode)
+std::bitset<psCount> Print::unfinished_steps()
 {
-    if (m_objects.empty() || m_pipeline_plugin_active || this->has_wipe_tower() || m_config.belt_printer.value || m_config.nozzle_diameter.size() != 1 ||
-        m_config.print_sequence != PrintSequence::ByLayer || m_calib_params.mode != CalibMode::Calib_None)
-        return;
     std::bitset<psCount> unfinished;
     for (int step = 0; step < int(psCount); ++ step)
         unfinished.set(step, !this->is_step_done(PrintStep(step)));
-    if (m_plate_ahead) {
-        const std::bitset<psCount> finished = m_plate_ahead->steps;
-        m_plate_ahead->plate  = this->plate_identity();
-        m_plate_ahead->steps  = unfinished;
-        m_plate_ahead->hidden = false;
-        // This may be canceled. hide_plate_ahead() then finds everything it has to put back.
-        this->show_plate_ahead(*m_plate_ahead, finished);
-    } else
+    return unfinished;
+}
+
+void Print::resume_plate_ahead()
+{
+    if (!m_plate_ahead)
+        return;
+    const std::bitset<psCount> finished = m_plate_ahead->steps;
+    m_plate_ahead->plate  = this->plate_identity();
+    m_plate_ahead->steps  = this->unfinished_steps();
+    m_plate_ahead->hidden = false;
+    this->show_plate_ahead(*m_plate_ahead, finished);
+}
+
+void Print::process_plate_ahead(const std::function<void()> &export_gcode)
+{
+    if (m_objects.empty() || m_pipeline_plugin_active || m_config.belt_printer.value || m_config.nozzle_diameter.size() != 1 ||
+        m_config.print_sequence != PrintSequence::ByLayer || m_calib_params.mode != CalibMode::Calib_None)
+        return;
+    if (!m_plate_ahead) {
+        const std::bitset<psCount> unfinished = this->unfinished_steps();
         m_plate_ahead = std::make_unique<PlateAhead>(PlateAhead{
             {m_config, m_full_print_config, m_ori_full_print_config, m_placeholder_parser, m_nozzle_group_result, m_layered_nozzle_group_result,
              m_has_auto_filament_map_result},
-            this->plate_identity(), unfinished, false, {}});
+            this->plate_identity(), unfinished, false, {}, std::make_unique<Tower>()});
+        if (unfinished.test(psWipeTower))
+            this->swap_tower(*m_plate_ahead->tower);
+    }
     m_ahead = Ahead::Plate;
     ScopeGuard guard([this]() { m_ahead = Ahead::No; });
     this->process();
@@ -3737,6 +3750,30 @@ void Print::swap_config(SlicedConfig &other)
     this->update_filament_self_index_cache();
 }
 
+void Print::swap_tower(Tower &other)
+{
+    m_wipe_tower_data.swap(other.data);
+    std::swap(m_fake_wipe_tower, other.fake);
+}
+
+void WipeTowerData::swap(WipeTowerData &other)
+{
+    std::swap(tool_ordering, other.tool_ordering);
+    std::swap(priming, other.priming);
+    std::swap(tool_changes, other.tool_changes);
+    std::swap(final_purge, other.final_purge);
+    std::swap(used_filament, other.used_filament);
+    std::swap(number_of_toolchanges, other.number_of_toolchanges);
+    std::swap(depth, other.depth);
+    std::swap(width, other.width);
+    std::swap(z_and_depth_pairs, other.z_and_depth_pairs);
+    std::swap(brim_width, other.brim_width);
+    std::swap(height, other.height);
+    std::swap(bbx, other.bbx);
+    std::swap(rib_offset, other.rib_offset);
+    std::swap(wipe_tower_mesh_data, other.wipe_tower_mesh_data);
+}
+
 void Print::hide_plate_ahead()
 {
     // Steps that change the walls and the infill in place, or add to them, would do so twice if they were continued after a stop.
@@ -3758,6 +3795,18 @@ void Print::hide_plate_ahead()
     m_plate_ahead->hidden = true;
     // The filament grouping is written by psWipeTower, which other steps can only follow.
     const bool grouped = this->is_step_done(psWipeTower);
+    if (!grouped) {
+        // _make_wipe_tower() adds layers without an ID to this object, which the next tool ordering would take for those of the supports.
+        PrintObject &object = *m_objects.front();
+        const auto  &layers = object.support_layers();
+        if (std::any_of(layers.begin(), layers.end(), [](const SupportLayer *layer) { return layer->id() == size_t(-1); })) {
+            std::scoped_lock<std::mutex> lock(this->state_mutex());
+            object.invalidate_step(posSupportMaterial);
+            object.update_slicing_parameters();
+        }
+    }
+    if (m_plate_ahead->steps.test(psWipeTower))
+        this->swap_tower(*m_plate_ahead->tower);
     for (int step = 0; step < int(psCount); ++ step)
         if (m_plate_ahead->steps.test(step)) {
             const PrintStateBase::StateWithWarnings state = this->step_state_with_warnings(PrintStep(step));
@@ -3773,6 +3822,8 @@ void Print::hide_plate_ahead()
 void Print::show_plate_ahead(PlateAhead &plate, const std::bitset<psCount> &finished)
 {
     this->swap_config(plate.config);
+    if (finished.test(psWipeTower))
+        this->swap_tower(*plate.tower);
     for (int step = 0; step < int(psCount); ++ step)
         if (step != psGCodeExport && finished.test(step) && this->set_started(PrintStep(step))) {
             this->add_current_warnings(plate.warnings[step]);
@@ -5910,6 +5961,9 @@ void Print::_make_wipe_tower()
             }
             lt.has_support = true;
             double height = lt.print_z - (i == 0 ? 0. : m_wipe_tower_data.tool_ordering.layer_tools()[i-1].print_z);
+            // The supports are to be calculated again after a change, as without this slice they would not have these layers.
+            if (m_ahead == Ahead::Plate)
+                m_objects.front()->m_ahead_steps.set(posSupportMaterial);
             //FIXME the support layer ID is set to -1, as Vojtech hopes it is not being used anyway.
             it_layer = m_objects.front()->insert_support_layer(it_layer, -1, 0, height, lt.print_z, lt.print_z - 0.5 * height);
             ++ it_layer;

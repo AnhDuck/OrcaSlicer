@@ -14,6 +14,7 @@
 #include "libslic3r/IMEXZones.hpp"
 //BBS: add convex hull logic for toolpath check
 
+#include "BackgroundSlicingProcess.hpp"
 #include "GUI_App.hpp"
 #include "GUI_Colors.hpp"
 #include "Shortcuts.hpp"
@@ -3740,6 +3741,8 @@ void GCodeViewer::render_translucent_toolpaths(int canvas_width, int canvas_heig
 // opaque colour, so it never appears among the translucent shells, and stays out of their bounding box.
 void GCodeViewer::update_shell_wipe_tower(const Print& print, bool initialized)
 {
+    if (solid_model_enabled())
+        BackgroundSlicingProcess::stop_any_ahead();
     const bool with_wipe_tower = solid_model_enabled() && print.is_step_done(psWipeTower) && print.wipe_tower_data().wipe_tower_mesh_data;
     if (with_wipe_tower == m_shells.with_wipe_tower)
         return;
