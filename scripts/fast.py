@@ -25,7 +25,6 @@ The projects, builds and compiler are kept outside the repository, in FAST_WORK 
 """
 import argparse
 import ctypes
-import hashlib
 import json
 import os
 import re
@@ -249,6 +248,7 @@ def sweep(label, names):
     known_file = OUT / f"sweep-official{TREE}.json"
     known = json.loads(known_file.read_text()) if known_file.exists() else {}
     build = official_build()
+    build += " with the parts apart"
     if known.get("build") != build:
         known = {"build": build}
     todo = [p for p in fast_sweep.projects(BENCH / "corpus" / "ota-plain.3mf", OUT / "sweep" / "projects") if not names or p[0] in names]

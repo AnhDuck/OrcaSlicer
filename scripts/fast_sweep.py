@@ -267,6 +267,11 @@ def slice_plate(program, project, folder):
     return code, hashlib.sha256(lines.sub(b"", gcode.read_bytes())).hexdigest()[:16] if gcode.exists() else None
 
 
+def crashed(code):
+    """The program itself ends with small numbers, or with -1 and the like. These are the codes of Windows."""
+    return 0xC0000000 <= code & 0xFFFFFFFF < 0xD0000000
+
+
 def refusal(log):
     """The program's last messages above the level of information, without the times, threads and addresses that differ in every run."""
     lines = [re.sub(r"^\[[^\]]*\]\s*\[0x[0-9a-f]+\]\s*", "", x.strip()) for x in log]
@@ -276,20 +281,24 @@ def refusal(log):
 
 def compare(official, ours, label, todo, folder, workers, known, keep=False):
     """Slices every project with both programs, and returns those that differ. Speed does not matter here, so a few slice at once.
-    known: the official results by the contents of the project, which are added to."""
+    known: the official results by the contents of the project, which are added to.
+    With adaptive pressure advance the official program puts some M900 at random places, as two of its threads share a number.
+    So where it does not repeat itself, the G-code without these lines is compared, unless that is random as well."""
     moves = {}
 
     def outcome(program, name, path, kind):
         place = folder / kind / name
         code, digest = slice_plate(program, path, place)
         gcode = place / "plate_1.gcode"
+        text = gcode.read_bytes() if gcode.exists() else b""
         if kind == label:
-            moves[name] = hashlib.sha256(re.sub(rb"(?m)^;.*$", b"", gcode.read_bytes())).digest() if gcode.exists() else None
+            moves[name] = hashlib.sha256(re.sub(rb"(?m)^;.*$", b"", text)).digest() if text else None
+        rest = hashlib.sha256(re.sub(rb"(?m)^(;|M900 ).*\n", b"", text)).hexdigest()[:16]
         # A refused project must be refused for the same reason.
         reason = "" if code == 0 else refusal((place / "log.txt").read_text(errors="replace").splitlines())
         if not keep:
             shutil.rmtree(place, ignore_errors=True)
-        return [code, digest, reason]
+        return [code, digest, reason, rest]
 
     def one(project):
         name, changes, path = project
@@ -298,22 +307,26 @@ def compare(official, ours, label, todo, folder, workers, known, keep=False):
             known[key] = outcome(official, name, path, "official")
         got = outcome(ours, name, path, label)
         # Fuzzy skin draws new random numbers each time. Only the release itself can tell that a project is of that kind.
-        repeats = known[key] == got
-        if not repeats:
+        broken = crashed(got[0]) or (got[0] == 0 and got[1] is None)
+        verdict = "different" if broken else "same" if known[key] == got else ""
+        if not verdict:
             fresh = [outcome(official, name, path, "official") for _ in range(3)]
-            repeats = fresh[0] == fresh[1] == fresh[2]
-            if repeats:
-                known[key] = fresh[0]
-        return name, changes, known[key], got, repeats
+            known[key] = fresh[0]
+            rests = {x[3] for x in fresh}
+            if fresh[0] == fresh[1] == fresh[2]:
+                verdict = "same" if fresh[0] == got else "different"
+            else:
+                verdict = "random" if got[0] == 0 and (len(rests) > 1 or got[3] in rests) else "different"
+        return name, changes, known[key], got, verdict
 
     same = refused = 0
     different, random_ones = [], []
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        for name, changes, expected, got, repeats in pool.map(one, todo):
-            if expected == got:
+        for name, changes, expected, got, verdict in pool.map(one, todo):
+            if verdict == "same":
                 same += expected[0] == 0
                 refused += expected[0] != 0
-            elif not repeats and got[0] == 0:
+            elif verdict == "random":
                 random_ones.append(name)
             else:
                 different.append(name)
@@ -362,8 +375,7 @@ if __name__ == "__main__":
                 count += 1
                 code = slice_plate(program, path, folder / f"crashes-{worker}")[0] & 0xFFFFFFFF
                 ran[program.parent.name] += 1
-                # Codes of the system. The program itself ends with small numbers, or with -1 and the like.
-                if 0xC0000000 <= code < 0xD0000000:
+                if crashed(code):
                     crashes.append(name)
                     log = (folder / f"crashes-{worker}" / "log.txt").read_text(errors="replace")
                     print(f"CRASH {code:#x} of {program.parent.name} in {name} {changes}\n{log[-1500:]}", flush=True)
@@ -374,14 +386,15 @@ if __name__ == "__main__":
         sys.exit(bool(crashes))
     if not sys.argv[4].isdigit():
         path = next(path for name, _, path in every if name == sys.argv[4])
-        bad = False
+        results = []
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             for program in (ours, official):
                 seen = collections.Counter(pool.map(lambda i: slice_plate(program, path, folder / f"repeat-{i}"), range(int(sys.argv[5]))))
                 print(program.parent.name, {f"{code & 0xFFFFFFFF:#x} {digest}": count for (code, digest), count in seen.items()}, flush=True)
-                bad |= len(seen) > 1
-        sys.exit(bad)
+                results.append(set(seen))
+        mine, theirs = results
+        sys.exit(any(crashed(code) for code, _ in mine) or (len(theirs) == 1 and mine != theirs))
     part, parts = map(int, sys.argv[4:6])
-    # The plain projects come first, so each part has some to tell whether its settings have an effect.
-    if compare(official, ours, "ours", every[part - 1::parts], folder, 2, {}):
+    # The projects of a plate stay together, as its plain project tells whether a setting has an effect.
+    if compare(official, ours, "ours", [p for p in every if list(PLATES).index(p[1]["plate"]) % parts == part - 1], folder, 2, {}):
         sys.exit(1)

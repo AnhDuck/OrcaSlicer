@@ -173,6 +173,18 @@ class TestBuilds(Work):
         self.assertFalse(fast_space.delete(self.work / "builds/official"))
         self.assertTrue(self.exists("ref/official/OrcaSlicer.dll"))
 
+    def test_what_a_linked_folder_holds_stays(self):
+        """The whole of builds, or bench/out, can be a link to another drive."""
+        self.put("elsewhere/builds/a/OrcaSlicer.dll", 1)
+        self.put("elsewhere/out/a.gcode", 1)
+        self.put("tools/a", 40)
+        link(self.work / "elsewhere/builds", self.work / "builds")
+        (self.work / "bench/out").rmdir()
+        link(self.work / "elsewhere/out", self.work / "bench/out")
+        space = self.space()
+        space.count(everything=True)
+        self.assertEqual(list(space.can_go()), [])
+
     @unittest.skipUnless(os.name == "nt", "elsewhere a file in use can be deleted")
     def test_a_build_in_use_stays_whole(self):
         self.put("builds/a/OrcaSlicer.dll", 1)
