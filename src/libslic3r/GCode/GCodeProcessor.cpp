@@ -4115,7 +4115,8 @@ void GCodeProcessor::reserve_moves(double progress)
     // Grown to the expected size once the capacity runs short, instead of being copied each time it grows by a half.
     const double expected = double(moves.size()) / progress;
     if (double(moves.capacity()) < expected && moves.capacity() - moves.size() < moves.size() / 10)
-        moves.reserve(size_t(std::min(1.1 * expected, 8. * double(moves.size()))));
+        // Room that stays unused takes no memory. The first layers alone tell little.
+        moves.reserve(size_t(progress < 0.05 ? std::min(1.1 * expected, 8. * double(moves.size())) : 1.25 * expected));
 }
 
 void GCodeProcessor::configure_exclusion_volume_path_check(const PrintConfig &config)
