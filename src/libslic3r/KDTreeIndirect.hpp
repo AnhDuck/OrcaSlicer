@@ -81,14 +81,15 @@ public:
         visit_recursive(0, 0, visitor);
     }
 
-    // Index of the closest point accepted by the filter, npos if there is none.
-    // Looks at the closer side of each splitting plane first. Of the points equally far, takes the one visit() reaches last.
+    // Index of the closest point accepted by the filter, npos if there is none. Looks at the closer side of each
+    // splitting plane first. `tied` tells whether several points are the closest, in which case any of them is returned.
     template<typename PointType, typename FilterFn>
-    size_t closest_point(const PointType &point, const FilterFn &filter) const
+    size_t closest_point(const PointType &point, const FilterFn &filter, bool &tied) const
     {
         Closest closest;
         closest_point_recursive(0, 0, point, filter, closest);
-        return closest.node == npos ? npos : m_nodes[closest.node];
+        tied = closest.tied;
+        return closest.idx;
     }
 
     CoordinateFn coordinate;
@@ -96,8 +97,9 @@ public:
 private:
     struct Closest
     {
-        size_t    node             = npos;
+        size_t    idx              = npos;
         CoordType squared_distance = std::numeric_limits<CoordType>::max();
+        bool      tied             = false;
     };
 
     template<typename PointType, typename FilterFn>
@@ -111,30 +113,14 @@ private:
             const CoordType d = point[i] - this->coordinate(idx, i);
             squared_distance += d * d;
         }
-        if ((squared_distance < closest.squared_distance ||
-             (squared_distance == closest.squared_distance && (closest.node == npos || visited_before(closest.node, node)))) && filter(idx))
-            closest = { node, squared_distance };
+        if (squared_distance <= closest.squared_distance && filter(idx))
+            closest = { idx, squared_distance, squared_distance == closest.squared_distance };
         const CoordType to_plane       = point[dimension] - this->coordinate(idx, dimension);
         const size_t    left           = node * 2 + 1;
         const size_t    next_dimension = dimension + 1 == NumDimensions ? 0 : dimension + 1;
         closest_point_recursive(to_plane > CoordType(0) ? left + 1 : left, next_dimension, point, filter, closest);
         if (to_plane * to_plane <= closest.squared_distance)
             closest_point_recursive(to_plane > CoordType(0) ? left : left + 1, next_dimension, point, filter, closest);
-    }
-
-    // Does visit(), which goes to a node first, then to its left and to its right, reach node1 before another node2?
-    static bool visited_before(size_t node1, size_t node2)
-    {
-        // Counted from one, half of a node is its parent.
-        size_t a = node1 + 1;
-        size_t b = node2 + 1;
-        // Lift the deeper one to the level of the other.
-        auto level = [](size_t n) { size_t l = 0; for (; n > 1; n /= 2) ++ l; return l; };
-        size_t level_a = level(a), level_b = level(b);
-        for (; level_a > level_b; -- level_a) a /= 2;
-        for (; level_b > level_a; -- level_b) b /= 2;
-        // The same node now: one was below the other, and the upper one is reached first.
-        return a == b ? node1 < node2 : a < b;
     }
 
     // Build a balanced tree by splitting the input sequence by an axis aligned plane at a dimension.
@@ -325,7 +311,11 @@ size_t find_closest_point(const KDTreeIndirect<D, CoordT, CoordFn> &kdtree,
                           const PointType                          &point,
                           FilterFn                                  filter)
 {
-    return kdtree.closest_point(point, filter);
+    bool         tied = false;
+    const size_t idx  = kdtree.closest_point(point, filter, tied);
+    // Which of equally far points a full visit ends with depends on its order and on how it rounds the search radius.
+    // The order of the extrusions hangs on that choice, so leave it to the full visit.
+    return tied ? find_closest_points<1>(kdtree, point, filter)[0] : idx;
 }
 
 template<typename KDTreeIndirectType, typename PointType>

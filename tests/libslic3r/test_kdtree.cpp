@@ -76,15 +76,18 @@ TEST_CASE("The closest point is the one a full visit finds, also among equally f
     // Whole coordinates in a small box give many equal distances and coinciding points.
     std::uniform_int_distribution<int> coord(0, 12);
     const size_t                       count = GENERATE(1, 2, 3, 10, 300);
+    // Squared distances of points a few millimetres apart in scaled coordinates are too large for the tolerance the full
+    // visit adds to its radius, which then passes over points it would find at a small scale.
+    const double                       spacing = GENERATE(1., 2.5e6);
     std::vector<Vec2d> points(count);
     for (Vec2d &p : points)
-        p = Vec2d(coord(rng), coord(rng));
+        p = spacing * Vec2d(coord(rng), coord(rng));
 
     auto coordinate = [&points](size_t idx, size_t dimension) { return points[idx](int(dimension)); };
     KDTreeIndirect<2, double, decltype(coordinate)> tree(coordinate, points.size());
 
     for (int i = 0; i < 500; ++ i) {
-        const Vec2d  center(0.5 * coord(rng), 0.5 * coord(rng));
+        const Vec2d  center = 0.5 * spacing * Vec2d(coord(rng), coord(rng));
         const size_t hidden = i % 5;
         auto         filter = [hidden](size_t idx) { return idx % 5 != hidden; };
         REQUIRE(find_closest_point(tree, center, filter) == find_closest_points<1>(tree, center, filter)[0]);
