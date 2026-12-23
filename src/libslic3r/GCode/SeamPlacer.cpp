@@ -17,6 +17,7 @@
 #include "tbb/parallel_for.h"
 #include "tbb/blocked_range.h"
 #include "tbb/parallel_reduce.h"
+#include <array>
 #include <atomic>
 #include <Eigen/Geometry>
 #include <boost/log/trivial.hpp>
@@ -160,6 +161,150 @@ Vec3f sample_power_cosine_hemisphere(const Vec2f &samples, float power) {
   return Vec3f(cos(term1) * term3, sin(term1) * term3, term2);
 }
 
+// Finds the triangle a ray hits first, as AABBTreeIndirect::intersect_ray_first_hit() does. Visibility casts many rays over
+// one small mesh, which pays for a tree of its own: each node tests four boxes at once, and the nearest is entered first.
+class FirstHitFinder {
+public:
+  FirstHitFinder(const AABBTreeIndirect::Tree<3, float> &tree, const indexed_triangle_set &triangles) {
+    if (tree.empty())
+      return;
+    leaves.reserve(triangles.indices.size());
+    nodes.reserve(triangles.indices.size() / 2 + 1);
+    if (tree.node(0).is_leaf())
+      root = add_leaf(tree, 0, triangles);
+    else
+      root = add_node(tree, 0, triangles);
+  }
+
+  // The normal of the first face hit, or null.
+  const Vec3f* first_hit_normal(const Vec3f &origin, const Vec3f &dir) const {
+    if (leaves.empty())
+      return nullptr;
+
+    // The boxes are tested in single precision, so their tests are loosened by more than its rounding error. The triangles
+    // are tested in double precision.
+    constexpr float loosened = 1.000001f;
+    const Vec3d origin_d = origin.cast<double>();
+    const Vec3d dir_d = dir.cast<double>();
+    const Vec3f inv_dir = dir.cwiseInverse();
+    const std::array<bool, 3> negative { std::signbit(dir.x()), std::signbit(dir.y()), std::signbit(dir.z()) };
+
+    // The tree is balanced, so it is no deeper than the bits of an index, and each level leaves up to three entries behind.
+    std::array<std::pair<uint32_t, float>, 3 * 32> stack;
+    size_t stack_size = 0;
+    stack[stack_size++] = { root, 0.f };
+    float best_t = std::numeric_limits<float>::infinity();
+    // Of hits equally far, the first in the order of the leaves counts.
+    uint32_t best_leaf = 0;
+    bool hit = false;
+    while (stack_size > 0) {
+      const auto [idx, entry_t] = stack[--stack_size];
+      if (entry_t > best_t * loosened)
+        continue;
+      if (idx & leaf_flag) {
+        const uint32_t leaf_idx = idx & ~leaf_flag;
+        const Leaf &leaf = leaves[leaf_idx];
+        double t, u, v;
+        if (AABBTreeIndirect::detail::intersect_triangle(origin_d, dir_d, leaf.vertices[0], leaf.vertices[1], leaf.vertices[2], t, u, v, 0.000001)
+            && t > 0.) {
+          const float t_f = float(t);
+          if (t_f < best_t || (hit && t_f == best_t && leaf_idx < best_leaf)) {
+            best_t = t_f;
+            best_leaf = leaf_idx;
+            hit = true;
+          }
+        }
+        continue;
+      }
+
+      const Node &node = nodes[idx];
+      std::array<float, 4> enter { 0.f, 0.f, 0.f, 0.f };
+      std::array<float, 4> leave;
+      leave.fill(best_t);
+      for (size_t axis = 0; axis < 3; ++axis) {
+        const std::array<float, 4> &near_planes = negative[axis] ? node.max[axis] : node.min[axis];
+        const std::array<float, 4> &far_planes = negative[axis] ? node.min[axis] : node.max[axis];
+        for (size_t i = 0; i < 4; ++i) {
+          const float near_t = (near_planes[i] - origin[axis]) * inv_dir[axis];
+          const float far_t = (far_planes[i] - origin[axis]) * inv_dir[axis];
+          // These keep the former value if the ray runs in the plane, where the product is not a number.
+          enter[i] = near_t > enter[i] ? near_t : enter[i];
+          leave[i] = far_t < leave[i] ? far_t : leave[i];
+        }
+      }
+      const size_t first = stack_size;
+      for (size_t i = 0; i < 4; ++i)
+        if (enter[i] <= leave[i] * loosened && node.children[i] != no_child) {
+          // Keep the nearest on top.
+          size_t at = stack_size++;
+          for (; at > first && stack[at - 1].second < enter[i]; --at)
+            stack[at] = stack[at - 1];
+          stack[at] = { node.children[i], enter[i] };
+        }
+    }
+    return hit ? &leaves[best_leaf].normal : nullptr;
+  }
+
+private:
+  static constexpr uint32_t leaf_flag = 0x80000000;
+  static constexpr uint32_t no_child = 0xFFFFFFFF;
+
+  struct Node {
+    // Per axis, the bounds of the four children.
+    std::array<std::array<float, 4>, 3> min;
+    std::array<std::array<float, 4>, 3> max;
+    std::array<uint32_t, 4> children;
+  };
+  struct Leaf {
+    std::array<Vec3d, 3> vertices;
+    Vec3f normal;
+  };
+
+  uint32_t add_leaf(const AABBTreeIndirect::Tree<3, float> &tree, size_t source, const indexed_triangle_set &triangles) {
+    const size_t face_idx = tree.node(source).idx;
+    const stl_triangle_vertex_indices &face = triangles.indices[face_idx];
+    leaves.push_back({ { triangles.vertices[face[0]].cast<double>(), triangles.vertices[face[1]].cast<double>(),
+                         triangles.vertices[face[2]].cast<double>() }, its_face_normal(triangles, int(face_idx)) });
+    return uint32_t(leaves.size() - 1) | leaf_flag;
+  }
+
+  // Merges an inner node of the source tree with its inner children.
+  uint32_t add_node(const AABBTreeIndirect::Tree<3, float> &tree, size_t source, const indexed_triangle_set &triangles) {
+    std::array<size_t, 4> sources;
+    size_t count = 0;
+    for (size_t child : { tree.left_child_idx(source), tree.right_child_idx(source) })
+      if (tree.node(child).is_leaf())
+        sources[count++] = child;
+      else {
+        sources[count++] = tree.left_child_idx(child);
+        sources[count++] = tree.right_child_idx(child);
+      }
+
+    Node node;
+    node.children.fill(no_child);
+    for (size_t axis = 0; axis < 3; ++axis) {
+      node.min[axis].fill(std::numeric_limits<float>::infinity());
+      node.max[axis].fill(-std::numeric_limits<float>::infinity());
+      for (size_t i = 0; i < count; ++i) {
+        node.min[axis][i] = tree.node(sources[i]).bbox.min()[axis];
+        node.max[axis][i] = tree.node(sources[i]).bbox.max()[axis];
+      }
+    }
+    const uint32_t idx = uint32_t(nodes.size());
+    nodes.push_back(node);
+    // Depth first, so that the leaves keep their order in the source tree.
+    for (size_t i = 0; i < count; ++i) {
+      const uint32_t child = tree.node(sources[i]).is_leaf() ? add_leaf(tree, sources[i], triangles) : add_node(tree, sources[i], triangles);
+      nodes[idx].children[i] = child;
+    }
+    return idx;
+  }
+
+  std::vector<Node> nodes;
+  std::vector<Leaf> leaves;
+  uint32_t root { 0 };
+};
+
 std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &raycasting_tree,
                                       const indexed_triangle_set &triangles,
                                       const TriangleSetSamples &samples,
@@ -184,10 +329,14 @@ std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &ra
 
   bool model_contains_negative_parts = negative_volumes_start_index < triangles.indices.size();
 
+  std::optional<FirstHitFinder> first_hits;
+  if (!model_contains_negative_parts)
+    first_hits.emplace(raycasting_tree, triangles);
+
   std::vector<float> result(samples.positions.size());
   tbb::parallel_for(tbb::blocked_range<size_t>(0, result.size()),
                     [&triangles, &precomputed_sample_directions, model_contains_negative_parts, negative_volumes_start_index,
-                     &raycasting_tree, &result, &samples, seam_position](tbb::blocked_range<size_t> r) {
+                     &first_hits, &raycasting_tree, &result, &samples, seam_position](tbb::blocked_range<size_t> r) {
                       // Maintaining hits memory outside of the loop, so it does not have to be reallocated for each query.
                       std::vector<igl::Hit<float>> hits;
                       for (size_t s_idx = r.begin(); s_idx < r.end(); ++s_idx) {
@@ -209,14 +358,8 @@ std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &ra
                         for (const auto &dir : precomputed_sample_directions) {
                           Vec3f final_ray_dir = (f.to_world(dir));
                           if (!model_contains_negative_parts) {
-                            igl::Hit<float> hitpoint;
-                            // FIXME: This AABBTTreeIndirect query will not compile for float ray origin and
-                            // direction.
-                            Vec3d final_ray_dir_d = final_ray_dir.cast<double>();
-                            Vec3d ray_origin_d = (center + normal * 0.01f).cast<double>(); // start above surface.
-                            bool hit = AABBTreeIndirect::intersect_ray_first_hit(triangles.vertices,
-                                                                                 triangles.indices, raycasting_tree, ray_origin_d, final_ray_dir_d, hitpoint);
-                            if (hit && its_face_normal(triangles, hitpoint.id).dot(final_ray_dir) <= 0) {
+                            const Vec3f *hit_normal = first_hits->first_hit_normal(center + normal * 0.01f, final_ray_dir); // start above surface.
+                            if (hit_normal != nullptr && hit_normal->dot(final_ray_dir) <= 0) {
                               result[s_idx] -= decrease_step;
                             }
                           } else { //TODO improve logic for order based boolean operations - consider order of volumes
