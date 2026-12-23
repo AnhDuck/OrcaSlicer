@@ -6,16 +6,21 @@ a time, the other draws several at random, always the same ones for the same num
   fast.py sweep LABEL                              on the own computer, with the settings of an own project
   fast_sweep.py OFFICIAL OURS FOLDER PART PARTS    on GitHub, with the settings of system presets: every PARTS-th project, from PART (1, 2...)
   fast_sweep.py OFFICIAL OURS FOLDER NAME ROUNDS   one project over and over: how often each program gives which result
+  fast_sweep.py OFFICIAL OURS FOLDER crashes MINUTES SEED   all projects in a random order until the time is over, only looking for crashes.
+                                                   Every fourth slice is the official program's, to tell whose fault it is
 """
 import collections
 import concurrent.futures
+import ctypes
 import hashlib
 import json
+import os
 import random
 import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -340,8 +345,33 @@ def public_base(program, folder):
 
 
 if __name__ == "__main__":
+    if os.name == "nt":
+        ctypes.windll.kernel32.SetErrorMode(0)  # GitHub's runner turns the reports of crashes off, which every program it starts inherits.
     official, ours, folder = (Path(x).resolve() for x in sys.argv[1:4])
     every = list(projects(public_base(official, folder), folder / "projects"))
+    if sys.argv[4] == "crashes":
+        end = time.monotonic() + 60 * int(sys.argv[5])
+        order = random.Random(int(sys.argv[6]))
+        ran, crashes = collections.Counter(), []
+
+        def slices(worker):
+            count = worker
+            while time.monotonic() < end:
+                name, changes, path = order.choice(every)
+                program = official if count % 4 == 3 else ours
+                count += 1
+                code = slice_plate(program, path, folder / f"crashes-{worker}")[0] & 0xFFFFFFFF
+                ran[program.parent.name] += 1
+                # Codes of the system. The program itself ends with small numbers, or with -1 and the like.
+                if 0xC0000000 <= code < 0xD0000000:
+                    crashes.append(name)
+                    log = (folder / f"crashes-{worker}" / "log.txt").read_text(errors="replace")
+                    print(f"CRASH {code:#x} of {program.parent.name} in {name} {changes}\n{log[-1500:]}", flush=True)
+
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            list(pool.map(slices, range(3)))
+        print(f"slices {dict(ran)}, crashes {len(crashes)}: {', '.join(crashes)}")
+        sys.exit(bool(crashes))
     if not sys.argv[4].isdigit():
         path = next(path for name, _, path in every if name == sys.argv[4])
         bad = False

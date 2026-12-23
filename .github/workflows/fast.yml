@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       repeat:
-        description: Slice only this project of the sweep, over and over, to find a rare fault
+        description: Instead of the sweep, a project of it to slice over and over, or "crashes" to look for rare ones in all projects
         default: ''
 
 permissions:
@@ -221,7 +221,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.repeat && '[1,2,3,4,5,6,7,8,9,10]' || '[1,2,3,4]') }}
+        part: ${{ fromJSON(inputs.repeat && '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]' || '[1,2,3,4]') }}
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -245,12 +245,18 @@ jobs:
       # A crash leaves the stacks of all threads and what they point to.
       - shell: pwsh
         run: |
-          $key = New-Item -Force "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\orca-slicer.exe"
+          New-Item -ItemType Directory dumps | Out-Null
+          $key = New-Item -Force "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
           $key | New-ItemProperty -Name DumpFolder -Value "$env:GITHUB_WORKSPACE\dumps" | Out-Null
           $key | New-ItemProperty -Name DumpType -Value 0 -PropertyType DWord | Out-Null
           $key | New-ItemProperty -Name CustomDumpFlags -Value 0x1041 -PropertyType DWord | Out-Null
-          $key | New-ItemProperty -Name DumpCount -Value 2 -PropertyType DWord | Out-Null
-      - run: python scripts/fast_sweep.py build/OrcaSlicer/orca-slicer.exe ours/orca-slicer.exe sweep ${{ inputs.repeat && format('{0} 150', inputs.repeat) || format('{0} 4', matrix.part) }}
+          $key | New-ItemProperty -Name DumpCount -Value 4 -PropertyType DWord | Out-Null
+          # A thread that starts nowhere crashes, to see whether that leaves a file.
+          python -c "import ctypes, time; k = ctypes.windll.kernel32; k.SetErrorMode(0); k.CreateThread(None, 0, ctypes.c_void_p(16), None, 0, None); time.sleep(20)"
+          if (-not (Get-ChildItem dumps)) { throw "A crash leaves nothing behind (the test ended with $LASTEXITCODE)." }
+          Remove-Item dumps\*
+          exit 0
+      - run: python scripts/fast_sweep.py build/OrcaSlicer/orca-slicer.exe ours/orca-slicer.exe sweep ${{ inputs.repeat == 'crashes' && format('crashes 15 {0}', matrix.part) || inputs.repeat && format('{0} 150', inputs.repeat) || format('{0} 4', matrix.part) }}
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
