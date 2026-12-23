@@ -52,6 +52,7 @@ def session(name, program, project, change):
             seconds[step["file"]] = round(time.monotonic() - began, 2)
             time.sleep(1.5)
             app.shot(name, f"{step['file']}.png")
+            app.view(name, f"{step['file']}-view.png")
             if step["button"] != "Export G-code file":
                 app.click(name, "<" + step["button"], main)
                 app.click(name, "Export G-code file", "panel")
@@ -97,6 +98,9 @@ def picture(file):
 
 def picture_difference(first, second):
     (size, a), (other_size, b) = picture(first), picture(second)
+    # An empty view would be the same in every program.
+    if len(zlib.compress(a, 1)) < len(a) // 200:
+        sys.exit(f"{first}: nothing drawn in it")
     if size != other_size:
         return f"sizes {size} and {other_size}"
     row = size[0] * 3 + 1

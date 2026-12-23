@@ -37,7 +37,8 @@ python A/app.py click NAME "<Print plate"        # the arrow left of that button
 python A/app.py wait NAME "Slice plate" off 60   # on, off or gone
 python A/app.py enter NAME 0.28 0.24             # types into the field that shows 0.28
 python A/app.py save NAME C:/path/out.gcode      # fills in the open file dialog
-python A/app.py shot NAME file.png [WINDOW]
+python A/app.py shot NAME file.png [WINDOW]      # the window; its 3D view is grey in the picture
+python A/app.py view NAME file.png               # the 3D view or the preview with its legend, drawn by the app for this
 ```
 
 The mouse and key messages go to the control itself, so the window may be covered and the user keeps mouse, keyboard and focus. A control behind an open question counts as off, as it is for a user. The 3D view, the preview legend and the notifications are drawn on one canvas: they have no controls, check them in the picture.

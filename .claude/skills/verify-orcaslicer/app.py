@@ -9,7 +9,8 @@
   app.py wait NAME TEXT on|off|gone [SECONDS]   until that control is enabled, disabled or not there
   app.py enter NAME OLD NEW                  type NEW into the field that shows OLD
   app.py save NAME PATH                      type PATH into the open file dialog and confirm
-  app.py shot NAME FILE.png [WINDOW]         picture of a window into the evidence folder, also when it is covered
+  app.py shot NAME FILE.png [WINDOW]         picture of a window into the evidence folder, also when it is covered; the 3D view is grey in it
+  app.py view NAME FILE.png                  picture of the 3D view or the preview, which the app draws for it
   app.py stop NAME [Yes|No]                  close that instance, delete its data folder; the evidence stays.
                                              Yes saves a changed project first and keeps it as saved.3mf in the evidence
 
@@ -20,7 +21,9 @@ import ctypes.wintypes as wt
 import hashlib
 import json
 import os
+import secrets
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -29,7 +32,9 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
 import fast_limits
+import orca_mcp
 
 REPO = Path(__file__).resolve().parents[3]
 ROOT = Path(os.environ.get("FAST_WORK", REPO.parent)) / "verify"
@@ -114,12 +119,17 @@ def launch(name, program, project=None):
         project = shutil.copy2(project, folder)
     show = subprocess.STARTUPINFO()
     show.dwFlags, show.wShowWindow = subprocess.STARTF_USESHOWWINDOW, 4  # Without taking the focus.
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    token = secrets.token_hex(32)  # For the app's own control server, which only this computer reaches.
     began = time.monotonic()
     fast_limits.apply()
-    process = subprocess.Popen([str(program), "--datadir", str(data), *([str(project)] if project else [])], cwd=folder,
-                               startupinfo=show, stdin=subprocess.DEVNULL, stdout=open(folder / "output.txt", "wb"), stderr=subprocess.STDOUT,
+    process = subprocess.Popen([str(program), "--datadir", str(data), "--mcp", "--mcp-port", str(port), *([str(project)] if project else [])],
+                               cwd=folder, env={**os.environ, "ORCA_MCP_TOKEN": token}, startupinfo=show, stdin=subprocess.DEVNULL, stdout=open(folder / "output.txt", "wb"), stderr=subprocess.STDOUT,
                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-    (folder / "state.json").write_text(json.dumps({"pid": process.pid, "created": created(process.pid), "program": str(program)}))
+    (folder / "state.json").write_text(json.dumps({"pid": process.pid, "created": created(process.pid), "program": str(program),
+                                                   "port": port, "token": token}))
     settled = 0
     while time.monotonic() - began < 90:
         if process.poll() is not None:
@@ -319,6 +329,15 @@ def shot(name, file, title=None):
     print(target)
 
 
+def view(name, file):
+    our_pid(name)
+    known = state(name)
+    _, pictures = orca_mcp.OrcaMcp(port=known["port"], token=known["token"]).images("window_screenshot", target="canvas", max_dim=2000)
+    target = ROOT / "evidence" / name / file
+    target.write_bytes(pictures[0])
+    print(target)
+
+
 def stop(name, answer="No"):
     known = state(name)
     if created(known["pid"]) == known["created"]:
@@ -352,7 +371,7 @@ def stop(name, answer="No"):
 
 if __name__ == "__main__":
     user32.SetProcessDPIAware()
-    jobs = {"launch": launch, "doctor": doctor, "controls": controls, "click": click, "wait": wait, "enter": enter, "save": save, "shot": shot, "stop": stop}
+    jobs = {"launch": launch, "doctor": doctor, "controls": controls, "click": click, "wait": wait, "enter": enter, "save": save, "shot": shot, "view": view, "stop": stop}
     if len(sys.argv) < 3 or sys.argv[1] not in jobs:
         sys.exit(__doc__)
     outcome = jobs[sys.argv[1]](*sys.argv[2:])
