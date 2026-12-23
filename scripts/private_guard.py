@@ -7,7 +7,8 @@ passwords and private print projects.
   python scripts/private_guard.py test          # real leaks and real false alarms
 
 What is personal is read from this computer and from ~/.agents/private-terms.txt, and is never shown or stored here. In that file each line
-is one term, "@FILE" reads the terms of another file and "#" starts a comment. Without it (on GitHub, or in someone else's clone) only what
+is one term, "@FILE" reads the terms of another file, "!TERM" takes one of those out again (a filament brand that is also a supplier) and "#"
+starts a comment. Without it (on GitHub, or in someone else's clone) only what
 looks personal by its form is found. Only what our own commits add is searched: a line that upstream already published is left alone.
 A wrong hit? Make the rule exact and add the case to FINE. There is no way to skip a file or a line.
 """
@@ -58,7 +59,7 @@ def fold(text):
 def read_terms(file, inside=()):
     if file in inside:
         return set()
-    terms = set()
+    terms, common = set(), set()
     for line in file.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if line.startswith("@"):
@@ -66,9 +67,11 @@ def read_terms(file, inside=()):
             if not other.exists():
                 raise Broken(f"a list named in {TERMS.name} is missing")
             terms |= read_terms(other, (*inside, file))
+        elif line.startswith("!"):
+            common.add(line[1:].strip().lower())
         elif line and not line.startswith("#") and len(re.sub(r"[\W_]", "", line)) >= 3:
             terms.add(line)
-    return terms
+    return {t for t in terms if t.lower() not in common}
 
 
 def this_computer():
@@ -121,7 +124,7 @@ def rules(computer):
         ("a Tailscale address", r"(?i)\btail[0-9a-f]{4,8}\.ts\.net\b(?<!tail1234\.ts\.net)", [".ts.net"]),
         ("a Tailscale address", r"(?<![\w.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![\w.]*\w)", ["100."]),
         ("a home folder", rf"(?i)(?:\b[a-z]:|/mnt/[a-z]|(?<!\w)/[a-z])?[\\/]+users[\\/]+(?!(?:{NOBODY}){END})(?=[^\W_])[\w.-]+(?=[\\/])", ["users"]),
-        ("a home folder", rf"(?<![\w.])/home/(?!(?:{NOBODY}|linuxbrew|build(?:er)?|orca\w*){END})[a-z][\w-]*(?=/)", ["/home/"]),
+        ("a home folder", rf"(?<![\w.])/home/(?!(?:{NOBODY}|pi|linuxbrew|build(?:er)?|orca\w*){END})[a-z][\w-]*(?=/)", ["/home/"]),
         # Not: made-up addresses, no-reply ones, git's own and icon@2x.png
         ("an e-mail address", r"(?i)(?<![\w.%/:-])(?!(?:git@git(?:hub|lab)|(?:no-?reply|support)@(?:anthropic|github))\.com(?![\w-]))\w[\w.%+-]*@"
                               r"(?!users\.noreply\.github\.com|\d+(?:\.\d+)?x\b)(?!(?:[\w-]+\.)*(?:example\.(?:com|org|net)|example|test|invalid|local|localhost)(?![\w.-]*\w))"
@@ -477,7 +480,7 @@ LEAKS = real([
 BY_FORM = LEAKS[-8:]
 FINE = real([
     "laptop", "a Pixel 7", "feature creep", "Creep of materials", "Creeping, Creepy", "creep_rate", "crEEp", "C:/Use¦rs/runneradmin/x", "C:\\Use¦rs\\<name>\\AppData", "/Use¦rs/runner/work", "/ho¦me/runner/work/", "%USERPROFILE%/scratch",
-    "/ho¦me/user/orca/", "git@github.com:x/y", "Co-Authored-By: Claude <noreply@anthropic.com>", "16238448+x@users.noreply.github.com", "someone@example.com.", "icon@2x.png", "actions/checkout@v7", "std::string@¦plt", "v1.100.8¦1.2.3",
+    "/ho¦me/user/orca/", "/ho¦me/pi/moonraker/", "git@github.com:x/y", "Co-Authored-By: Claude <noreply@anthropic.com>", "16238448+x@users.noreply.github.com", "someone@example.com.", "icon@2x.png", "actions/checkout@v7", "std::string@¦plt", "v1.100.8¦1.2.3",
     "100.0.0.1", "200.100.8¦1.2", "100.200.2.31", "192.168.7.3", "192.168.1.20", "G1 X100.81 Y2.3", "quillfeathers", "12 Elm Streetlights", "https://your-pc.tail1234.ts.n¦et", "-----BEGIN PRI¦VATE KEY-----", "user@¦1000.service",
     "https://github.com/OrcaSlicer/OrcaSlicer/issues/100", "the users/groups table", "src/slic3r/GUI/Use¦rs/", "smtp://a:b@", "@@ -1,2 +3,4 @@", "gyro bracket",
 ])
