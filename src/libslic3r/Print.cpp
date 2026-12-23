@@ -1,7 +1,6 @@
 #ifdef _WIN32
 // Keep this first. A header below reaches boost/regex, whose w32_regex_traits
 // needs the Win32 types declared already.
-#include <initializer_list>
 #include <Windows.h>
 #endif
 
@@ -9,6 +8,7 @@
 #include <atomic>
 #include <utility>
 #include <string>
+#include <initializer_list>
 #include <mutex>
 #include <vector>
 #include "libslic3r.h"
