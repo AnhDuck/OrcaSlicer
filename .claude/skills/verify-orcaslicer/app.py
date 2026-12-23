@@ -160,10 +160,10 @@ def launch(name, program, project=None):
     fast_limits.apply()
     pid, process = start([str(program), "--datadir", str(data), "--mcp", "--mcp-port", str(port), *([str(project)] if project else [])],
                          folder, {**os.environ, "ORCA_MCP_TOKEN": token}, folder / "output.txt")
-    (folder / "state.json").write_text(json.dumps({"pid": pid, "created": created(pid), "program": str(program),
-                                                   "port": port, "token": token}))
     settled, ready = 0, False
     try:
+        (folder / "state.json").write_text(json.dumps({"pid": pid, "created": created(pid), "program": str(program),
+                                                       "port": port, "token": token}))
         while time.monotonic() - began < 90:
             if created(pid) is None:
                 code = wt.DWORD()
@@ -184,10 +184,13 @@ def launch(name, program, project=None):
             time.sleep(0.2)
         sys.exit(f"{name}: no main window after 90 s; windows: {windows(pid)}")
     finally:
-        kernel32.CloseHandle(wt.HANDLE(process))
         if not ready:  # Nobody would see that it is still running.
+            kernel32.TerminateProcess(wt.HANDLE(process), 1)
+            kernel32.WaitForSingleObject(wt.HANDLE(process), 5000)
+        kernel32.CloseHandle(wt.HANDLE(process))
+        if not ready:
             shutil.copy2(folder / "output.txt", evidence)
-            stop(name)
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def doctor(name):

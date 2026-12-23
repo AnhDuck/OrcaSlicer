@@ -156,6 +156,8 @@ def main():
     parser.add_argument("programs", nargs="+")
     parser.add_argument("--change", nargs=2)
     args = parser.parse_args()
+    if args.change and args.change[0] == args.change[1]:
+        parser.error("--change needs two different values")
     results = [session(name, program, args.project, args.change) for name, program in zip(("first", "second"), args.programs)]
     different = 0
     for file in sorted(results[0][0].glob("*.gcode")):
