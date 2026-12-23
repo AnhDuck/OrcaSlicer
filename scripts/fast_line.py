@@ -12,11 +12,12 @@ import fast_limits
 BUILDS = {"build", "quick", "deps", "test"}
 HEAVY = BUILDS | {"check", "sweep", "repeat", "compare", "profile"}
 WAITED = "FAST_LINE_WAITED"
+CHANGED = 3975  # exit code of a job that must wait again, because what it compiles changed while it waited
 
 
 def waited():
-    """Whether this process was started by the line, whose first process holds the lock for one job."""
-    return WAITED in os.environ
+    """The size this job waited with, if the line started this process. Its first process then holds the lock for one job."""
+    return os.environ.get(WAITED)
 
 
 def end_together():
@@ -44,7 +45,6 @@ def start(job, names, size):
     end_together()
     # By day a job may use less memory. The labels of builds change all the time, so only a build's targets count.
     key = " ".join([job, *(sorted(names) if job in BUILDS else []), size, fast_limits.mode()])
-    code = subprocess.run([sys.executable, str(line), "run", "--kind", "orca-build" if job in BUILDS else "orca-test",
+    return subprocess.run([sys.executable, str(line), "run", "--kind", "orca-build" if job in BUILDS else "orca-test",
                            "--label", " ".join(["OrcaSlicer", job, *names[:3]]), "--key", key,
-                           "--", sys.executable, *sys.argv], env={**os.environ, WAITED: "1"}).returncode
-    return code - (1 << 32) if code > 0x7FFFFFFF else code
+                           "--", sys.executable, *sys.argv], env={**os.environ, WAITED: size}).returncode

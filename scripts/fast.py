@@ -353,12 +353,18 @@ def main():
         fast_limits.CHOICE.write_text(args.names[0])
         return 0
     with contextlib.nullcontext() if fast_line.waited() else OneJob():
-        if not fast_line.waited():
+        while True:
             files = refuse_long_build(args.names or PROGRAM) if args.job == "build" and not args.all else None
             begun = args.job == "quick" and (WORK / f"build-quick{TREE}/build.ninja").exists()
             size = f"under {2 ** files.bit_length()} files" if files is not None else "changes" if begun else "everything"
+            if fast_line.waited():
+                if fast_line.waited() != size:  # An edit during the wait changed how much this compiles, and so its memory.
+                    return fast_line.CHANGED
+                break
             code = fast_line.start(args.job, args.names, size)
-            if code is not None:
+            if code is None:
+                break
+            if code != fast_line.CHANGED:
                 return code
         fast_limits.apply()
         if args.job == "build":
@@ -390,4 +396,6 @@ if __name__ == "__main__":
     # A crash in a job is reported by its exit code, not by a window that waits for a click.
     if os.name == "nt":
         ctypes.windll.kernel32.SetErrorMode(0x8003)
-    sys.exit(main())
+    code = main()
+    # Windows reports a crash as a code above the largest one Python can exit with, which it would turn into another.
+    sys.exit(code - (1 << 32) if code > 0x7FFFFFFF else code)

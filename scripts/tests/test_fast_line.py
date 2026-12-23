@@ -11,7 +11,8 @@ from pathlib import Path
 FAST = Path(__file__).resolve().parents[1] / "fast.py"
 LINE = """import json, subprocess, sys
 open(__file__ + ".asked", "w").write(json.dumps(sys.argv[1:]))
-sys.exit(subprocess.call(sys.argv[sys.argv.index("--") + 1:]))"""
+code = subprocess.call(sys.argv[sys.argv.index("--") + 1:])
+sys.exit(code - (1 << 32) if code > 0x7FFFFFFF else code)"""
 
 
 @unittest.skipUnless(os.name == "nt", "the line runs on Windows")
@@ -41,6 +42,23 @@ class Line(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout.split()), (3, ["compiled", "OrcaSlicer"]), done.stderr)
         asked = json.loads((self.home / "ramq.py.asked").read_text())
         self.assertEqual(asked[:5], ["run", "--kind", "orca-build", "--label", "OrcaSlicer build OrcaSlicer"])
+
+    def test_a_crash_code_passes_through(self):
+        (self.work / "bench/build.py").write_text("import os\nos._exit(-1073741819)")
+        self.home.mkdir()
+        (self.home / "ramq.py").write_text(LINE)
+        self.assertEqual(self.build().returncode, 0xC0000005)
+
+    def test_a_build_that_changed_while_it_waited_waits_again(self):
+        self.home.mkdir()
+        (self.home / "ramq.py").write_text(LINE.replace("code = ", """import os
+if not os.path.exists(__file__ + ".once"):
+    open(__file__ + ".once", "w").close()
+    os.environ["FAST_LINE_WAITED"] = "under 2 files"
+code = """))
+        done = self.build()
+        self.assertEqual((done.returncode, done.stdout.split()), (3, ["compiled", "OrcaSlicer"]), done.stderr)
+        self.assertTrue((self.home / "ramq.py.once").exists())
 
     def test_killing_the_job_that_holds_the_lock_ends_its_build(self):
         self.home.mkdir()
