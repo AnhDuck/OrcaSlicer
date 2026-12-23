@@ -157,7 +157,7 @@ public:
 	// Useful when the Model or configuration is being changed drastically.
 	bool reset();
 
-	// Slicing ahead: calculates the steps of the objects while the user looks at the plate, and tells nobody. For all others the
+	// Slicing ahead: slices the plate as far as Print allows while the user looks at it, and tells nobody. For all others the
 	// process is idle meanwhile. Whatever is done by then is used by the next start(), if apply() found that nothing changed.
 	// Only from the UI thread, as the following.
 	bool start_ahead();
@@ -319,7 +319,23 @@ private:
 	// The process that slices ahead, if one does.
 	static BackgroundSlicingProcess *s_ahead;
 	// The print that m_ahead works on. Null if there is no such thread.
-	PrintBase				   *m_ahead_print = nullptr;
+	Print					   *m_ahead_print = nullptr;
+	// The G-code of Print::process_plate_ahead().
+	struct AheadGCode
+	{
+		const Print			   *print;
+		std::string				path;
+		GCodeProcessorResult	result;
+		~AheadGCode();
+	};
+	std::unique_ptr<AheadGCode> m_ahead_gcode;
+	// Makes it the G-code of the plate. Returns false if there is none for the print.
+	bool						take_ahead_gcode();
+	// The thumbnails that m_ahead waits for. Guarded by m_ahead_mutex.
+	std::shared_ptr<UITask>		m_ahead_ui_task;
+	std::mutex					m_ahead_mutex;
+	ThumbnailsList				render_ahead_thumbnails(const ThumbnailsParams &params);
+	static void					run_ui_task(std::function<void()> task, std::shared_ptr<UITask> ctx);
 	std::atomic<bool>			m_ahead_running{ false };
 	std::atomic<bool>			m_quiet{ false };
 	// Warnings of steps that were calculated ahead, and of which print, to be shown when the user asks for the slice.

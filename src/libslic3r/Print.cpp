@@ -3618,9 +3618,77 @@ std::map<ObjectID, unsigned int> getObjectExtruderMap(const Print& print) {
 
 void Print::process_objects_ahead()
 {
-    m_objects_ahead = true;
-    ScopeGuard guard([this]() { m_objects_ahead = false; });
+    // The last of the steps before those of the plate.
+    if (std::all_of(m_objects.begin(), m_objects.end(), [](const PrintObject *object) { return object->is_step_done(posDetectOverhangsForLift); }))
+        return;
+    m_ahead = Ahead::Objects;
+    ScopeGuard guard([this]() { m_ahead = Ahead::No; });
     this->process();
+}
+
+void Print::process_plate_ahead(const std::function<void()> &export_gcode)
+{
+    if (m_objects.empty() || m_pipeline_plugin_active || this->has_wipe_tower() || m_config.belt_printer.value || m_config.nozzle_diameter.size() != 1 ||
+        m_config.print_sequence != PrintSequence::ByLayer || m_calib_params.mode != CalibMode::Calib_None)
+        return;
+    SlicedConfig before{m_config, m_full_print_config, m_ori_full_print_config, m_placeholder_parser, m_nozzle_group_result, m_layered_nozzle_group_result,
+                        m_has_auto_filament_map_result};
+    std::bitset<psCount> steps = this->take_plate_ahead();
+    for (int step = 0; step < int(psCount); ++ step)
+        if (!this->is_step_done(PrintStep(step)))
+            steps.set(step);
+    m_plate_ahead = std::make_unique<PlateAhead>(PlateAhead{std::move(before), this->plate_identity(), steps, false, {}});
+    m_ahead = Ahead::Plate;
+    ScopeGuard guard([this]() { m_ahead = Ahead::No; });
+    this->process();
+    export_gcode();
+}
+
+void Print::swap_config(SlicedConfig &other)
+{
+    std::swap(m_config, other.config);
+    std::swap(m_full_print_config, other.full);
+    std::swap(m_ori_full_print_config, other.original);
+    std::swap(m_placeholder_parser, other.parser);
+    std::swap(m_nozzle_group_result, other.nozzles);
+    std::swap(m_layered_nozzle_group_result, other.layered_nozzles);
+    std::swap(m_has_auto_filament_map_result, other.has_auto_filament_map);
+    this->update_filament_self_index_cache();
+}
+
+void Print::hide_plate_ahead()
+{
+    if (!m_plate_ahead || m_plate_ahead->hidden)
+        return;
+    m_plate_ahead->hidden = true;
+    // The filament grouping is written by psWipeTower, which other steps can only follow.
+    const bool grouped = this->is_step_done(psWipeTower);
+    for (int step = 0; step < int(psCount); ++ step)
+        if (m_plate_ahead->steps.test(step)) {
+            const PrintStateBase::StateWithWarnings state = this->step_state_with_warnings(PrintStep(step));
+            m_plate_ahead->steps.set(step, state.state == PrintStateBase::DONE);
+            m_plate_ahead->warnings[step] = state.warnings;
+            this->invalidate_step_from_worker(PrintStep(step));
+        }
+    this->swap_config(m_plate_ahead->config);
+    if (!grouped)
+        m_plate_ahead.reset();
+}
+
+std::bitset<psCount> Print::take_plate_ahead()
+{
+    if (!m_plate_ahead)
+        return {};
+    const std::unique_ptr<PlateAhead> plate = std::move(m_plate_ahead);
+    this->swap_config(plate->config);
+    for (int step = 0; step < int(psCount); ++ step)
+        if (plate->steps.test(step) && this->set_started(PrintStep(step))) {
+            for (const PrintStateBase::Warning &warning : plate->warnings[step])
+                if (warning.current)
+                    this->active_step_add_warning(warning.level, warning.message, PrintStateBase::SlicingNotificationType(warning.message_id));
+            this->set_done(PrintStep(step));
+        }
+    return plate->steps;
 }
 
 // Slicing process, running at a background thread.
@@ -3647,10 +3715,10 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         return;
     m_map_assigns_tools_sliced = this->filament_map_assigns_tools();
     // A plugin takes part in the slice that the user asks for.
-    if (m_objects_ahead && m_pipeline_plugin_active)
+    if (m_ahead != Ahead::No && m_pipeline_plugin_active)
         return;
     for (PrintObject *obj : m_objects)
-        if (!m_objects_ahead)
+        if (m_ahead == Ahead::No)
             obj->m_ahead_steps.reset();
         else
             for (int step = 0; step < int(posCount); ++ step)
@@ -3670,13 +3738,22 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         for (PrintObject *obj : m_objects)
             obj->belt_undo_purge_plan();
 
-    if (!m_objects_ahead) { // Plugins learn of the slice that the user asks for.
+    // Plugins learn of the slice that the user asks for.
+    auto tell_plugins = [this](LifecycleEvent event) {
+        if (m_ahead != Ahead::No)
+            return;
         LifecycleEventContext ctx;
         ctx.id = std::to_string(m_model.id().id);
         ctx.name = get_model_name();
         ctx.code = LifecycleEvtCode::Ok;
         ctx.cancellation_check = [this]() { return canceled(); };
-        fire_lifecycle_event(LifecycleEvent::SliceStarted, ctx);
+        fire_lifecycle_event(event, ctx);
+    };
+    tell_plugins(LifecycleEvent::SliceStarted);
+    if (m_ahead == Ahead::No && this->take_plate_ahead().test(psGCodeExport)) {
+        // Everything has been done ahead.
+        tell_plugins(LifecycleEvent::SliceGeometryFinished);
+        return;
     }
 
     for (PrintObject *obj : m_objects)
@@ -3988,7 +4065,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             obj->copy_layers_overhang_from_shared_object();
         }
     }
-    if (m_objects_ahead)
+    if (m_ahead == Ahead::Objects)
         return;
 
     if (this->set_started(psWipeTower)) {
@@ -4364,15 +4441,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     SeamPlacer::finish(*seam_preparation);
 
     BOOST_LOG_TRIVIAL(info) << "Slicing process finished." << log_memory_info();
-
-    {
-        LifecycleEventContext ctx;
-        ctx.id = std::to_string(m_model.id().id);
-        ctx.name = get_model_name();
-        ctx.code = LifecycleEvtCode::Ok;
-        ctx.cancellation_check = [this]() { return canceled(); };
-        fire_lifecycle_event(LifecycleEvent::SliceGeometryFinished, ctx);
-    }
+    tell_plugins(LifecycleEvent::SliceGeometryFinished);
 }
 
 // G-code export process, running at a background thread.
