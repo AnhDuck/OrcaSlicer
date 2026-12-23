@@ -23,7 +23,9 @@
 #include <map>
 #include <cmath>
 #include <Eigen/Geometry>
+#include <cctype>
 #include <set>
+#include <string_view>
 #include "Slicing.hpp"
 #include <cstdlib>
 #include "TriangleSelector.hpp"
@@ -3627,6 +3629,43 @@ void Print::process_objects_ahead()
     this->process();
 }
 
+// Whether custom G-code reads the clock. Such G-code has to be written when the user asks for it.
+static bool reads_clock(const std::string &gcode)
+{
+    static const std::set<std::string_view> values{"timestamp", "year", "month", "day", "hour", "minute", "second"};
+    const auto is_name = [](unsigned char c) { return std::isalnum(c) != 0 || c == '_'; };
+    int        depth   = 0;
+    for (size_t begin = 0, end; begin < gcode.size(); begin = end) {
+        end = begin + 1;
+        if (gcode[begin] == '{' || gcode[begin] == '[')
+            ++ depth;
+        else if (gcode[begin] == '}' || gcode[begin] == ']')
+            -- depth;
+        else if (is_name(gcode[begin])) {
+            while (end < gcode.size() && is_name(gcode[end]))
+                ++ end;
+            if (depth > 0 && values.count(std::string_view(gcode).substr(begin, end - begin)) != 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool reads_clock(const DynamicPrintConfig &config, const Model &model)
+{
+    for (const std::string &key : config.keys())
+        if (key.find("gcode") != std::string::npos) {
+            const ConfigOption *option = config.option(key);
+            if (const auto *text = dynamic_cast<const ConfigOptionString *>(option); text != nullptr && reads_clock(text->value))
+                return true;
+            if (const auto *texts = dynamic_cast<const ConfigOptionStrings *>(option);
+                texts != nullptr && std::any_of(texts->values.begin(), texts->values.end(), [](const std::string &text) { return reads_clock(text); }))
+                return true;
+        }
+    const CustomGCode::Info info = model.get_curr_plate_custom_gcodes();
+    return std::any_of(info.gcodes.begin(), info.gcodes.end(), [](const CustomGCode::Item &item) { return reads_clock(item.extra); });
+}
+
 void Print::process_plate_ahead(const std::function<void()> &export_gcode)
 {
     if (m_objects.empty() || m_pipeline_plugin_active || this->has_wipe_tower() || m_config.belt_printer.value || m_config.nozzle_diameter.size() != 1 ||
@@ -3635,6 +3674,8 @@ void Print::process_plate_ahead(const std::function<void()> &export_gcode)
     SlicedConfig before{m_config, m_full_print_config, m_ori_full_print_config, m_placeholder_parser, m_nozzle_group_result, m_layered_nozzle_group_result,
                         m_has_auto_filament_map_result};
     std::bitset<psCount> steps = this->take_plate_ahead();
+    // The caller did not keep the G-code, for example because it sliced another plate ahead.
+    this->invalidate_step_from_worker(psGCodeExport);
     for (int step = 0; step < int(psCount); ++ step)
         if (!this->is_step_done(PrintStep(step)))
             steps.set(step);
@@ -3642,7 +3683,15 @@ void Print::process_plate_ahead(const std::function<void()> &export_gcode)
     m_ahead = Ahead::Plate;
     ScopeGuard guard([this]() { m_ahead = Ahead::No; });
     this->process();
-    export_gcode();
+    if (!reads_clock(m_full_print_config, m_model))
+        export_gcode();
+}
+
+void Print::take_ahead()
+{
+    for (PrintObject *object : m_objects)
+        object->m_ahead_steps.reset();
+    m_taken_ahead = this->take_plate_ahead().test(psGCodeExport);
 }
 
 void Print::swap_config(SlicedConfig &other)
@@ -3732,10 +3781,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     // A plugin takes part in the slice that the user asks for.
     if (m_ahead != Ahead::No && m_pipeline_plugin_active)
         return;
-    for (PrintObject *obj : m_objects)
-        if (m_ahead == Ahead::No)
-            obj->m_ahead_steps.reset();
-        else
+    if (m_ahead != Ahead::No)
+        for (PrintObject *obj : m_objects)
             for (int step = 0; step < int(posCount); ++ step)
                 if (!obj->is_step_done(PrintObjectStep(step)))
                     obj->m_ahead_steps.set(step);
@@ -3765,7 +3812,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         fire_lifecycle_event(event, ctx);
     };
     tell_plugins(LifecycleEvent::SliceStarted);
-    if (m_ahead == Ahead::No && this->take_plate_ahead().test(psGCodeExport)) {
+    if (m_ahead == Ahead::No && std::exchange(m_taken_ahead, false) && this->is_step_done(psGCodeExport)) {
         // Everything has been done ahead.
         tell_plugins(LifecycleEvent::SliceGeometryFinished);
         return;

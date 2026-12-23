@@ -152,6 +152,7 @@
 #include <wx/string.h>
 #include <wx/types.h>
 #include <wx/utils.h>
+#include <wx/mousestate.h>
 #include <wx/toplevel.h>
 #include <wx/tglbtn.h>
 #include <wx/wupdlock.h>
@@ -11834,6 +11835,12 @@ void Plater::priv::schedule_slice_ahead()
 
 void Plater::priv::slice_ahead()
 {
+    if (!wxGetApp().app_config->get_bool("slice_ahead"))
+        return;
+    if (const wxMouseState mouse = wxGetMouseState(); mouse.LeftIsDown() || mouse.MiddleIsDown() || mouse.RightIsDown()) {
+        this->schedule_slice_ahead();
+        return;
+    }
     PartPlate *plate = partplate_list.get_curr_plate();
     if (m_is_slicing || background_process.running() || !m_worker.is_idle() || printer_technology != ptFFF || q->m_only_gcode || plate == nullptr ||
         !plate->has_printable_instances() || !plate->can_slice() || plate->is_slice_result_valid() ||
@@ -11841,6 +11848,10 @@ void Plater::priv::slice_ahead()
         background_process.get_current_plate() != plate || q->is_background_process_update_scheduled() || background_process.finished() ||
         view3D->get_canvas3d()->get_gizmos_manager().get_current_type() != GLGizmosManager::Undefined || wxGetPowerType() == wxPOWER_BATTERY)
         return;
+    // As before the slice that the user asks for: automatic brims read these tables.
+    const DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
+    Model::setExtruderParams(config, wxGetApp().preset_bundle->filament_presets.size());
+    Model::setPrintSpeedTable(config, partplate_list.get_current_fff_print().config());
     if (background_process.start_ahead())
         BOOST_LOG_TRIVIAL(info) << "slicing ahead: started";
 }

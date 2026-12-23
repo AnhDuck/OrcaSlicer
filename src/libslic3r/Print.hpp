@@ -1438,6 +1438,9 @@ public:
     // follow in the thread that calls apply(): it puts all of this aside until process() finds it.
     void process_plate_ahead(const std::function<void()> &export_gcode);
     void hide_plate_ahead();
+    // Makes what was calculated ahead part of the slice that the user asks for. To be called before process(), in the thread that
+    // calls apply(), as apply() may read all of this while process() runs.
+    void take_ahead();
     // Whether even the G-code has been made ahead.
     bool is_plate_ahead_finished() const { return m_plate_ahead && m_plate_ahead->hidden && m_plate_ahead->steps.test(psGCodeExport); }
     // Whether the slice that is running was not asked for. Plugins are not told of it.
@@ -1610,6 +1613,8 @@ private:
         std::vector<PrintStateBase::Warning> warnings[psCount];
     };
     std::unique_ptr<PlateAhead> m_plate_ahead;
+    // take_ahead() has found the G-code, so that process() has nothing to do unless something is invalidated in between.
+    bool m_taken_ahead { false };
     PlateIdentity plate_identity() const
         { return { m_plate_index, m_origin, m_plate_name, m_machine, m_no_check, m_calib_params.mode == CalibMode::Calib_None }; }
     void swap_config(SlicedConfig &other);

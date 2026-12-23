@@ -663,6 +663,7 @@ TEST_CASE("Slicing ahead calculates only the steps of the objects and tells no p
     CHECK(events == 0);
 
     // The slice that follows is an ordinary one.
+    print.take_ahead();
     print.process();
     CHECK(print.is_step_done(psSkirtBrim));
     CHECK(events > 0);
@@ -694,6 +695,7 @@ TEST_CASE("What was sliced ahead is kept only while nothing changes", "[Print][S
         CHECK_FALSE(print.objects().front()->is_step_done(posSlice));
     }
     SECTION("After the slice that was asked for, a change costs only the steps it concerns") {
+        print.take_ahead();
         print.process();
         DynamicPrintConfig changed = config;
         changed.set_deserialize_strict("skirt_loops", "3");
@@ -741,6 +743,7 @@ TEST_CASE("G-code made ahead is that of the slice that was asked for", "[Print][
         slice_ahead();
         CHECK(print.is_plate_ahead_finished());
         CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_UNCHANGED);
+        print.take_ahead();
         print.process();
         CHECK(events == 2);
         CHECK(print.finished());
@@ -759,12 +762,14 @@ TEST_CASE("G-code made ahead is that of the slice that was asked for", "[Print][
         finish = true;
         slice_ahead();
         CHECK(print.is_plate_ahead_finished());
+        print.take_ahead();
         print.process();
         CHECK(print.finished());
     }
     SECTION("Stopped before the G-code, then asked for") {
         finish = false;
         slice_ahead();
+        print.take_ahead();
         print.process();
         CHECK(print.is_step_done(psSkirtBrim));
         CHECK_FALSE(print.finished());
@@ -775,8 +780,39 @@ TEST_CASE("G-code made ahead is that of the slice that was asked for", "[Print][
         changed.set_deserialize_strict("skirt_loops", "3");
         CHECK(print.apply(model, changed) == PrintBase::APPLY_STATUS_INVALIDATED);
         CHECK_FALSE(print.is_plate_ahead_finished());
+        print.take_ahead();
         print.process();
         CHECK_FALSE(print.finished());
+    }
+    SECTION("The G-code was not kept") {
+        slice_ahead();
+        // Another plate was sliced ahead in between.
+        slice_ahead();
+        CHECK(print.is_plate_ahead_finished());
+        print.take_ahead();
+        print.process();
+        CHECK(print.finished());
+    }
+    SECTION("The object was renamed") {
+        slice_ahead();
+        model.objects.front()->name = "another name";
+        CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_INVALIDATED);
+        CHECK_FALSE(print.is_plate_ahead_finished());
+        print.take_ahead();
+        print.process();
+        model.objects.front()->name = "a third name";
+        CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_UNCHANGED);
+    }
+    SECTION("Custom G-code reads the clock") {
+        DynamicPrintConfig changed = config;
+        changed.set_deserialize_strict("machine_start_gcode", "; second layer {if layer_num[0] > 1}{hour}{endif}");
+        print.apply(model, changed);
+        slice_ahead();
+        CHECK_FALSE(print.is_plate_ahead_finished());
+        changed.set_deserialize_strict("machine_start_gcode", "; at the second hour {if 1 > 0}1{endif}");
+        print.apply(model, changed);
+        slice_ahead();
+        CHECK(print.is_plate_ahead_finished());
     }
     SECTION("The plate was moved") {
         slice_ahead();
@@ -790,6 +826,7 @@ TEST_CASE("G-code made ahead is that of the slice that was asked for", "[Print][
         changed.option<ConfigOptionFloats>("wipe_tower_x", true)->values = {15., 165.};
         CHECK(print.apply(model, changed) == PrintBase::APPLY_STATUS_INVALIDATED);
         CHECK_FALSE(print.is_plate_ahead_finished());
+        print.take_ahead();
         print.process();
         CHECK(print.full_print_config().option<ConfigOptionFloats>("wipe_tower_x")->values.size() == 2);
     }

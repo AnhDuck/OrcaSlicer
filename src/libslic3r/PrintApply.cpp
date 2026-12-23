@@ -1356,6 +1356,16 @@ void Print::update_shrinkage_compensation(size_t num_extruders, std::vector<int>
         set_compensation(extruders.front());
 }
 
+static bool same_names(const Model &a, const Model &b)
+{
+    const auto same_volume = [](const ModelVolume *l, const ModelVolume *r) { return l->name == r->name; };
+    const auto same_object = [&same_volume](const ModelObject *l, const ModelObject *r) {
+        return l->name == r->name && l->input_file == r->input_file &&
+               std::equal(l->volumes.begin(), l->volumes.end(), r->volumes.begin(), r->volumes.end(), same_volume);
+    };
+    return std::equal(a.objects.begin(), a.objects.end(), b.objects.begin(), b.objects.end(), same_object);
+}
+
 Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_config, bool extruder_applied)
 {
 #ifdef _DEBUG
@@ -1709,6 +1719,10 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 
     // Grab the lock for the Print / PrintObject milestones.
 	std::scoped_lock<std::mutex> lock(this->state_mutex());
+
+    // Names get into the G-code and the warnings. A slice that was asked for stays valid with the old ones.
+    const bool renamed_ahead = !same_names(m_model, model) &&
+        (m_plate_ahead || std::any_of(m_objects.begin(), m_objects.end(), [](const PrintObject *object) { return object->m_ahead_steps.any(); }));
 
     // The device-owned AMS inventory, reported capabilities and the keys the static PrintConfig lacks feed filament
     // grouping, so a change to any of them invalidates the grouping steps.
@@ -2381,7 +2395,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         update_filament_self_index_cache();
     }
 
-    if (m_plate_ahead && m_plate_ahead->plate != this->plate_identity())
+    if (renamed_ahead || (m_plate_ahead && m_plate_ahead->plate != this->plate_identity()))
         update_apply_status(true);
     if (apply_status != APPLY_STATUS_UNCHANGED) {
         m_plate_ahead.reset();

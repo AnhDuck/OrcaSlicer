@@ -713,7 +713,9 @@ double BackgroundSlicingProcess::stop_ahead()
 
 BackgroundSlicingProcess::AheadGCode::~AheadGCode()
 {
-    boost::nowide::remove(path.c_str());
+    // The export leaves the others when it is stopped or fails.
+    for (const char *suffix : {"", ".tmp", ".tmp.postprocess", ".tmp.preheat"})
+        boost::nowide::remove((path + suffix).c_str());
 }
 
 bool BackgroundSlicingProcess::take_ahead_gcode()
@@ -789,6 +791,8 @@ bool BackgroundSlicingProcess::start()
         return false;
     if (!this->idle())
         throw Slic3r::RuntimeError("Cannot start a background task, the worker thread is not idle.");
+    if (m_print == m_fff_print)
+        m_fff_print->take_ahead();
     m_state = STATE_STARTED;
     m_print->set_cancel_callback([this]() { this->stop_internal(); });
     lck.unlock();
