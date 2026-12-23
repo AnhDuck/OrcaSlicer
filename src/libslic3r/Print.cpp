@@ -37,6 +37,7 @@
 #include <chrono>
 #include <optional>
 #include "GCode/GCodeProcessor.hpp"
+#include "GCode/SeamPlacer.hpp"
 #include "GCode/ThumbnailData.hpp"
 #include "ExtrusionEntity.hpp"
 #include <math.h>
@@ -3808,6 +3809,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         else if (objects.size() > 1)
             parallel_for_first_error(objects.size(), 1, [&process, &objects](size_t i) { process(objects[i]); });
     };
+    // The seams need this after the steps below, which leave some cores idle.
+    const auto seam_preparation = SeamPlacer::prepare_ahead(*this);
     if (!use_cache) {
         // Fire the SlicingPipeline hook for `obj` iff it just (re)computed `pstep` this pass.
         auto hook_after = [this](PrintObject* obj, bool was_done, PrintObjectStep pstep, SlicingPipelineStepPlugin sstep) {
@@ -4342,6 +4345,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             BOOST_LOG_TRIVIAL(error) << boost::format("gcode path conflicts found between %1% and %2%")%conflictRes.value()._objName1 %conflictRes.value()._objName2;
         }
     }
+
+    SeamPlacer::finish(*seam_preparation);
 
     BOOST_LOG_TRIVIAL(info) << "Slicing process finished." << log_memory_info();
 

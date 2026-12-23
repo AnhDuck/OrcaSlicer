@@ -1655,3 +1655,53 @@ TEST_CASE("Objects that share their layers get the seams of the object that owns
     // Proves that the case is covered.
     CHECK(sharing == 2);
 }
+
+TEST_CASE("Seams are the same whether or not the visibility was prepared while slicing", "[SeamPlacer]")
+{
+    const std::string seam_position = GENERATE("aligned", "aligned_back", "nearest");
+    CAPTURE(seam_position);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict("seam_position", seam_position);
+
+    // Two balls that hide a part of each other, with enough triangles to be decimated first.
+    indexed_triangle_set balls = its_make_sphere(5., PI / 90.);
+    REQUIRE(balls.indices.size() > SeamPlacer::fast_decimation_triangle_count_target);
+    indexed_triangle_set other = balls;
+    its_translate(other, Vec3f(11.f, 3.f, 0.f));
+    its_merge(balls, other);
+    Model model;
+    Print print;
+    Test::init_print({TriangleMesh(std::move(balls))}, print, model, config);
+
+    const auto seams = [&print] {
+        SeamPlacer placer;
+        placer.init(print, [] {});
+        std::vector<std::pair<size_t, float>> out;
+        for (const PrintObjectSeamData::LayerSeams &layer : placer.m_seam_per_object.at(print.objects().front()).layers)
+            for (const SeamPlacerImpl::SeamCandidate &point : layer.points)
+                out.emplace_back(point.perimeter.seam_index, point.visibility);
+        return out;
+    };
+    print.process();
+    const auto prepared = seams();
+    const auto again    = seams();
+
+    // A print without visibility drops what was prepared for the other.
+    DynamicPrintConfig rear = config;
+    rear.set_deserialize_strict("seam_position", "back");
+    Model other_model;
+    Print other_print;
+    Test::init_print({TriangleMesh(its_make_cube(5, 5, 1))}, other_print, other_model, rear);
+    other_print.process();
+    const auto not_prepared = seams();
+
+    // Given up right after its start.
+    SeamPlacer::prepare_ahead(print);
+    const auto given_up = seams();
+
+    REQUIRE_FALSE(not_prepared.empty());
+    CHECK(std::any_of(not_prepared.begin(), not_prepared.end(), [&](const auto &point) { return point.second < 0.9f; }));
+    CHECK(prepared == not_prepared);
+    CHECK(again == not_prepared);
+    CHECK(given_up == not_prepared);
+}

@@ -33,7 +33,7 @@ class Grid;
 
 namespace SeamPlacerImpl {
 
-
+class OcclusionPreparation;
 struct GlobalModelInfo;
 struct SeamComparator;
 
@@ -163,6 +163,11 @@ public:
 
   //The following data structures hold all perimeter points for all PrintObject.
   std::unordered_map<const PrintObject*, PrintObjectSeamData> m_seam_per_object;
+
+  // Starts the part of init() that depends on nothing but the shape of the objects, on cores that the slicing leaves idle.
+  // finish() waits for it, dropping the last reference before that ends it early.
+  static std::shared_ptr<SeamPlacerImpl::OcclusionPreparation> prepare_ahead(const Print &print);
+  static void finish(SeamPlacerImpl::OcclusionPreparation &preparation);
 
   void init(const Print &print, std::function<void(void)> throw_if_canceled_func);
 

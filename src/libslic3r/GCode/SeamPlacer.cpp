@@ -18,6 +18,9 @@
 #include "tbb/blocked_range.h"
 #include "tbb/parallel_invoke.h"
 #include "tbb/parallel_reduce.h"
+#include "tbb/info.h"
+#include "tbb/task_arena.h"
+#include "tbb/task_group.h"
 #include <array>
 #include <atomic>
 #include <Eigen/Geometry>
@@ -33,6 +36,7 @@
 #include <functional>
 #include <numeric>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <algorithm>
 #include <limits>
@@ -749,12 +753,21 @@ struct PaintedContour {
 };
 
 // structure to store global information about the model - occlusion hits, enforcers, blockers
-struct GlobalModelInfo {
+// Samples of an object's surface and how visible they are.
+struct MeshOcclusion {
   TriangleSetSamples mesh_samples;
   std::unique_ptr<const SamplesVisibility> mesh_samples_visibility;
   CoordinateFunctor mesh_samples_coordinate_functor;
   KDTreeIndirect<3, float, CoordinateFunctor> mesh_samples_tree { CoordinateFunctor { } };
   float mesh_samples_radius;
+#ifdef DEBUG_FILES
+  indexed_triangle_set debug_mesh;
+#endif
+};
+
+struct GlobalModelInfo {
+  // Set if the seam position takes visibility into account.
+  std::shared_ptr<const MeshOcclusion> occlusion;
 
   indexed_triangle_set enforcers;
   indexed_triangle_set blockers;
@@ -799,7 +812,7 @@ struct GlobalModelInfo {
   }
 
   std::vector<size_t> samples_near(const Vec3f &position) const {
-    return find_nearby_points(mesh_samples_tree, position, mesh_samples_radius);
+    return find_nearby_points(occlusion->mesh_samples_tree, position, occlusion->mesh_samples_radius);
   }
 
   // From the samples near the position.
@@ -813,15 +826,16 @@ struct GlobalModelInfo {
       return std::abs(orig_to_point.dot(plane_normal));
     };
 
+    const float mesh_samples_radius = occlusion->mesh_samples_radius;
     float total_weight = 0;
     float total_visibility = 0;
     for (size_t sample_idx : points) {
-      Vec3f sample_point = this->mesh_samples.positions[sample_idx];
-      Vec3f sample_normal = this->mesh_samples.normals[sample_idx];
+      Vec3f sample_point = occlusion->mesh_samples.positions[sample_idx];
+      Vec3f sample_normal = occlusion->mesh_samples.normals[sample_idx];
 
       float weight = mesh_samples_radius - compute_dist_to_plane(position, sample_point, sample_normal);
       weight += (mesh_samples_radius - (position - sample_point).norm());
-      total_visibility += weight * (*mesh_samples_visibility)[sample_idx];
+      total_visibility += weight * (*occlusion->mesh_samples_visibility)[sample_idx];
       total_weight += weight;
     }
 
@@ -865,8 +879,9 @@ struct GlobalModelInfo {
         return;
       }
 
+      const TriangleSetSamples &mesh_samples = occlusion->mesh_samples;
       for (size_t i = 0; i < mesh_samples.positions.size(); ++i) {
-        float visibility = (*mesh_samples_visibility)[i];
+        float visibility = (*occlusion->mesh_samples_visibility)[i];
         Vec3f color = value_to_rgbf(0.0f, 1.0f, visibility);
         fprintf(fp, "v %f %f %f  %f %f %f\n",
                 mesh_samples.positions[i](0), mesh_samples.positions[i](1), mesh_samples.positions[i](2),
@@ -1570,30 +1585,50 @@ void process_perimeter_polygon(const Polygon &orig_polygon, float z_coord, const
 }
 
 // Computes all global model info - transforms object, performs raycasting
-void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
-                              std::function<void(void)> throw_if_canceled,
-                              SeamPosition seam_position = spAligned) {
+// Everything the occlusion of an object depends on: its shape, how it stands and the preference for its back.
+struct OcclusionInput {
+  struct Volume {
+    std::shared_ptr<const TriangleMesh> mesh;
+    Transform3d matrix;
+    bool negative;
+  };
+  std::vector<Volume> volumes;
+  Transform3d obj_transform;
+  SeamPosition seam_position;
+
+  OcclusionInput(const PrintObject &po) : obj_transform(po.trafo_sliced()), seam_position(po.config().seam_position.value) {
+    for (const ModelVolume *model_volume : po.model_object()->volumes)
+      if (model_volume->type() == ModelVolumeType::MODEL_PART || model_volume->type() == ModelVolumeType::NEGATIVE_VOLUME)
+        volumes.push_back({ model_volume->mesh_ptr(), model_volume->get_matrix(), model_volume->type() == ModelVolumeType::NEGATIVE_VOLUME });
+  }
+
+  static bool needed(SeamPosition seam_position) {
+    return seam_position == spAligned || seam_position == spNearest || seam_position == spAlignedBack;
+  }
+
+  size_t triangles_count() const {
+    size_t count = 0;
+    for (const Volume &volume : volumes)
+      count += volume.mesh->its.indices.size();
+    return count;
+  }
+};
+
+std::shared_ptr<const MeshOcclusion> compute_global_occlusion(const OcclusionInput &input, const std::function<void(void)> &throw_if_canceled) {
+  auto occlusion = std::make_shared<MeshOcclusion>();
+  MeshOcclusion &result = *occlusion;
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: gather occlusion meshes: start";
-  auto obj_transform = po->trafo_sliced();
   indexed_triangle_set triangle_set;
   indexed_triangle_set negative_volumes_set;
   //add all parts
-  for (const ModelVolume *model_volume : po->model_object()->volumes) {
-    if (model_volume->type() == ModelVolumeType::MODEL_PART
-        || model_volume->type() == ModelVolumeType::NEGATIVE_VOLUME) {
-      auto model_transformation = model_volume->get_matrix();
-      indexed_triangle_set model_its = model_volume->mesh().its;
-      // ORCA fix (not related to Precise Seam, discovered during its development):
-      // Mirror transforms have negative determinant which flips triangle winding.
-      // fix_left_handed=true swaps indices to keep normals pointing outward.
-      its_transform(model_its, model_transformation, true);
-      if (model_volume->type() == ModelVolumeType::MODEL_PART) {
-        its_merge(triangle_set, model_its);
-      } else {
-        its_merge(negative_volumes_set, model_its);
-      }
-    }
+  for (const OcclusionInput::Volume &volume : input.volumes) {
+    indexed_triangle_set model_its = volume.mesh->its;
+    // ORCA fix (not related to Precise Seam, discovered during its development):
+    // Mirror transforms have negative determinant which flips triangle winding.
+    // fix_left_handed=true swaps indices to keep normals pointing outward.
+    its_transform(model_its, volume.matrix, true);
+    its_merge(volume.negative ? negative_volumes_set : triangle_set, model_its);
   }
   throw_if_canceled();
 
@@ -1602,8 +1637,8 @@ void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
 
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: decimate: start";
-  its_short_edge_collpase(triangle_set, SeamPlacer::fast_decimation_triangle_count_target);
-  its_short_edge_collpase(negative_volumes_set, SeamPlacer::fast_decimation_triangle_count_target);
+  its_short_edge_collpase(triangle_set, SeamPlacer::fast_decimation_triangle_count_target, throw_if_canceled);
+  its_short_edge_collpase(negative_volumes_set, SeamPlacer::fast_decimation_triangle_count_target, throw_if_canceled);
 
   size_t negative_volumes_start_index = triangle_set.indices.size();
   its_merge(triangle_set, negative_volumes_set);
@@ -1611,7 +1646,7 @@ void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
   // Object-level transform may include mirroring (negative determinant),
   // which inverts triangle winding. fix_left_handed=true corrects this
   // so visibility ray sampling sees outward-facing normals.
-  its_transform(triangle_set, obj_transform, true);
+  its_transform(triangle_set, input.obj_transform, true);
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: decimate: end";
 
@@ -1654,14 +1689,151 @@ void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: build AABB tree: end";
 #ifdef DEBUG_FILES
-  const indexed_triangle_set debug_mesh = triangle_set;
+  result.debug_mesh = triangle_set;
 #endif
   result.mesh_samples_visibility = std::make_unique<SamplesVisibility>(std::move(raycasting_tree), std::move(triangle_set), result.mesh_samples,
-                                                                       negative_volumes_start_index, seam_position);
-#ifdef DEBUG_FILES
-  result.debug_export(debug_mesh);
-#endif
+                                                                       negative_volumes_start_index, input.seam_position);
+  return occlusion;
 }
+
+// The occlusion of the largest objects of the plate sliced last. It outlives the slicing, as most settings do not affect it.
+class OcclusionCache {
+public:
+  class Entry {
+  public:
+    explicit Entry(const OcclusionInput &input) : m_obj_transform(input.obj_transform), m_seam_position(input.seam_position) {
+      for (const OcclusionInput::Volume &volume : input.volumes)
+        m_volumes.push_back({ volume.mesh, volume.matrix, volume.negative });
+    }
+
+    bool matches(const OcclusionInput &input) const {
+      return m_seam_position == input.seam_position && m_obj_transform.matrix() == input.obj_transform.matrix() &&
+             std::equal(m_volumes.begin(), m_volumes.end(), input.volumes.begin(), input.volumes.end(),
+                        [](const Volume &mine, const OcclusionInput::Volume &other) {
+                          // The meshes never change. One that is gone equals none.
+                          return ! mine.mesh.owner_before(other.mesh) && ! other.mesh.owner_before(mine.mesh) &&
+                                 mine.negative == other.negative && mine.matrix.matrix() == other.matrix.matrix();
+                        });
+    }
+
+    // The occlusion, computed unless it is there. Waits for another thread that is at it.
+    std::shared_ptr<const MeshOcclusion> get(const OcclusionInput &input, const std::function<void(void)> &throw_if_canceled) {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      this->compute(input, throw_if_canceled);
+      return m_occlusion;
+    }
+
+    // The same ahead of time, unless another thread is at it.
+    void prepare(const OcclusionInput &input, const std::function<void(void)> &throw_if_canceled) {
+      if (std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock); lock.owns_lock())
+        this->compute(input, throw_if_canceled);
+    }
+
+  private:
+    struct Volume {
+      std::weak_ptr<const TriangleMesh> mesh;
+      Transform3d matrix;
+      bool negative;
+    };
+
+    void compute(const OcclusionInput &input, const std::function<void(void)> &throw_if_canceled) {
+      // Isolated, so that this thread does not take up another task that waits for the lock it holds.
+      if (m_occlusion == nullptr)
+        tbb::this_task_arena::isolate([&] { m_occlusion = compute_global_occlusion(input, throw_if_canceled); });
+    }
+
+    std::vector<Volume> m_volumes;
+    Transform3d m_obj_transform;
+    SeamPosition m_seam_position;
+    std::mutex m_mutex;
+    std::shared_ptr<const MeshOcclusion> m_occlusion;
+  };
+
+  static OcclusionCache& instance() {
+    static OcclusionCache cache;
+    return cache;
+  }
+
+  // Keeps the entries of these objects only and adds the missing ones.
+  std::vector<std::shared_ptr<Entry>> set(const std::vector<OcclusionInput> &inputs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<std::shared_ptr<Entry>> entries;
+    for (const OcclusionInput &input : inputs) {
+      std::shared_ptr<Entry> entry = find(m_entries, input);
+      if (entry == nullptr)
+        entry = find(entries, input);
+      entries.push_back(entry == nullptr ? std::make_shared<Entry>(input) : entry);
+    }
+    m_entries = entries;
+    return entries;
+  }
+
+  std::shared_ptr<const MeshOcclusion> get(const OcclusionInput &input, const std::function<void(void)> &throw_if_canceled) {
+    std::shared_ptr<Entry> entry;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      entry = find(m_entries, input);
+    }
+    return entry == nullptr ? compute_global_occlusion(input, throw_if_canceled) : entry->get(input, throw_if_canceled);
+  }
+
+private:
+  static std::shared_ptr<Entry> find(const std::vector<std::shared_ptr<Entry>> &entries, const OcclusionInput &input) {
+    const auto it = std::find_if(entries.begin(), entries.end(), [&input](const std::shared_ptr<Entry> &entry) { return entry->matches(input); });
+    return it == entries.end() ? nullptr : *it;
+  }
+
+  std::mutex m_mutex;
+  std::vector<std::shared_ptr<Entry>> m_entries;
+};
+
+// Computes the occlusion of the largest objects on cores that the slicing leaves idle.
+class OcclusionPreparation {
+public:
+  explicit OcclusionPreparation(const Print &print) : m_arena(std::min(4, tbb::info::default_concurrency()), 1, tbb::task_arena::priority::low) {
+    std::vector<OcclusionInput> inputs;
+    for (const PrintObject *po : print.objects())
+      if (po->get_shared_object() == nullptr && OcclusionInput::needed(po->config().seam_position.value)) {
+        OcclusionInput input(*po);
+        // Without decimation it takes a few milliseconds.
+        if (input.triangles_count() > SeamPlacer::fast_decimation_triangle_count_target)
+          inputs.emplace_back(std::move(input));
+      }
+    constexpr size_t max_objects = 8;
+    if (inputs.size() > max_objects) {
+      std::stable_sort(inputs.begin(), inputs.end(), [](const OcclusionInput &l, const OcclusionInput &r) { return l.triangles_count() > r.triangles_count(); });
+      inputs.erase(inputs.begin() + max_objects, inputs.end());
+    }
+    const std::vector<std::shared_ptr<OcclusionCache::Entry>> entries = OcclusionCache::instance().set(inputs);
+    if (! inputs.empty())
+      m_arena.execute([this, &inputs, &entries] {
+        for (size_t i = 0; i < inputs.size(); ++i)
+          m_tasks.run([this, input = std::move(inputs[i]), entry = entries[i]] {
+            try {
+              entry->prepare(input, [this] {
+                if (m_abandoned)
+                  throw CanceledException();
+              });
+            } catch (...) {
+              // The seam placer computes it again and reports the error, if there is one.
+            }
+          });
+      });
+  }
+
+  // Ends the work early if the slicing did not get to finish().
+  ~OcclusionPreparation() {
+    m_abandoned = true;
+    this->finish();
+  }
+
+  void finish() { m_arena.execute([this] { m_tasks.wait(); }); }
+
+private:
+  std::atomic<bool> m_abandoned { false };
+  tbb::task_arena m_arena;
+  tbb::task_group m_tasks;
+};
 
 // Appends the contour of painted triangles without T-joints (shared vertices): their edges used by one
 // triangle only. Paint lies to the left of an edge in the triangle's counterclockwise order.
@@ -2273,7 +2445,7 @@ void SeamPlacer::calculate_candidates_visibility(const PrintObject *po,
                         samples.clear();
                         for (const auto &perimeter_point : points)
                           for (size_t sample_idx : samples.emplace_back(global_model_info.samples_near(perimeter_point.position)))
-                            global_model_info.mesh_samples_visibility->prepare(sample_idx);
+                            global_model_info.occlusion->mesh_samples_visibility->prepare(sample_idx);
                         for (size_t i = 0; i < points.size(); ++i)
                           points[i].visibility = global_model_info.calculate_point_visibility(points[i].position, samples[i]);
                       }
@@ -2712,6 +2884,14 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
 
 }
 
+std::shared_ptr<SeamPlacerImpl::OcclusionPreparation> SeamPlacer::prepare_ahead(const Print &print) {
+  return std::make_shared<SeamPlacerImpl::OcclusionPreparation>(print);
+}
+
+void SeamPlacer::finish(SeamPlacerImpl::OcclusionPreparation &preparation) {
+  preparation.finish();
+}
+
 void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_canceled_func) {
   using namespace SeamPlacerImpl;
   m_seam_per_object.clear();
@@ -2776,8 +2956,11 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
       }
 
       throw_if_canceled_func();
-      if (configured_seam_preference == spAligned || configured_seam_preference == spNearest || configured_seam_preference == spAlignedBack) {
-        compute_global_occlusion(global_model_info, po, throw_if_canceled_func, configured_seam_preference);
+      if (OcclusionInput::needed(configured_seam_preference)) {
+        global_model_info.occlusion = OcclusionCache::instance().get(OcclusionInput(*po), throw_if_canceled_func);
+#ifdef DEBUG_FILES
+        global_model_info.debug_export(global_model_info.occlusion->debug_mesh);
+#endif
       }
       throw_if_canceled_func();
 
