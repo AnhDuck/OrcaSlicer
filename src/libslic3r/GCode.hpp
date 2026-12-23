@@ -545,6 +545,22 @@ protected:
         const size_t                     single_object_idx = size_t(-1),
         // BBS
         const bool                       prime_extruder = false);
+    // What a generator that looked ahead found out about a layer, for process_layer() to look up.
+    struct LayerAnswers
+    {
+        AvoidCrossingPerimeters::Answers      travels;
+        ExtrusionQualityEstimator::Answers    overhangs;
+        RetractWhenCrossingPerimeters::Answers inside_infill;
+    };
+    void set_layer_answers(LayerAnswers *answers, bool record);
+    // Whether process_layer() can run on copies of the generator, on other threads and ahead of time.
+    bool can_look_ahead(const Print &print, const ToolOrdering &tool_ordering) const;
+    // A copy to run process_layer() on ahead of the generator, only for the LayerAnswers it leaves behind: its G-code
+    // is incomplete. It shares nothing that either of them changes.
+    std::unique_ptr<GCode> copy_for_lookahead() const;
+    // Hands out such copies.
+    class Lookahead;
+
     // Process all layers of all objects (non-sequential mode) with a parallel pipeline:
     // Generate G-code, run the filters (vase mode, cooling buffer), run the G-code analyser
     // and export G-code into file.
@@ -712,7 +728,7 @@ protected:
 
     std::set<ObjectInstanceID>      m_objsWithBrim; // indicates the object instances with brim
     // Cache for custom seam enforcers/blockers for each layer.
-    SeamPlacer                          m_seam_placer;
+    std::shared_ptr<SeamPlacer>         m_seam_placer{ std::make_shared<SeamPlacer>() };
 
     // One stop of the island-level tour: consecutive islands of a single instance. An instance
     // can have several visits per layer when its islands are toured non-consecutively.
@@ -961,6 +977,11 @@ protected:
     Print *m_print{nullptr};
 
     std::vector<const PrintObject*> m_printed_objects;
+
+    // This is a copy made by copy_for_lookahead().
+    bool m_looks_ahead{false};
+    // Such a copy leaves the moves to and on the wipe tower out, which the original makes.
+    bool m_leaves_wipe_tower_out{false};
 
     // Processor
     GCodeProcessor m_processor;

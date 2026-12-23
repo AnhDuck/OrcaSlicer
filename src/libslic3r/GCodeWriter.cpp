@@ -102,6 +102,18 @@ bool GCodeWriter::supports_separate_travel_acceleration(GCodeFlavor flavor)
     return (flavor == gcfRepetier || flavor == gcfMarlinFirmware ||  flavor == gcfRepRapFirmware);
 }
 
+void GCodeWriter::look_ahead_from(const GCodeWriter &source)
+{
+    *this = source;
+    m_own_shared_axes = std::make_shared<Extruder::SharedAxes>(
+        m_filament_extruders.empty() ? Extruder::SharedAxes() : m_filament_extruders.front().shared_axes());
+    for (Extruder &extruder : m_filament_extruders)
+        extruder.rebind(&config, m_own_shared_axes.get());
+    for (Extruder *&extruder : m_curr_filament_extruder)
+        if (extruder != nullptr)
+            extruder = m_filament_extruders.data() + (extruder - source.m_filament_extruders.data());
+}
+
 void GCodeWriter::apply_print_config(const PrintConfig &print_config)
 {
     this->config.apply(print_config, true);

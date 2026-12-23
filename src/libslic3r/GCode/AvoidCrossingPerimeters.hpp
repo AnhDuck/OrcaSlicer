@@ -7,7 +7,9 @@
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/BoundingBox.hpp"
+#include <cstddef>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 #include "libslic3r/MultiMaterialSegmentation.hpp"
 
@@ -23,9 +25,9 @@ class AvoidCrossingPerimeters
 public:
     // Routing around the objects vs. inside a single object.
     void        use_external_mp(bool use = true) { m_use_external_mp = use; };
-    bool        used_external_mp() { return m_use_external_mp; }
+    bool        used_external_mp() const { return m_use_external_mp; }
     void        use_external_mp_once()  { m_use_external_mp_once = true; }
-    bool        used_external_mp_once() { return m_use_external_mp_once; }
+    bool        used_external_mp_once() const { return m_use_external_mp_once; }
     void        disable_once()          { m_disabled_once = true; }
     bool        disabled_once() const   { return m_disabled_once; }
     void        reset_once_modifiers()  { m_use_external_mp_once = false; m_disabled_once = false; }
@@ -55,6 +57,36 @@ public:
     // The outlines of the layers about to be printed. Those of any other layer are computed when they are needed.
     void        set_precomputed_layers(std::vector<LayerOutlinesPtr> &&layers) { m_precomputed_layers = std::move(layers); }
 
+    // Travels planned by a generator that looked ahead. A travel is looked up by all it depends on, so a guess that was
+    // wrong is never used, only planned again.
+    struct Question {
+        const Layer *layer { nullptr };
+        // The layer init_layer() was called for, and the one the boundary was made for.
+        const Layer *outlines_layer { nullptr };
+        const Layer *boundary_layer { nullptr };
+        bool         external { false };
+        bool         z_lift { false };
+        bool         detour_percent { false };
+        double       max_detour { 0. };
+        Point        origin;
+        Point        start;
+        Point        end;
+        // Of the boundary before planning, undefined for none.
+        BoundingBox  boundary_bbox;
+
+        bool operator==(const Question &rhs) const;
+    };
+    struct QuestionHash { size_t operator()(const Question &q) const noexcept; };
+    struct Answer {
+        Polyline     travel;
+        bool         could_be_wipe_disabled { false };
+        const Layer *boundary_layer { nullptr };
+        BoundingBox  boundary_bbox;
+    };
+    using Answers = std::unordered_map<Question, Answer, QuestionHash>;
+    // Looks travels up in `answers` until told otherwise, and adds those missing if `record`.
+    void        set_answers(Answers *answers, bool record) { m_answers = answers; m_record = record; }
+
     void        init_layer(const Layer &layer);
 
     Polyline    travel_to(const GCode& gcodegen, const Point& point)
@@ -74,11 +106,19 @@ public:
         std::vector<std::vector<float>> boundaries_params;
         // Used for detection of intersection between line and any polygon from boundaries
         EdgeGrid::Grid                  grid;
+        // The layer it was made for and the box of its grid; null and undefined for none.
+        const Layer                    *layer { nullptr };
+        BoundingBox                     grid_bbox;
+        // Only the two above are up to date: the last travel was looked up and not planned.
+        bool                            outdated { false };
 
         void clear()
         {
             boundaries.clear();
             boundaries_params.clear();
+            layer     = nullptr;
+            grid_bbox = BoundingBox();
+            outdated  = false;
         }
     };
 
@@ -91,6 +131,10 @@ private:
     bool           m_disabled_once { true };
 
     LayerOutlinesPtr outlines_of(const Layer &layer) const;
+    Polyline         plan_travel(const GCode &gcodegen, const Question &question, bool *could_be_wipe_disabled);
+
+    Answers       *m_answers { nullptr };
+    bool           m_record { false };
 
     std::vector<LayerOutlinesPtr> m_precomputed_layers;
     // Of the layer that init_layer() was last called for.

@@ -3881,6 +3881,80 @@ TEST_CASE("Overhang data computed for another layer is not used", "[ExtrusionPro
     check_identical(estimate_walls(precomputed, cage.object, *cage.layer), expected);
 }
 
+TEST_CASE("Walls estimated by a generator that looked ahead are looked up only for the same question", "[ExtrusionProcessor]")
+{
+    const SlicedCage cage;
+    const Layer     *one_below = cage.layer->lower_layer;
+    REQUIRE(one_below != nullptr);
+    REQUIRE(one_below->lower_layer != nullptr);
+
+    ExtrusionQualityEstimator plain;
+    plain.prepare_for_new_layer(cage.object, cage.layer);
+    const Walls expected = estimate_walls(plain, cage.object, *cage.layer);
+    ExtrusionQualityEstimator two_below;
+    two_below.prepare_for_new_layer(cage.object, one_below);
+    const Walls other = estimate_walls(two_below, cage.object, *cage.layer);
+    REQUIRE(any_difference(other, expected));
+
+    ExtrusionQualityEstimator::Answers answers;
+    ExtrusionQualityEstimator ahead;
+    ahead.set_answers(&answers, true);
+    ahead.prepare_for_new_layer(cage.object, cage.layer);
+    check_identical(estimate_walls(ahead, cage.object, *cage.layer), expected);
+    REQUIRE_FALSE(answers.empty());
+
+    // The same walls over the same layer are looked up, over another layer they are measured.
+    const size_t answered = answers.size();
+    ExtrusionQualityEstimator generator;
+    generator.set_answers(&answers, false);
+    generator.prepare_for_new_layer(cage.object, cage.layer);
+    check_identical(estimate_walls(generator, cage.object, *cage.layer), expected);
+    generator.prepare_for_new_layer(cage.object, one_below);
+    check_identical(estimate_walls(generator, cage.object, *cage.layer), other);
+    CHECK(answers.size() == answered);
+
+    // Proves that the answers are used.
+    for (auto &[question, points] : answers)
+        points.clear();
+    generator.prepare_for_new_layer(cage.object, cage.layer);
+    CHECK(any_difference(estimate_walls(generator, cage.object, *cage.layer), expected));
+}
+
+TEST_CASE("The speed limit and the contour error are part of the question that a look-ahead answers", "[ExtrusionProcessor]")
+{
+    const SlicedCage                   cage;
+    const ConfigOptionPercents         overlaps({100, 75, 50, 25, 13, 0});
+    const ConfigOptionFloatsOrPercents speeds({FloatOrPercent{100, true}, FloatOrPercent{120, true}, FloatOrPercent{120, true},
+                                               FloatOrPercent{120, true}, FloatOrPercent{120, true}, FloatOrPercent{5, true}});
+    const ExtrusionPath *wall = nullptr;
+    for (const LayerRegion *region : cage.layer->regions())
+        for_each_extrusion_path(region->perimeters, [&](const ExtrusionPath &path) {
+            if (wall == nullptr && path.role() == erExternalPerimeter)
+                wall = &path;
+        });
+    REQUIRE(wall != nullptr);
+
+    ExtrusionQualityEstimator::Answers answers;
+    ExtrusionQualityEstimator          estimator;
+    estimator.set_current_object(cage.object);
+    estimator.prepare_for_new_layer(cage.object, cage.layer);
+    const auto estimate = [&](float max_speed, float contour_error) {
+        return estimator.estimate_extrusion_quality(*wall, overlaps, speeds, caged_outer_wall_speed, caged_outer_wall_speed, false, -1.f,
+                                                    max_speed, contour_error);
+    };
+    const float limit = 2.f * caged_outer_wall_speed;
+    estimator.set_answers(&answers, true);
+    REQUIRE_FALSE(estimate(limit, 0.01f).empty());
+    REQUIRE(answers.size() == 1);
+    // An emptied answer shows whether it was used.
+    answers.begin()->second.clear();
+    estimator.set_answers(&answers, false);
+    CHECK(estimate(limit, 0.01f).empty());
+    CHECK_FALSE(estimate(1.5f * caged_outer_wall_speed, 0.01f).empty());
+    CHECK_FALSE(estimate(0.f, 0.01f).empty());
+    CHECK_FALSE(estimate(limit, 0.02f).empty());
+}
+
 // The curled edges that slow a wall down come from the layer below it too, not from a layer prepared before.
 TEST_CASE("Walls are slowed for the curled edges of the layer below them whichever layer was prepared before", "[ExtrusionProcessor][Regression]")
 {

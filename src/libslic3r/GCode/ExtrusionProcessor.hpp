@@ -573,6 +573,54 @@ class ExtrusionQualityEstimator
         return it == precomputed_layers.end() ? nullptr : &*it;
     }
 
+public:
+    // Paths estimated by a generator that looked ahead, by all an estimate depends on.
+    struct Question
+    {
+        const PrintObject           *object{nullptr};
+        // The layer below that the path is measured against.
+        const Layer                 *lower_layer{nullptr};
+        Points3                      points;
+        float                        width{0.f};
+        float                        height{0.f};
+        std::vector<double>          overlaps;
+        std::vector<FloatOrPercent>  speeds;
+        float                        ext_perimeter_speed{0.f};
+        float                        original_speed{0.f};
+        bool                         slowdown_for_curled_edges{false};
+        float                        fan_overlap_threshold{0.f};
+        float                        max_speed{0.f};
+        float                        contour_error{0.f};
+
+        bool operator==(const Question &rhs) const
+        {
+            return object == rhs.object && lower_layer == rhs.lower_layer && width == rhs.width && height == rhs.height &&
+                   ext_perimeter_speed == rhs.ext_perimeter_speed && original_speed == rhs.original_speed &&
+                   slowdown_for_curled_edges == rhs.slowdown_for_curled_edges &&
+                   fan_overlap_threshold == rhs.fan_overlap_threshold && max_speed == rhs.max_speed &&
+                   contour_error == rhs.contour_error && points == rhs.points && overlaps == rhs.overlaps &&
+                   // FloatOrPercent compares approximately, which would let another path's answer through.
+                   std::equal(speeds.begin(), speeds.end(), rhs.speeds.begin(), rhs.speeds.end(),
+                              [](const FloatOrPercent &l, const FloatOrPercent &r) { return l.value == r.value && l.percent == r.percent; });
+        }
+    };
+    struct QuestionHash
+    {
+        size_t operator()(const Question &q) const noexcept
+        {
+            size_t seed = q.points.size();
+            if (!q.points.empty())
+                for (const Point3 &p : {q.points.front(), q.points.back(), q.points[q.points.size() / 2]})
+                    seed = seed * 31 + Point3Hash()(p);
+            return seed;
+        }
+    };
+    using Answers = std::unordered_map<Question, std::vector<ProcessedPoint>, QuestionHash>;
+
+private:
+    Answers *answers{nullptr};
+    bool     record{false};
+
     template<typename T> static const T &or_empty(const std::shared_ptr<const T> &tree)
     {
         static const T empty;
@@ -784,6 +832,11 @@ public:
     // Takes the data computed ahead for the layer about to be generated, replacing the previous layer's.
     void set_precomputed_layers(std::vector<PrecomputedOverhangLayer> &&layers) { precomputed_layers = std::move(layers); }
 
+    std::vector<PrecomputedOverhangLayer> take_precomputed_layers() { return std::exchange(precomputed_layers, {}); }
+
+    // Looks paths up in `new_answers` until told otherwise, and adds those missing if `add_missing`.
+    void set_answers(Answers *new_answers, bool add_missing) { answers = new_answers; record = add_missing; }
+
     // Measures the layer against the layer below it. Not against the layer prepared before it: process_layer() skips
     // layers that need no overhang detection, e.g. where a height range modifier turns overhang speed off.
     void prepare_for_new_layer(const PrintObject * obj, const Layer *layer)
@@ -907,6 +960,36 @@ public:
                                                            // beyond it instead, except for curled edges.
                                                            float                               contour_error = 0.f)
     {
+        // Bridges and overhang walls keep their own speed.
+        if (max_speed <= 0.f || (path.role() != erExternalPerimeter && path.role() != erPerimeter))
+            max_speed = original_speed;
+        if (answers == nullptr)
+            return this->measure_extrusion_quality(path, overlaps, speeds, ext_perimeter_speed, original_speed,
+                                                   slowdown_for_curled_edges, fan_overlap_threshold, max_speed, contour_error);
+        Question question{current_object, prev_layer_sources[current_object], path.polyline.points, path.width, path.height,
+                          overlaps.values, speeds.values, ext_perimeter_speed, original_speed, slowdown_for_curled_edges,
+                          fan_overlap_threshold, max_speed, contour_error};
+        if (auto it = answers->find(question); it != answers->end())
+            return it->second;
+        std::vector<ProcessedPoint> out = this->measure_extrusion_quality(path, overlaps, speeds, ext_perimeter_speed, original_speed,
+                                                                          slowdown_for_curled_edges, fan_overlap_threshold,
+                                                                          max_speed, contour_error);
+        if (record)
+            answers->emplace(std::move(question), out);
+        return out;
+    }
+
+private:
+    std::vector<ProcessedPoint> measure_extrusion_quality(const ExtrusionPath                &path,
+                                                           const ConfigOptionPercents         &overlaps,
+                                                           const ConfigOptionFloatsOrPercents &speeds,
+                                                           float                               ext_perimeter_speed,
+                                                           float                               original_speed,
+                                                           bool                                slowdown_for_curled_edges,
+                                                           float                               fan_overlap_threshold,
+                                                           float                               max_speed,
+                                                           float                               contour_error)
+    {
         size_t                               speed_sections_count = std::min(overlaps.values.size(), speeds.values.size());
         std::vector<std::pair<float, float>> speed_sections;
         
@@ -933,9 +1016,6 @@ public:
             }
         }
 
-        // Bridges and overhang walls keep their own speed.
-        if (max_speed <= 0.f || (path.role() != erExternalPerimeter && path.role() != erPerimeter))
-            max_speed = original_speed;
         const auto is_speedup = [&](size_t i) {
             // The last point, at 100%, is the bridge speed or, with the slowdown for curled perimeters, the 87% target.
             // It is never a speed-up, so a fully unsupported wall keeps its path speed.
