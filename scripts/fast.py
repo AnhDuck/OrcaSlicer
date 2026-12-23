@@ -3,6 +3,7 @@
   fast.py build [TARGET...]            compile (default: OrcaSlicer), print the errors and the time taken
   fast.py quick                        compile with precompiled headers and put the program into builds/quick: only for trying
                                        and timing an idea, because its exceptions can crash (llvm/llvm-project#53486)
+  fast.py deps PACKAGE...              build these dependencies, for those that changed since the ones in FAST_WORK/deps
   fast.py install LABEL                put the compiled program into builds/LABEL
   fast.py check LABEL [-n ROUNDS]      every case against the official release: speed, CPU, memory, same G-code.
                                        By day without the cases marked "night" in cases.json, which resemble others
@@ -34,6 +35,10 @@ REPO = Path(__file__).resolve().parents[1]
 WORK = Path(os.environ.get("FAST_WORK", REPO.parent))
 BENCH = WORK / "bench"
 OUT = BENCH / "out"
+# Trees on different releases stand side by side, each with its own dependencies, build folder and official results.
+TREE = "" if REPO.name == "orca" else f"-{REPO.name}"
+BUILD = WORK / f"build{TREE}"
+RELEASE = BENCH / f"official-path{TREE}.txt"
 # One hidden console for all the processes of a job.
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -79,7 +84,8 @@ def build(targets, **settings):
     log = OUT / "build.txt"
     with open(log, "wb") as file:
         code = subprocess.run([sys.executable, str(BENCH / "build.py"), *targets], stdout=file, stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL, creationflags=HIDDEN, env={**os.environ, "JOBS": str(fast_limits.jobs()), **settings}).returncode
+                              stdin=subprocess.DEVNULL, creationflags=HIDDEN,
+                              env={**os.environ, "JOBS": str(fast_limits.jobs()), "SRC": REPO.name, "BDIR": BUILD.name, "DEPS": f"deps{TREE}", **settings}).returncode
     lines = log.read_text(errors="replace").splitlines()
     shown = 0
     for i, line in enumerate(lines):
@@ -91,7 +97,7 @@ def build(targets, **settings):
 
 
 def quick():
-    folder = WORK / "build-quick"
+    folder = WORK / f"build-quick{TREE}"
     settings = {"BDIR": folder.name, "QUICK": "1"}
     code = 0 if (folder / "build.ninja").exists() else build(["configure"], **settings)
     code = code or build(["OrcaSlicer"], **settings)
@@ -100,10 +106,14 @@ def quick():
     return code
 
 
-def install(label, folder=WORK / "build"):
+def official_program():
+    return Path(RELEASE.read_text().strip())
+
+
+def install(label, folder=BUILD):
     target = WORK / "builds" / label
     if not target.exists():
-        shutil.copytree(WORK / "builds" / "r3", target)
+        shutil.copytree(official_program().parent, target)
     for name in ("OrcaSlicer.dll", "OrcaSlicer.pdb", "orca-slicer.exe"):
         shutil.copy2(folder / "src/Release" / name, target / name)
 
@@ -119,13 +129,13 @@ def cases(names=()):
 def measure(label, name, case):
     sys.path.insert(0, str(BENCH))
     from bench import run
-    program = Path((BENCH / "official-path.txt").read_text().strip()) if label == "official" else WORK / "builds" / label / "orca-slicer.exe"
+    program = official_program() if label == "official" else WORK / "builds" / label / "orca-slicer.exe"
     return run(program, BENCH / "corpus" / case[0], case[1], OUT / f"tmp-{label}" / name)
 
 
 def official(todo):
     """Per case: wall seconds, CPU seconds, memory and G-code hash of the official release, measured once under the present limit."""
-    file = OUT / ("official.txt" if fast_limits.mode() == "night" else "official-day.txt")
+    file = OUT / f"official{TREE}{'' if fast_limits.mode() == 'night' else '-day'}.txt"
     rows = {line.split()[0]: line for line in file.read_text().splitlines()} if file.exists() else {}
     for name, case in todo.items():
         if name not in rows:
@@ -162,8 +172,8 @@ def sweep(label, names):
     import fast_sweep
     sys.path.insert(0, str(BENCH))
     from bench import run
-    release = Path((BENCH / "official-path.txt").read_text().strip())
-    known_file = OUT / "sweep-official.json"
+    release = official_program()
+    known_file = OUT / f"sweep-official{TREE}.json"
     known = json.loads(known_file.read_text()) if known_file.exists() else {}
 
     def outcome(program, name, path, kind):
@@ -217,7 +227,7 @@ def repeat(label, names, rounds):
     import concurrent.futures
     sys.path.insert(0, str(BENCH))
     from bench import run
-    programs = {"official": Path((BENCH / "official-path.txt").read_text().strip()), label: WORK / "builds" / label / "orca-slicer.exe"}
+    programs = {"official": official_program(), label: WORK / "builds" / label / "orca-slicer.exe"}
 
     def one(work):
         name, build, i = work
@@ -266,13 +276,13 @@ def test(args):
     if code:
         return code
     ctest = WORK / "tools/py/Scripts/ctest.exe"
-    return subprocess.run([str(ctest), "--test-dir", str(WORK / "build"), "-C", "Release", "--output-on-failure", "-j", str(fast_limits.jobs()), *args],
+    return subprocess.run([str(ctest), "--test-dir", str(BUILD), "-C", "Release", "--output-on-failure", "-j", str(fast_limits.jobs()), *args],
                           stdin=subprocess.DEVNULL, creationflags=HIDDEN, stdout=sys.stdout, stderr=sys.stderr).returncode
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("job", choices=["build", "quick", "install", "check", "sweep", "repeat", "compare", "profile", "test", "limit"])
+    parser.add_argument("job", choices=["build", "quick", "deps", "install", "check", "sweep", "repeat", "compare", "profile", "test", "limit"])
     parser.add_argument("names", nargs="*")
     parser.add_argument("-n", type=int, default=3)
     args, rest = parser.parse_known_args()
@@ -295,6 +305,8 @@ def main():
             return build(args.names or ["OrcaSlicer"])
         if args.job == "quick":
             return quick()
+        if args.job == "deps":
+            return build(["deps", *args.names])
         if args.job == "install":
             if args.names == ["quick"]:
                 parser.error("quick is the label of the quick build")
