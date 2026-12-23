@@ -726,6 +726,7 @@ bool BackgroundSlicingProcess::take_ahead_gcode()
         m_fff_print->invalidate_gcode_export_from_worker();
         return false;
     }
+    BOOST_LOG_TRIVIAL(info) << "slicing ahead: G-code taken over";
     *m_gcode_result          = std::move(gcode->result);
     m_gcode_result->filename = m_temp_output_path;
     LifecycleEventContext ctx;
