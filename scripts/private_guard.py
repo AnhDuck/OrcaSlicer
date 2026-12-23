@@ -533,7 +533,7 @@ def unquoted(source, escape):
 def commands(source, escape):
     """(git or gh, its words) for each call in a shell command."""
     source = re.sub(re.escape(escape) + r"\r?\n", " ", source)
-    source = re.sub(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n(?:[\s\S]*?\n)??[ \t]*\2(?=[\s)]|$)", r" \3 ", source)
+    source = re.sub(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n(?:[\s\S]*?\n)??[ \t]*\2(?=[ \t]*(?:[\r\n)]|$))", r" \3 ", source)
     source = re.sub(r"@'\r?\n[\s\S]*?\n'@|@\"\r?\n[\s\S]*?\n\"@", " TEXT ", source)
     for m in COMMAND.finditer(unquoted(source, escape)):
         yield m[1].lower(), re.sub(r"\d?>>?\s*\S+", " ", m[2]).split()
@@ -692,7 +692,7 @@ PASSED = real([
     ("Bash", "gh api repos/x/y/contents/f --jq .content > /c/Use¦rs/creep/f"), ("Bash", "gh api -X GET search/issues -f q=x"), ("Bash", "grep -rn 'gh pr create' /c/Use¦rs/creep/scratch"), ("Bash", "git log -n 1 --grep commit"),
     ("Bash", "git commit -F - <<'E'\ngh pr create, and git push --no-verify\nE"), ("Bash", "echo 'gh pr comment 1' # gh pr comment 1"), ("Bash", "python scripts/private_guard.py gh pr comment 1 -b x"), ("Bash", "gh pr checks 1; gh pr diff 1"),
     ("Bash", "git log --no-merges -n 3; git show -n1"), ("Bash", "gh workflow run fast.yml --ref x"), ("Bash", "git commit --amend --no-edit"), ("Bash", "git config --get core.hooksPath"), ("Bash", "git config --local core.hooksPath"), ("Bash", "git config core.hooksPath"),
-    ("Bash", "gh pr create --help"), ("Bash", "grep -c 'gh pr create' x"), ("Bash", 'git commit -m "It says: gh pr create (no $(date))"'), ("PowerShell", "$x = gh pr view 1 --json body"),
+    ("Bash", "gh pr create --help"), ("Bash", "cat > a.md <<'EOF'\nEOF handling:\ngh pr create\nEOF\nls"), ("Bash", "grep -c 'gh pr create' x"), ("Bash", 'git commit -m "It says: gh pr create (no $(date))"'), ("PowerShell", "$x = gh pr view 1 --json body"),
     ("mcp__t3-code__pull_request_create", {"title": "a", "body": "Twice as fast", "cwd": "C:/Use¦rs/creep/x"}), ("mcp__t3-code__send_to_user", {"message": "Creep, look"}), ("Write", {"content": "gh pr create Creep"}),
 ])
 # Arguments of gh, as it gets them. FILE is a file with a leak in it
