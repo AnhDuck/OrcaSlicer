@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <utility>
 #include <cstddef>
+#include <cstdint>
 #include <algorithm>
 #include <iterator>
 #include <cmath>
@@ -26,6 +27,27 @@ using ConstPolygonPtrs  = std::vector<const Polygon*, PointsAllocator<const Poly
 // Returns true if inside. Returns border_result if on boundary.
 bool contains(const Polygon& polygon, const Point& p, bool border_result = true);
 bool contains(const Polygons& polygons, const Point& p, bool border_result = true);
+
+// Accounts for one edge of a polygon in a point in polygon test, toggling `inside` where the edge crosses the ray from
+// `pt`. Returns false if `pt` is on the boundary. Edges may come in any order, and those whose y range misses `pt` have no
+// effect.
+inline bool point_in_polygon_edge(const Point &pt, const Point &from, const Point &to, bool &inside)
+{
+    if (to.y() == pt.y() && ((to.x() == pt.x()) || (from.y() == pt.y() && ((to.x() > pt.x()) == (from.x() < pt.x())))))
+        return false;
+    if ((from.y() < pt.y()) == (to.y() < pt.y()) || (from.x() < pt.x() && to.x() <= pt.x()))
+        return true;
+    if (from.x() >= pt.x() && to.x() > pt.x()) {
+        inside = ! inside;
+        return true;
+    }
+    const int64_t d = int64_t(from.x() - pt.x()) * int64_t(to.y() - pt.y()) - int64_t(to.x() - pt.x()) * int64_t(from.y() - pt.y());
+    if (d == 0)
+        return false;
+    if ((d > 0) == (to.y() > from.y()))
+        inside = ! inside;
+    return true;
+}
 
 class Polygon : public MultiPoint
 {

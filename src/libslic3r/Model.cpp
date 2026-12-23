@@ -1535,6 +1535,18 @@ ModelVolume *ModelObject::add_volume(TriangleMesh &&mesh, ModelVolumeType type /
     return v;
 }
 
+ModelVolume *ModelObject::add_volume(TriangleMesh &&mesh, TriangleMesh &&convex_hull)
+{
+    ModelVolume* v = new ModelVolume(this, std::move(mesh), TriangleMesh());
+    this->volumes.push_back(v);
+    v->center_geometry_after_creation();
+    v->m_convex_hull = std::make_shared<TriangleMesh>(std::move(convex_hull));
+    this->invalidate_bounding_box();
+    // BBS: backup
+    Slic3r::save_object_mesh(*this);
+    return v;
+}
+
 ModelVolume* ModelObject::add_volume(const ModelVolume &other, ModelVolumeType type /*= ModelVolumeType::INVALID*/)
 {
     imported_parts_hidden = false;
@@ -3019,7 +3031,8 @@ std::vector<int> ModelVolume::get_extruders() const
         std::vector<indexed_triangle_set> its_per_type;
         mmuseg_extruders.clear();
         mmuseg_ts = mmu_segmentation_facets.timestamp();
-        mmu_segmentation_facets.get_facets(*this, its_per_type);
+        if (! mmu_segmentation_facets.empty())
+            mmu_segmentation_facets.get_facets(*this, its_per_type);
         for (int idx = 1; idx < its_per_type.size(); idx++) {
             indexed_triangle_set& its = its_per_type[idx];
             if (its.indices.empty())
@@ -4098,6 +4111,14 @@ bool ModelInstance::intersects_bed_exclude_region(const BedExcludeRegion &region
             continue;
 
         const Transform3d volume_matrix = instance_matrix * volume->get_matrix();
+        // A volume clear of the prism can neither cross nor enclose it.
+        const BoundingBoxf3 volume_box = volume->mesh().bounding_box().transformed(volume_matrix);
+        if (volume_box.min.z() > z_max + EPSILON || volume_box.max.z() < z_min - EPSILON ||
+            std::none_of(footprints.begin(), footprints.end(), [&volume_box](const ExclusionPrismFootprintTriangle &footprint) {
+                return volume_box.max.x() >= footprint.min.x() - EPSILON && volume_box.min.x() <= footprint.max.x() + EPSILON &&
+                       volume_box.max.y() >= footprint.min.y() - EPSILON && volume_box.min.y() <= footprint.max.y() + EPSILON;
+            }))
+            continue;
         bool volume_surface_intersects = false;
         for (const stl_triangle_vertex_indices &face : its.indices) {
             const Vec3d p0 = volume_matrix * its.vertices[face[0]].cast<double>();

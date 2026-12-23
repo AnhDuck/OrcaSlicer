@@ -37,6 +37,7 @@
 #include <chrono>
 #include <optional>
 #include "GCode/GCodeProcessor.hpp"
+#include "GCode/SeamPlacer.hpp"
 #include "GCode/ThumbnailData.hpp"
 #include "ExtrusionEntity.hpp"
 #include <math.h>
@@ -408,6 +409,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "gcode_label_objects", 
         "exclude_object",
         "exclude_object_tolerance",
+        "gcode_overhangs",
         "support_material_interface_fan_speed",
         "internal_bridge_fan_speed", // ORCA: Add support for separate internal bridge fan speed control
         "ironing_fan_speed",
@@ -3804,6 +3806,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         else if (objects.size() > 1)
             parallel_for_first_error(objects.size(), 1, [&process, &objects](size_t i) { process(objects[i]); });
     };
+    // The seams need this after the steps below, which leave some cores idle.
+    const auto seam_preparation = SeamPlacer::prepare_ahead(*this);
     if (!use_cache) {
         // Fire the SlicingPipeline hook for `obj` iff it just (re)computed `pstep` this pass.
         auto hook_after = [this](PrintObject* obj, bool was_done, PrintObjectStep pstep, SlicingPipelineStepPlugin sstep) {
@@ -4338,6 +4342,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             BOOST_LOG_TRIVIAL(error) << boost::format("gcode path conflicts found between %1% and %2%")%conflictRes.value()._objName1 %conflictRes.value()._objName2;
         }
     }
+
+    SeamPlacer::finish(*seam_preparation);
 
     BOOST_LOG_TRIVIAL(info) << "Slicing process finished." << log_memory_info();
 
@@ -5545,11 +5551,11 @@ void Print::update_filament_self_index_cache()
     m_nozzle_index_map.clear();
 }
 
-int Print::get_nozzle_config_index(int filament_id, int layer_id)
+int Print::get_nozzle_config_index(int filament_id, int layer_id, bool use_cache)
 {
     // Orca: print_extruder_id/print_extruder_variant are PrintRegionConfig members in this codebase;
     // the process-wide expanded values live in the default region config (regions never override them).
-    return get_config_index(filament_id, layer_id, m_default_region_config.print_extruder_variant.values, m_default_region_config.print_extruder_id.values, m_nozzle_index_map);
+    return get_config_index(filament_id, layer_id, m_default_region_config.print_extruder_variant.values, m_default_region_config.print_extruder_id.values, use_cache ? &m_nozzle_index_map : nullptr);
 }
 
 int Print::get_config_index(int filament_id, int layer_id, const std::vector<std::string> &variant_list, const std::vector<int>& self_index_list, FilamentIndexMap *index_map)
@@ -5587,7 +5593,7 @@ int Print::get_config_index(int filament_id, int layer_id, const std::vector<std
     }
 }
 
-int Print::get_config_index(int filament_id, int layer_id, const std::vector<std::string> &variant_list, const std::vector<int>& self_index_list, PrintIndexMap &index_map)
+int Print::get_config_index(int filament_id, int layer_id, const std::vector<std::string> &variant_list, const std::vector<int>& self_index_list, PrintIndexMap *index_map)
 {
     const MultiNozzleUtils::LayeredNozzleGroupResult *group_result = m_layered_nozzle_group_result.get();
     // Orca: same static fallback as the filament overload; the slot degenerates to the filament's
@@ -5598,7 +5604,7 @@ int Print::get_config_index(int filament_id, int layer_id, const std::vector<std
     if (!nozzle_info.has_value()) {
         // Orca: this fallback runs per-filament/per-layer in the g-code hot path — log once per filament
         // (reset each slice) instead of flooding thousands of identical lines that bury the real error.
-        if (m_missing_nozzle_group_logged.insert(filament_id).second)
+        if (index_map && m_missing_nozzle_group_logged.insert(filament_id).second)
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__
                                      << boost::format(", Line %1%: could not found group_nozzle_info corresponding to filament_id %2%, layer_id %3% (further occurrences for this filament suppressed)") % __LINE__ % filament_id %
                                             layer_id;
@@ -5609,14 +5615,17 @@ int Print::get_config_index(int filament_id, int layer_id, const std::vector<std
     ExtruderType     extruder_type      = ExtruderType(m_config.extruder_type.get_at(nozzle_info->extruder_id));
     NozzleVolumeType nozzle_volume_type = nozzle_info->volume_type;
 
+    if (!index_map)
+        return get_config_index_base(nozzle_volume_type, extruder_type, extruder_id, variant_list, self_index_list);
+
     PrintIndexKey key{filament_id, extruder_id, extruder_type, nozzle_volume_type};
-    auto          iter = index_map.find(key);
-    if (iter == index_map.end()) {
+    auto          iter = index_map->find(key);
+    if (iter == index_map->end()) {
         int index = get_config_index_base(nozzle_volume_type, extruder_type, extruder_id, variant_list, self_index_list);
-        index_map[key] = index;
+        (*index_map)[key] = index;
         return index;
     } else {
-        return index_map[key];
+        return iter->second;
     }
 }
 
@@ -6275,6 +6284,9 @@ void Print::reload_gcode_moves(GCodeProcessorResult* result) const
     std::lock_guard<std::mutex> lock(result->result_mutex);
     result->moves      = std::move(reloaded.moves);
     result->lines_ends = std::move(reloaded.lines_ends);
+    // The moves' profile ids index the edited file's line profiles, and the script may have removed the metadata.
+    result->overhang_line_profiles = std::move(reloaded.overhang_line_profiles);
+    result->has_overhang_metadata  = reloaded.has_overhang_metadata;
 }
 
 int Print::object_skirt_loops(const Polygon *hull) const

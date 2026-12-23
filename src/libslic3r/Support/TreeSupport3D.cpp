@@ -3176,6 +3176,8 @@ static void organic_smooth_branches_avoid_collisions(
         float                 max_z{ std::numeric_limits<float>::max() };
         uint32_t              layer_begin;
         uint32_t              layer_end;
+        // The sphere can move by this much before it may touch an object. Negative if not known.
+        double                clearance{ -1. };
     };
 
     std::vector<CollisionSphere> collision_spheres;
@@ -3232,6 +3234,10 @@ static void organic_smooth_branches_avoid_collisions(
     static constexpr const double max_nudge_collision_avoidance = 0.5;
     static constexpr const double max_nudge_smoothing = 0.2;
     static constexpr const size_t num_iter = 100; // 1000;
+    // How far around a sphere without a collision to look for the nearest object, to skip the lookups until it gets there.
+    static constexpr const double clearance_lookup = 2.;
+    // Covers the rounding of the positions and distances.
+    static constexpr const double clearance_min = 0.001;
 
     // Orca: 
     // Collision and Laplacian smoothing run iteratively; keep each candidate reachable from linked upper/lower layers to avoid accumulated drift.
@@ -3284,28 +3290,47 @@ static void organic_smooth_branches_avoid_collisions(
         for (CollisionSphere &collision_sphere : collision_spheres)
             collision_sphere.prev_position = collision_sphere.position;
         std::atomic<size_t> num_moved{ 0 };
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, collision_spheres.size()),
+        // Most spheres take well under a microsecond, so waking a thread for a few of them does not pay.
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, collision_spheres.size(), 256),
             [&collision_spheres, &layer_collision_cache, &slicing_params, &config, &linear_data_layers, &num_moved, &throw_on_cancel, &limit_candidate_to_linked_layers](const tbb::blocked_range<size_t> range) {
             for (size_t collision_sphere_id = range.begin(); collision_sphere_id < range.end(); ++ collision_sphere_id)
                 if (CollisionSphere &collision_sphere = collision_spheres[collision_sphere_id]; ! collision_sphere.locked) {
+                    const Vec2d start_position = to_2d(collision_sphere.position).cast<double>();
                     // Calculate collision of multiple 2D layers against a collision sphere.
                     collision_sphere.last_collision_depth = - std::numeric_limits<double>::max();
-                    for (uint32_t layer_id = collision_sphere.layer_begin; layer_id != collision_sphere.layer_end; ++ layer_id) {
-                        double dz = (layer_id - collision_sphere.element.state.layer_idx) * slicing_params.layer_height;
-                        if (double r2 = sqr(collision_sphere.radius) - sqr(dz); r2 > 0) {
-                            if (const LayerCollisionCache &layer_collision_cache_item = layer_collision_cache[layer_id]; ! layer_collision_cache_item.empty()) {
-                                size_t hit_idx_out;
-                                Vec2d  hit_point_out;
-                                if (double dist = sqrt(AABBTreeLines::squared_distance_to_indexed_lines(
-                                    layer_collision_cache_item.lines, layer_collision_cache_item.aabbtree_lines, Vec2d(to_2d(collision_sphere.position).cast<double>()),
-                                    hit_idx_out, hit_point_out, r2)); dist >= 0.) {
-                                    double collision_depth = sqrt(r2) - dist;
-                                    if (collision_depth > collision_sphere.last_collision_depth) {
-                                        collision_sphere.last_collision_depth = collision_depth;
-                                        collision_sphere.last_collision = to_3d(hit_point_out.cast<float>(), float(layer_z(slicing_params, config, layer_id)));
-                                    }
+                    // Calls fn(layer, layer_id, squared radius of the sphere at the layer) for the layers it may collide with.
+                    const auto for_each_layer = [&](auto &&fn) {
+                        for (uint32_t layer_id = collision_sphere.layer_begin; layer_id != collision_sphere.layer_end; ++ layer_id) {
+                            double dz = (layer_id - collision_sphere.element.state.layer_idx) * slicing_params.layer_height;
+                            if (double r2 = sqr(collision_sphere.radius) - sqr(dz); r2 > 0)
+                                if (const LayerCollisionCache &layer = layer_collision_cache[layer_id]; ! layer.empty())
+                                    fn(layer, layer_id, r2);
+                        }
+                    };
+                    if (collision_sphere.clearance <= clearance_min) {
+                        for_each_layer([&](const LayerCollisionCache &layer, uint32_t layer_id, double r2) {
+                            size_t hit_idx_out;
+                            Vec2d  hit_point_out;
+                            if (double dist = sqrt(AABBTreeLines::squared_distance_to_indexed_lines(
+                                layer.lines, layer.aabbtree_lines, start_position, hit_idx_out, hit_point_out, r2)); dist >= 0.) {
+                                double collision_depth = sqrt(r2) - dist;
+                                if (collision_depth > collision_sphere.last_collision_depth) {
+                                    collision_sphere.last_collision_depth = collision_depth;
+                                    collision_sphere.last_collision = to_3d(hit_point_out.cast<float>(), float(layer_z(slicing_params, config, layer_id)));
                                 }
                             }
+                        });
+                        if (collision_sphere.last_collision_depth <= 0) {
+                            collision_sphere.clearance = clearance_lookup;
+                            for_each_layer([&](const LayerCollisionCache &layer, uint32_t, double r2) {
+                                size_t hit_idx_out;
+                                Vec2d  hit_point_out;
+                                // The distance, or the limit if there is nothing closer.
+                                const double r    = sqrt(r2);
+                                const double dist = sqrt(AABBTreeLines::squared_distance_to_indexed_lines(
+                                    layer.lines, layer.aabbtree_lines, start_position, hit_idx_out, hit_point_out, sqr(r + collision_sphere.clearance)));
+                                collision_sphere.clearance = std::min(collision_sphere.clearance, dist - r);
+                            });
                         }
                     }
                     if (collision_sphere.last_collision_depth > 0) {
@@ -3350,6 +3375,7 @@ static void organic_smooth_branches_avoid_collisions(
                         candidate = limit_candidate_to_linked_layers(collision_sphere_id, candidate);
                         collision_sphere.position.head<2>() = candidate.cast<float>();
                     }
+                    collision_sphere.clearance -= (to_2d(collision_sphere.position).cast<double>() - start_position).norm();
 
                     throw_on_cancel();
                 }
@@ -3984,221 +4010,243 @@ void organic_draw_branches(
     MeshSlicingParams mesh_slicing_params;
     mesh_slicing_params.mode = MeshSlicingParams::SlicingMode::Positive;
 
+    struct SlicedBranch {
+        LayerIndex            layer_begin{ 0 };
+        std::vector<Polygons> slices;
+        std::vector<Polygons> bottom_contacts;
+    };
+
+    // Empty if nothing is left of the branch.
+    const auto slice_branch = [&volumes, &config, &slicing_params, &move_bounds, &mesh_slicing_params, &throw_on_cancel](const Branch &branch) -> SlicedBranch {
+        // Triangulate the tube.
+        indexed_triangle_set partial_mesh;
+        std::pair<float, float> zspan = extrude_branch(branch.path, config, slicing_params, move_bounds, branch.has_root, partial_mesh);
+        LayerIndex layer_begin = branch.has_root ?
+            branch.path.front()->state.layer_idx : 
+            std::min(branch.path.front()->state.layer_idx, layer_idx_ceil(slicing_params, config, zspan.first));
+        LayerIndex layer_end   = (branch.has_tip ?
+            branch.path.back()->state.layer_idx :
+            std::max(branch.path.back()->state.layer_idx, layer_idx_floor(slicing_params, config, zspan.second))) + 1;
+        std::vector<float> slice_z;
+        for (LayerIndex layer_idx = layer_begin; layer_idx < layer_end; ++ layer_idx) {
+            const double print_z  = layer_z(slicing_params, config, layer_idx);
+            const double bottom_z = layer_idx > 0 ? layer_z(slicing_params, config, layer_idx - 1) : 0.;
+            slice_z.emplace_back(float(0.5 * (bottom_z + print_z)));
+        }
+
+        std::vector<Polygons> slices = slice_mesh(partial_mesh, slice_z, mesh_slicing_params, throw_on_cancel);
+
+        // ORCA: guard against empty slices from meshing.
+        if (slices.empty())
+            return {};
+
+        std::vector<Polygons> bottom_contacts;
+        // ORCA: trim tiny fragments to reduce degenerate polygon booleans.
+        const double tiny_area = tiny_area_threshold();
+        //FIXME parallelize?
+        for (LayerIndex i = 0; i < LayerIndex(slices.size()); ++i) {
+            // ORCA: safety offset when trimming collision/bed to improve robustness.
+            slices[i] = diff_clipped(slices[i], volumes.getCollision(0, layer_begin + i, true), ApplySafetyOffset::Yes); // FIXME parent_uses_min || draw_area.element->state.use_min_xy_dist);
+            slices[i] = intersection(slices[i], volumes.m_bed_area, ApplySafetyOffset::Yes);
+            // Belt floor: clip branch slices against the belt surface plane.
+            LayerIndex belt_idx = layer_begin + i;
+            if (belt_idx < LayerIndex(volumes.m_belt_floor.size()) && !volumes.m_belt_floor[belt_idx].empty())
+                slices[i] = diff(slices[i], volumes.m_belt_floor[belt_idx]);
+            remove_small(slices[i], tiny_area);
+        }
+
+        size_t num_empty = 0;
+
+        if (slices.front().empty()) {
+            // Some of the initial layers are empty.
+            num_empty = std::find_if(slices.begin(), slices.end(), [](auto &s) { return !s.empty(); }) - slices.begin();
+        }
+
+        // ORCA: trim leading empty slices to keep layer indices aligned.
+        if (num_empty >= slices.size())
+            return {};
+
+        if (num_empty > 0) {
+            slices.erase(slices.begin(), slices.begin() + num_empty);
+            layer_begin += LayerIndex(num_empty);
+        }
+
+        // ORCA: use the trimmed front slice as the contact reference.
+        Polygons slice_front_contact = slices.front();
+
+        if (branch.has_root) {
+            if (branch.path.front()->state.to_model_gracious) {
+                if (config.settings.support_floor_layers > 0) {
+                    // If bottom Z gap is non-zero, keep bottom contacts even when not touching the model.
+                    Polygons contacts;
+
+                    // ORCA: non-zero bottom Z should not be clipped by placeable areas.
+                    if (config.support_rests_on_model && config.z_distance_bottom_layers > 0 && layer_begin > 0)
+                        contacts = slice_front_contact;
+                    else {
+                        Polygons placeable = volumes.getPlaceableAreas(0, layer_begin, [] {});
+                        contacts = intersection_clipped(slice_front_contact, placeable, ApplySafetyOffset::Yes);
+                    }
+
+                    remove_small(contacts, tiny_area);
+
+                    // ORCA: ensure bottom contacts exist if clipping removed them.
+                    if (contacts.empty() && config.support_rests_on_model && layer_begin > 0 && !slice_front_contact.empty())
+                        contacts = slice_front_contact;
+                    if (!contacts.empty())
+                        bottom_contacts.emplace_back(std::move(contacts));
+                }
+            } else if (layer_begin > 0 && (volumes.m_belt_floor.empty() || num_empty == 0)) {
+                // Belt-floor clipping makes initial slices empty often; without this
+                // gate, "verylost" branches propagate rest_support down to layer 0 and
+                // OOM on tall belt prints.
+                // Drop down areas that do rest non - gracefully on the model to ensure the branch actually rests on something.
+                struct BottomExtraSlice {
+                    Polygons polygons;
+                    double   area;
+                };
+                std::vector<BottomExtraSlice>   bottom_extra_slices;
+                Polygons                        rest_support;
+                coord_t                         bottom_radius = support_element_radius(config, *branch.path.front());
+                // Belt printer (GeneratorOnly belt floor): the tilted belt surface is the
+                // build surface, so a branch should terminate ON the belt with a thin tip,
+                // not stamp its full footprint straight down to Z=0 and weld neighbouring
+                // branches into a solid floor slab. m_belt_floor is only populated in that
+                // mode, so it doubles as the gate (no effect on other printer types).
+                const bool                      belt_mode = !volumes.m_belt_floor.empty();
+                // Don't propagate further than 1.5 * bottom radius.
+                //LayerIndex                      layers_propagate_max = 2 * bottom_radius / config.layer_height;
+                LayerIndex                      layers_propagate_max = 5 * bottom_radius / config.layer_height;
+                LayerIndex                      layer_bottommost = (branch.path.front()->state.verylost && !belt_mode) ?
+                    // If the tree bottom is hanging in the air, bring it down to some surface.
+                    0 :
+                    // In belt mode never force-drop to Z=0 (the belt clip below handles
+                    // termination); otherwise the "verylost" branch welds into the slab.
+                    //FIXME the "verylost" branches should stop when crossing another support.
+                    std::max(0, layer_begin - layers_propagate_max);
+                double                          support_area_min_radius = M_PI * sqr(double(config.branch_radius));
+                double                          support_area_stop = std::max(0.2 * M_PI * sqr(double(bottom_radius)), 0.5 * support_area_min_radius);
+                 // Only propagate until the rest area is smaller than this threshold.
+                //double                          support_area_min = 0.1 * support_area_min_radius;
+                for (LayerIndex layer_idx = layer_begin - 1; layer_idx >= layer_bottommost; -- layer_idx) {
+                    LayerIndex collision_layer = (layer_idx == layer_begin - 1) ? layer_begin : layer_idx;
+                    Polygons collision = volumes.getCollision(0, collision_layer, false);
+                    rest_support = diff_clipped(rest_support.empty() ? slice_front_contact : rest_support, collision, ApplySafetyOffset::Yes);
+                    // Belt floor: clip propagated support at belt surface.
+                    bool belt_cut = false;
+                    if (layer_idx < LayerIndex(volumes.m_belt_floor.size()) && !volumes.m_belt_floor[layer_idx].empty()) {
+                        double area_before = area(rest_support);
+                        rest_support = diff(rest_support, volumes.m_belt_floor[layer_idx]);
+                        // The belt counts as "reached" only when it actually removes part
+                        // of this branch's footprint. The belt half-plane is non-empty at
+                        // every near-belt layer, so testing non-emptiness alone would
+                        // terminate a laterally-distant branch ~1 layer above true contact,
+                        // leaving a gap. Require a real area reduction instead.
+                        belt_cut = belt_mode && area(rest_support) < area_before - tiny_area;
+                    }
+                    remove_small(rest_support, tiny_area);
+                    double rest_support_area = area(rest_support);
+                    if (rest_support_area < support_area_stop)
+                        // Don't propagate a fraction of the tree contact surface.
+                        break;
+                    bottom_extra_slices.push_back({ rest_support, rest_support_area });
+                    // Belt mode: once the belt surface actually starts cutting this branch
+                    // it has reached the belt — keep this last (belt-clipped) slice as the
+                    // contact and stop, rather than stamping the footprint further down.
+                    if (belt_cut)
+                        break;
+                }
+                // Now remove those bottom slices that are not supported at all.
+#if 0
+                while (! bottom_extra_slices.empty()) {
+                    Polygons this_bottom_contacts = intersection_clipped(
+                        bottom_extra_slices.back().polygons, volumes.getPlaceableAreas(0, layer_begin - LayerIndex(bottom_extra_slices.size()), [] {}));
+                    if (area(this_bottom_contacts) < support_area_min)
+                        bottom_extra_slices.pop_back();
+                    else {
+                        // At least a fraction of the tree bottom is considered to be supported.
+                        if (config.settings.support_floor_layers > 0)
+                            // Turn this fraction of the tree bottom into a contact layer.
+                            bottom_contacts.emplace_back(std::move(this_bottom_contacts));
+                        break;
+                    }
+                }
+#endif
+                // Belt mode: no solid support-floor pad under these branches — it is what
+                // welds neighbouring belt-terminating branches into the dense Z=0 slab.
+                // They simply taper out onto the tilted belt as distributed thin contacts.
+                if (!belt_mode && config.settings.support_floor_layers > 0) {
+                    Polygons contacts;
+                    if (!bottom_extra_slices.empty()) {
+                        const int contact_idx = int(bottom_extra_slices.size()) - 1; // Use the lowest contact slice as the footprint.
+
+                        // ORCA: non-zero bottom Z should not be clipped by placeable areas.
+                        if (config.support_rests_on_model && config.z_distance_bottom_layers > 0 && layer_begin > 0)
+                            contacts = intersection_clipped(bottom_extra_slices[contact_idx].polygons, Polygons{volumes.m_bed_area}, ApplySafetyOffset::Yes);
+                        else {
+                            Polygons placeable = volumes.getPlaceableAreas(0, layer_begin, [] {});
+                            contacts = intersection_clipped(bottom_extra_slices[contact_idx].polygons, placeable, ApplySafetyOffset::Yes);
+                        }
+                    } else {
+                        // Fallback: use the current contact slice when no propagation happened.
+                        if (config.support_rests_on_model && config.z_distance_bottom_layers > 0 && layer_begin > 0)
+                            contacts = slice_front_contact;
+                        else {
+                            Polygons placeable = volumes.getPlaceableAreas(0, layer_begin, [] {});
+                            contacts = intersection_clipped(slice_front_contact, placeable, ApplySafetyOffset::Yes);
+                        }
+                    }
+
+                    remove_small(contacts, tiny_area);
+
+                    if (!contacts.empty())
+                        bottom_contacts.emplace_back(std::move(contacts));
+
+                    // ORCA: ensure bottom contacts exist if clipping removed them.
+                    if (bottom_contacts.empty() && config.support_rests_on_model && layer_begin > 0 && !slice_front_contact.empty())
+                        bottom_contacts.emplace_back(slice_front_contact);
+                }
+                layer_begin -= LayerIndex(bottom_extra_slices.size());
+                slices.insert(slices.begin(), bottom_extra_slices.size(), {});
+                auto it_dst = slices.begin();
+                for (auto it_src = bottom_extra_slices.rbegin(); it_src != bottom_extra_slices.rend(); ++ it_src)
+                    *it_dst ++ = std::move(it_src->polygons);
+            }
+
+            // ORCA: retain bottom contacts even when no placeable areas intersect.
+            // Skipped in belt mode (m_belt_floor populated) so we don't re-introduce a
+            // solid floor pad for branches that terminate on the tilted belt surface.
+            if (volumes.m_belt_floor.empty() &&
+                branch.has_root && config.support_rests_on_model && branch.path.front()->state.layer_idx > 0 &&
+                config.settings.support_floor_layers > 0 && config.z_distance_bottom_layers > 0 &&
+                bottom_contacts.empty() && !slice_front_contact.empty())
+                bottom_contacts.emplace_back(slice_front_contact);
+
+        }
+        // ORCA: bottom contacts provide the footprint; interface layers are built later.
+
+        return { layer_begin, std::move(slices), std::move(bottom_contacts) };
+    };
+
     tbb::parallel_for(tbb::blocked_range<size_t>(0, trees.size(), 1),
-        [&trees, &volumes, &config, &slicing_params, &move_bounds, &mesh_slicing_params, &interface_placer, &throw_on_cancel](const tbb::blocked_range<size_t> &range) {
-            indexed_triangle_set    partial_mesh;
-            std::vector<float>      slice_z;
-            std::vector<Polygons>   bottom_contacts;
+        [&trees, &interface_placer, &slice_branch](const tbb::blocked_range<size_t> &range) {
             for (size_t tree_id = range.begin(); tree_id < range.end(); ++ tree_id) {
                 Tree &tree = trees[tree_id];
-                for (const Branch &branch : tree.branches) {
-                    // Triangulate the tube.
-                    partial_mesh.clear();
-                    std::pair<float, float> zspan = extrude_branch(branch.path, config, slicing_params, move_bounds, branch.has_root, partial_mesh);
-                    LayerIndex layer_begin = branch.has_root ?
-                        branch.path.front()->state.layer_idx : 
-                        std::min(branch.path.front()->state.layer_idx, layer_idx_ceil(slicing_params, config, zspan.first));
-                    LayerIndex layer_end   = (branch.has_tip ?
-                        branch.path.back()->state.layer_idx :
-                        std::max(branch.path.back()->state.layer_idx, layer_idx_floor(slicing_params, config, zspan.second))) + 1;
-                    slice_z.clear();
-                    for (LayerIndex layer_idx = layer_begin; layer_idx < layer_end; ++ layer_idx) {
-                        const double print_z  = layer_z(slicing_params, config, layer_idx);
-                        const double bottom_z = layer_idx > 0 ? layer_z(slicing_params, config, layer_idx - 1) : 0.;
-                        slice_z.emplace_back(float(0.5 * (bottom_z + print_z)));
-                    }
+                // Often a single tree holds most of the branches.
+                std::vector<SlicedBranch> sliced_branches(tree.branches.size());
+                tbb::parallel_for(tbb::blocked_range<size_t>(0, tree.branches.size(), 1),
+                    [&tree, &sliced_branches, &slice_branch](const tbb::blocked_range<size_t> &range) {
+                        for (size_t branch_id = range.begin(); branch_id < range.end(); ++ branch_id)
+                            sliced_branches[branch_id] = slice_branch(tree.branches[branch_id]);
+                    }, tbb::simple_partitioner());
 
-                    std::vector<Polygons> slices = slice_mesh(partial_mesh, slice_z, mesh_slicing_params, throw_on_cancel);
-
-                    // ORCA: guard against empty slices from meshing.
-                    if (slices.empty())
-                        continue;
-
-                    bottom_contacts.clear();
-                    // ORCA: trim tiny fragments to reduce degenerate polygon booleans.
-                    const double tiny_area = tiny_area_threshold();
-                    //FIXME parallelize?
-                    for (LayerIndex i = 0; i < LayerIndex(slices.size()); ++i) {
-                        // ORCA: safety offset when trimming collision/bed to improve robustness.
-                        slices[i] = diff_clipped(slices[i], volumes.getCollision(0, layer_begin + i, true), ApplySafetyOffset::Yes); // FIXME parent_uses_min || draw_area.element->state.use_min_xy_dist);
-                        slices[i] = intersection(slices[i], volumes.m_bed_area, ApplySafetyOffset::Yes);
-                        // Belt floor: clip branch slices against the belt surface plane.
-                        LayerIndex belt_idx = layer_begin + i;
-                        if (belt_idx < LayerIndex(volumes.m_belt_floor.size()) && !volumes.m_belt_floor[belt_idx].empty())
-                            slices[i] = diff(slices[i], volumes.m_belt_floor[belt_idx]);
-                        remove_small(slices[i], tiny_area);
-                    }
-
-                    size_t num_empty = 0;
-
-                    if (slices.front().empty()) {
-                        // Some of the initial layers are empty.
-                        num_empty = std::find_if(slices.begin(), slices.end(), [](auto &s) { return !s.empty(); }) - slices.begin();
-                    }
-
-                    // ORCA: trim leading empty slices to keep layer indices aligned.
-                    if (num_empty >= slices.size())
-                        continue;
-
-                    if (num_empty > 0) {
-                        slices.erase(slices.begin(), slices.begin() + num_empty);
-                        layer_begin += LayerIndex(num_empty);
-                    }
-
-                    // ORCA: use the trimmed front slice as the contact reference.
-                    Polygons slice_front_contact = slices.front();
-
-                    if (branch.has_root) {
-                        if (branch.path.front()->state.to_model_gracious) {
-                            if (config.settings.support_floor_layers > 0) {
-                                // If bottom Z gap is non-zero, keep bottom contacts even when not touching the model.
-                                Polygons contacts;
-
-                                // ORCA: non-zero bottom Z should not be clipped by placeable areas.
-                                if (config.support_rests_on_model && config.z_distance_bottom_layers > 0 && layer_begin > 0)
-                                    contacts = slice_front_contact;
-                                else {
-                                    Polygons placeable = volumes.getPlaceableAreas(0, layer_begin, [] {});
-                                    contacts = intersection_clipped(slice_front_contact, placeable, ApplySafetyOffset::Yes);
-                                }
-
-                                remove_small(contacts, tiny_area);
-
-                                // ORCA: ensure bottom contacts exist if clipping removed them.
-                                if (contacts.empty() && config.support_rests_on_model && layer_begin > 0 && !slice_front_contact.empty())
-                                    contacts = slice_front_contact;
-                                if (!contacts.empty())
-                                    bottom_contacts.emplace_back(std::move(contacts));
-                            }
-                        } else if (layer_begin > 0 && (volumes.m_belt_floor.empty() || num_empty == 0)) {
-                            // Belt-floor clipping makes initial slices empty often; without this
-                            // gate, "verylost" branches propagate rest_support down to layer 0 and
-                            // OOM on tall belt prints.
-                            // Drop down areas that do rest non - gracefully on the model to ensure the branch actually rests on something.
-                            struct BottomExtraSlice {
-                                Polygons polygons;
-                                double   area;
-                            };
-                            std::vector<BottomExtraSlice>   bottom_extra_slices;
-                            Polygons                        rest_support;
-                            coord_t                         bottom_radius = support_element_radius(config, *branch.path.front());
-                            // Belt printer (GeneratorOnly belt floor): the tilted belt surface is the
-                            // build surface, so a branch should terminate ON the belt with a thin tip,
-                            // not stamp its full footprint straight down to Z=0 and weld neighbouring
-                            // branches into a solid floor slab. m_belt_floor is only populated in that
-                            // mode, so it doubles as the gate (no effect on other printer types).
-                            const bool                      belt_mode = !volumes.m_belt_floor.empty();
-                            // Don't propagate further than 1.5 * bottom radius.
-                            //LayerIndex                      layers_propagate_max = 2 * bottom_radius / config.layer_height;
-                            LayerIndex                      layers_propagate_max = 5 * bottom_radius / config.layer_height;
-                            LayerIndex                      layer_bottommost = (branch.path.front()->state.verylost && !belt_mode) ?
-                                // If the tree bottom is hanging in the air, bring it down to some surface.
-                                0 :
-                                // In belt mode never force-drop to Z=0 (the belt clip below handles
-                                // termination); otherwise the "verylost" branch welds into the slab.
-                                //FIXME the "verylost" branches should stop when crossing another support.
-                                std::max(0, layer_begin - layers_propagate_max);
-                            double                          support_area_min_radius = M_PI * sqr(double(config.branch_radius));
-                            double                          support_area_stop = std::max(0.2 * M_PI * sqr(double(bottom_radius)), 0.5 * support_area_min_radius);
-                             // Only propagate until the rest area is smaller than this threshold.
-                            //double                          support_area_min = 0.1 * support_area_min_radius;
-                            for (LayerIndex layer_idx = layer_begin - 1; layer_idx >= layer_bottommost; -- layer_idx) {
-                                LayerIndex collision_layer = (layer_idx == layer_begin - 1) ? layer_begin : layer_idx;
-                                Polygons collision = volumes.getCollision(0, collision_layer, false);
-                                rest_support = diff_clipped(rest_support.empty() ? slice_front_contact : rest_support, collision, ApplySafetyOffset::Yes);
-                                // Belt floor: clip propagated support at belt surface.
-                                bool belt_cut = false;
-                                if (layer_idx < LayerIndex(volumes.m_belt_floor.size()) && !volumes.m_belt_floor[layer_idx].empty()) {
-                                    double area_before = area(rest_support);
-                                    rest_support = diff(rest_support, volumes.m_belt_floor[layer_idx]);
-                                    // The belt counts as "reached" only when it actually removes part
-                                    // of this branch's footprint. The belt half-plane is non-empty at
-                                    // every near-belt layer, so testing non-emptiness alone would
-                                    // terminate a laterally-distant branch ~1 layer above true contact,
-                                    // leaving a gap. Require a real area reduction instead.
-                                    belt_cut = belt_mode && area(rest_support) < area_before - tiny_area;
-                                }
-                                remove_small(rest_support, tiny_area);
-                                double rest_support_area = area(rest_support);
-                                if (rest_support_area < support_area_stop)
-                                    // Don't propagate a fraction of the tree contact surface.
-                                    break;
-                                bottom_extra_slices.push_back({ rest_support, rest_support_area });
-                                // Belt mode: once the belt surface actually starts cutting this branch
-                                // it has reached the belt — keep this last (belt-clipped) slice as the
-                                // contact and stop, rather than stamping the footprint further down.
-                                if (belt_cut)
-                                    break;
-                            }
-                            // Now remove those bottom slices that are not supported at all.
-#if 0
-                            while (! bottom_extra_slices.empty()) {
-                                Polygons this_bottom_contacts = intersection_clipped(
-                                    bottom_extra_slices.back().polygons, volumes.getPlaceableAreas(0, layer_begin - LayerIndex(bottom_extra_slices.size()), [] {}));
-                                if (area(this_bottom_contacts) < support_area_min)
-                                    bottom_extra_slices.pop_back();
-                                else {
-                                    // At least a fraction of the tree bottom is considered to be supported.
-                                    if (config.settings.support_floor_layers > 0)
-                                        // Turn this fraction of the tree bottom into a contact layer.
-                                        bottom_contacts.emplace_back(std::move(this_bottom_contacts));
-                                    break;
-                                }
-                            }
-#endif
-                            // Belt mode: no solid support-floor pad under these branches — it is what
-                            // welds neighbouring belt-terminating branches into the dense Z=0 slab.
-                            // They simply taper out onto the tilted belt as distributed thin contacts.
-                            if (!belt_mode && config.settings.support_floor_layers > 0) {
-                                Polygons contacts;
-                                if (!bottom_extra_slices.empty()) {
-                                    const int contact_idx = int(bottom_extra_slices.size()) - 1; // Use the lowest contact slice as the footprint.
-
-                                    // ORCA: non-zero bottom Z should not be clipped by placeable areas.
-                                    if (config.support_rests_on_model && config.z_distance_bottom_layers > 0 && layer_begin > 0)
-                                        contacts = intersection_clipped(bottom_extra_slices[contact_idx].polygons, Polygons{volumes.m_bed_area}, ApplySafetyOffset::Yes);
-                                    else {
-                                        Polygons placeable = volumes.getPlaceableAreas(0, layer_begin, [] {});
-                                        contacts = intersection_clipped(bottom_extra_slices[contact_idx].polygons, placeable, ApplySafetyOffset::Yes);
-                                    }
-                                } else {
-                                    // Fallback: use the current contact slice when no propagation happened.
-                                    if (config.support_rests_on_model && config.z_distance_bottom_layers > 0 && layer_begin > 0)
-                                        contacts = slice_front_contact;
-                                    else {
-                                        Polygons placeable = volumes.getPlaceableAreas(0, layer_begin, [] {});
-                                        contacts = intersection_clipped(slice_front_contact, placeable, ApplySafetyOffset::Yes);
-                                    }
-                                }
-
-                                remove_small(contacts, tiny_area);
-
-                                if (!contacts.empty())
-                                    bottom_contacts.emplace_back(std::move(contacts));
-
-                                // ORCA: ensure bottom contacts exist if clipping removed them.
-                                if (bottom_contacts.empty() && config.support_rests_on_model && layer_begin > 0 && !slice_front_contact.empty())
-                                    bottom_contacts.emplace_back(slice_front_contact);
-                            }
-                            layer_begin -= LayerIndex(bottom_extra_slices.size());
-                            slices.insert(slices.begin(), bottom_extra_slices.size(), {});
-                            auto it_dst = slices.begin();
-                            for (auto it_src = bottom_extra_slices.rbegin(); it_src != bottom_extra_slices.rend(); ++ it_src)
-                                *it_dst ++ = std::move(it_src->polygons);
-                        }
-
-                        // ORCA: retain bottom contacts even when no placeable areas intersect.
-                        // Skipped in belt mode (m_belt_floor populated) so we don't re-introduce a
-                        // solid floor pad for branches that terminate on the tilted belt surface.
-                        if (volumes.m_belt_floor.empty() &&
-                            branch.has_root && config.support_rests_on_model && branch.path.front()->state.layer_idx > 0 &&
-                            config.settings.support_floor_layers > 0 && config.z_distance_bottom_layers > 0 &&
-                            bottom_contacts.empty() && !slice_front_contact.empty())
-                            bottom_contacts.emplace_back(slice_front_contact);
-
-                    }
-                    // ORCA: bottom contacts provide the footprint; interface layers are built later.
-
+                // Joined in the order of the branches, which the unions below depend on.
+                for (size_t branch_id = 0; branch_id < tree.branches.size(); ++ branch_id) {
+                    const Branch          &branch          = tree.branches[branch_id];
+                    SlicedBranch          &sliced_branch   = sliced_branches[branch_id];
+                    LayerIndex             layer_begin     = sliced_branch.layer_begin;
+                    std::vector<Polygons> &slices          = sliced_branch.slices;
+                    std::vector<Polygons> &bottom_contacts = sliced_branch.bottom_contacts;
                     recover_pending_branch_roofs(interface_placer, branch.path, layer_begin, slices);
 
                     while (! slices.empty() && slices.back().empty()) {
@@ -4206,7 +4254,7 @@ void organic_draw_branches(
                     }
 
                     // ORCA: recompute layer_end after trimming trailing empty slices.
-                    layer_end = layer_begin + LayerIndex(slices.size());
+                    const LayerIndex layer_end = layer_begin + LayerIndex(slices.size());
 
                     if (layer_begin < layer_end) {
                         LayerIndex new_begin = tree.first_layer_id == -1 ? layer_begin : std::min(tree.first_layer_id, layer_begin);
@@ -4255,16 +4303,18 @@ void organic_draw_branches(
         [&trees, &throw_on_cancel](const tbb::blocked_range<size_t> &range) {
         for (size_t tree_id = range.begin(); tree_id < range.end(); ++ tree_id) {
             Tree &tree = trees[tree_id];
-            for (Slice &slice : tree.slices)
-                if (slice.num_branches > 1) {
-                    // ORCA: avoid union_ on empty containers.
-                    if (!slice.polygons.empty())
-                        slice.polygons = union_(slice.polygons);
-                    if (!slice.bottom_contacts.empty())
-                        slice.bottom_contacts = union_(slice.bottom_contacts);
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, tree.slices.size()), [&tree](const tbb::blocked_range<size_t> &range) {
+                for (size_t slice_id = range.begin(); slice_id < range.end(); ++ slice_id)
+                    if (Slice &slice = tree.slices[slice_id]; slice.num_branches > 1) {
+                        // ORCA: avoid union_ on empty containers.
+                        if (!slice.polygons.empty())
+                            slice.polygons = union_(slice.polygons);
+                        if (!slice.bottom_contacts.empty())
+                            slice.bottom_contacts = union_(slice.bottom_contacts);
 
-                    slice.num_branches = 1;
-                }
+                        slice.num_branches = 1;
+                    }
+            });
 
             throw_on_cancel();
         }

@@ -64,6 +64,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <charconv>
 #include <string>
 #include <string_view>
@@ -134,7 +135,17 @@ const std::vector<std::string> GCodeProcessor::Reserved_Tags = {
     "@TOTAL_COST@",
     "@TOTAL_WIPE_TOWER_COST@",
     "@TOTAL_WIPE_TOWER_FILAMENT@",
-    " OUTER_OVERHANG_WALL"
+    " OUTER_OVERHANG_WALL",
+    // Orca: Store the unsupported extrusion-width percentage for preview coloring.
+    " OVERHANG: ",
+    // Orca: Preserve the reference-plane spacing independently of the extrusion's HEIGHT tag.
+    " OVERHANG_Z_DISTANCE: ",
+    // Orca: Chunked local overhang samples for a fitted arc.
+    " OVERHANG_ARC: ",
+    // Orca: Inline marker binding the preceding samples to this exact arc command.
+    " OVERHANG_ARC_APPLY",
+    " OVERHANG_LINE: ",
+    " OVERHANG_LINE_APPLY"
 };
 
 const std::vector<std::string> GCodeProcessor::Reserved_Tags_compatible = {
@@ -168,7 +179,13 @@ const std::vector<std::string> GCodeProcessor::Reserved_Tags_compatible = {
     "@TOTAL_COST@",
     "@TOTAL_WIPE_TOWER_COST@",
     "@TOTAL_WIPE_TOWER_FILAMENT@",
-    " OUTER_OVERHANG_WALL"
+    " OUTER_OVERHANG_WALL",
+    "OVERHANG:",
+    "OVERHANG_Z_DISTANCE:",
+    "OVERHANG_ARC:",
+    "OVERHANG_ARC_APPLY",
+    "OVERHANG_LINE:",
+    "OVERHANG_LINE_APPLY"
 };
 
 
@@ -861,6 +878,15 @@ template<typename T>
     }
 }
 
+// Orca: parse_number() for overhang metadata, which an empty field never satisfies: the legacy floating-point
+// converter reads an empty field as zero. The other converters reject it themselves, so only a build with the legacy
+// one can tell the check from the parse.
+template<typename T>
+[[nodiscard]] static inline bool parse_overhang_number(const std::string_view sv, T &out)
+{
+    return !sv.empty() && parse_number(sv, out);
+}
+
 namespace {
 // Writes G-code to a file in blocks and records in lines_ends the file offset after every '\n'
 class GCodeFileWriter
@@ -976,7 +1002,7 @@ private:
     size_t               m_added_lines_counter{0};
     // map of gcode line ids from original to final
     // used to update m_result.moves[].gcode_id
-    std::vector<std::pair<size_t, size_t>> m_gcode_lines_map;
+    std::vector<std::pair<unsigned int, unsigned int>> m_gcode_lines_map;
 
     size_t m_times_cache_id{0};
 
@@ -995,15 +1021,21 @@ public:
         // return: number of internal G1 lines (from G2/G3 splitting) processed
         unsigned int update(const std::string& line, size_t lines_counter, size_t g1_lines_counter)
     {
-        unsigned int ret = 0;
-        m_gcode_lines_map.push_back({lines_counter, 0});
+        const bool is_arc  = GCodeReader::GCodeLine::cmd_is(line, "G2") || GCodeReader::GCodeLine::cmd_is(line, "G3");
+        const bool is_move = is_arc || GCodeReader::GCodeLine::cmd_is(line, "G0") || GCodeReader::GCodeLine::cmd_is(line, "G1") ||
+                             GCodeReader::GCodeLine::cmd_is(line, "G28");
+        return this->update(is_move, is_arc, lines_counter, g1_lines_counter);
+    }
 
-        if (GCodeReader::GCodeLine::cmd_is(line, "G0") || GCodeReader::GCodeLine::cmd_is(line, "G1") ||
-            GCodeReader::GCodeLine::cmd_is(line, "G2") || GCodeReader::GCodeLine::cmd_is(line, "G3") ||
-            GCodeReader::GCodeLine::cmd_is(line, "G28"))
-            ++g1_lines_counter;
-        else
+    // The same for a line already classified: is_move for G0, G1, G2, G3 and G28, is_arc for G2 and G3
+    unsigned int update(bool is_move, bool is_arc, size_t lines_counter, size_t g1_lines_counter)
+    {
+        unsigned int ret = 0;
+        m_gcode_lines_map.emplace_back(static_cast<unsigned int>(lines_counter), 0u);
+
+        if (!is_move)
             return ret;
+        ++g1_lines_counter;
 
         auto init_it = m_machines[Normal].g1_times_cache.begin() + m_times_cache_id;
         auto it      = init_it;
@@ -1016,7 +1048,7 @@ public:
             return ret;
 
         // search for internal G1 lines
-        if (GCodeReader::GCodeLine::cmd_is(line, "G2") || GCodeReader::GCodeLine::cmd_is(line, "G3")) {
+        if (is_arc) {
             while (it != m_machines[Normal].g1_times_cache.end() && it->remaining_internal_g1_lines > 0) {
                 ++it;
                 ++m_times_cache_id;
@@ -1053,8 +1085,16 @@ public:
         ++m_added_lines_counter;
         if (!ignore_from_move) {
             assert(!m_gcode_lines_map.empty());
-            m_gcode_lines_map.back().second = m_added_lines_counter;
+            m_gcode_lines_map.back().second = static_cast<unsigned int>(m_added_lines_counter);
         }
+    }
+
+    // Pass a whole line straight to the writer. Only valid when writing by size, which keeps no line cache.
+    void append_line_by_size(std::string_view line)
+    {
+        assert(m_write_type == EWriteType::BySize && !line.empty() && !m_gcode_lines_map.empty());
+        m_writer.append(line);
+        m_gcode_lines_map.back().second = static_cast<unsigned int>(++m_added_lines_counter);
     }
 
     // Insert the gcode lines required by the command cmd by backtracing into the cache
@@ -1167,10 +1207,10 @@ public:
     {
         if (gcode_id == static_cast<unsigned int>(-1))
             return gcode_id;
-        auto it = std::lower_bound(m_gcode_lines_map.begin(), m_gcode_lines_map.end(), static_cast<size_t>(gcode_id),
-            [](const std::pair<size_t, size_t>& e, size_t v) { return e.first < v; });
-        if (it != m_gcode_lines_map.end() && it->first == static_cast<size_t>(gcode_id))
-            return static_cast<unsigned int>(it->second);
+        auto it = std::lower_bound(m_gcode_lines_map.begin(), m_gcode_lines_map.end(), gcode_id,
+            [](const std::pair<unsigned int, unsigned int>& e, unsigned int v) { return e.first < v; });
+        if (it != m_gcode_lines_map.end() && it->first == gcode_id)
+            return it->second;
         return gcode_id;
     }
 
@@ -1273,6 +1313,7 @@ void GCodeProcessor::run_post_process()
     }
 
     m_result.lines_ends.clear();
+    m_result.lines_ends.reserve(m_line_id);
     // m_result.lines_ends.emplace_back(std::vector<size_t>());
     GCodeFileWriter writer(out, out_path, m_result.lines_ends, "GCode processor post process export failed.\nIs the disk full?");
     ExportLines export_line(m_result.backtrace_enabled ? ExportLines::EWriteType::ByTime : ExportLines::EWriteType::BySize,
@@ -1785,6 +1826,26 @@ void GCodeProcessor::run_post_process()
         }
     };
 
+    // A plain G0-G3 line holds no placeholder or tag, so unless it needs the line cache or the usage blocks it is
+    // copied to the output as it is. Returns false for a line the general path below has to process.
+    const bool copy_plain_moves = !m_result.backtrace_enabled && !m_enable_pre_heating;
+    auto process_plain_move = [&](std::string_view line) {
+        if (line.size() < 4 || line[0] != 'G' || line[1] < '0' || line[1] > '3' || line[2] != ' ' ||
+            line.find_first_of(std::string_view("@\r\0", 3)) != std::string_view::npos)
+            return false;
+        const bool is_arc = line[1] >= '2';
+        ++line_id;
+        const unsigned int internal_g1_lines_counter = export_line.update(true, is_arc, line_id, g1_lines_counter);
+        export_line.append_line_by_size(line);
+        // add lines M73 where needed
+        if (is_arc) {
+            process_line_move(g1_lines_counter + internal_g1_lines_counter);
+            g1_lines_counter += (1 + internal_g1_lines_counter);
+        } else
+            process_line_move(g1_lines_counter++);
+        return true;
+    };
+
     {
         // Read the input stream 64kB at a time, extract lines and process them.
         std::vector<char> buffer(65536 * 10, 0);
@@ -1798,13 +1859,25 @@ void GCodeProcessor::run_post_process()
             auto it        = buffer.begin();
             auto it_bufend = buffer.begin() + cnt_read;
             while (it != it_bufend || (eof && ! gcode_line.empty())) {
+                if (copy_plain_moves && gcode_line.empty() && *it == 'G') {
+                    const char* line_begin = &*it;
+                    const size_t remaining = size_t(it_bufend - it);
+                    if (const void* eol = ::memchr(line_begin, '\n', remaining); eol != nullptr) {
+                        const size_t length = size_t(static_cast<const char*>(eol) - line_begin) + 1;
+                        if (process_plain_move(std::string_view(line_begin, length))) {
+                            it += length;
+                            continue;
+                        }
+                    }
+                }
                 // Find end of line.
                 bool eol    = false;
                 auto it_end = it;
                 for (; it_end != it_bufend && ! (eol = *it_end == '\r' || *it_end == '\n'); ++ it_end) ;
                 // End of line is indicated also if end of file was reached.
                 eol |= eof && it_end == it_bufend;
-                gcode_line.insert(gcode_line.end(), it, it_end);
+                if (it != it_end)
+                    gcode_line.append(&*it, size_t(it_end - it));
 
                 it = it_end;
                 // append EOL.
@@ -2719,11 +2792,13 @@ void GCodeProcessorResult::reset() {
 
     // moves and lines_ends grow with the print: free them, as no reset result reuses the capacity.
     clear_and_shrink(moves);
+    clear_and_shrink(overhang_line_profiles);
     plate_mass = {};
     first_layer_print_bbox.reset();
     object_masses.clear();
     body_masses.clear();
     support_masses.clear();
+    has_overhang_metadata = false;
     clear_and_shrink(lines_ends);
     printable_area = Pointfs();
     //BBS: add bed exclude area
@@ -3000,12 +3075,14 @@ bool GCodeProcessor::check_multi_extruder_gcode_valid(const int                 
 
     struct GCodePosInfo
     {
-        Points pos;
-        Points pos_custom;
-        float  max_print_z;
-        float  max_print_z_custom;
+        BoundingBox bbox; // undefined for a filament that only custom G-code extrudes
+        float       max_print_z { 0.f };
     };
     std::map<int, std::map<int, GCodePosInfo>> gcode_path_pos; // object_id, filament_id, pos
+    // Moves come in runs of the same object and filament.
+    GCodePosInfo *info         = nullptr;
+    int           info_object  = 0;
+    int           info_filament = 0;
     for (const GCodeProcessorResult::MoveVertex &move : m_result.moves) {
         // sometimes, the start line extrude was outside the edge of plate a little, this is allowed, so do not include into the gcode_path_pos
         if (move.type == EMoveType::Extrude /* && move.extrusion_role != ExtrusionRole::erFlush || move.type == EMoveType::Travel*/) {
@@ -3015,14 +3092,14 @@ bool GCodeProcessor::check_multi_extruder_gcode_valid(const int                 
             // original print_z source (the slicer's layer-Z comment) so
             // non-belt behaviour is bit-for-bit unchanged.
             const float z_for_height = machine_frame_active ? float(cp.z()) : move.print_z;
-            if (move.extrusion_role == ExtrusionRole::erCustom) {
-                gcode_path_pos[move.object_label_id][int(move.extruder_id)].pos_custom.emplace_back(to_2d(cp));
-                gcode_path_pos[move.object_label_id][int(move.extruder_id)].max_print_z_custom =
-                    std::max(gcode_path_pos[move.object_label_id][int(move.extruder_id)].max_print_z_custom, z_for_height);
-            } else {
-                gcode_path_pos[move.object_label_id][int(move.extruder_id)].pos.emplace_back(to_2d(cp));
-                gcode_path_pos[move.object_label_id][int(move.extruder_id)].max_print_z = std::max(gcode_path_pos[move.object_label_id][int(move.extruder_id)].max_print_z,
-                                                                                                   z_for_height);
+            if (move.extrusion_role != ExtrusionRole::erCustom) {
+                if (info == nullptr || info_object != move.object_label_id || info_filament != int(move.extruder_id)) {
+                    info_object   = move.object_label_id;
+                    info_filament = int(move.extruder_id);
+                    info          = &gcode_path_pos[info_object][info_filament];
+                }
+                info->bbox.merge(to_2d(cp));
+                info->max_print_z = std::max(info->max_print_z, z_for_height);
             }
         }
     }
@@ -3064,11 +3141,9 @@ bool GCodeProcessor::check_multi_extruder_gcode_valid(const int                 
             // filament's extruder, so leave that filament unchecked.
             if (extruder_id < 0)
                 continue;
-            Points iter_points;//temp points
-            iter_points.insert(iter_points.end(), iter->second.pos.begin(), iter->second.pos.end());// put object/wipetower extrude position in
-            Polygon     path_poly(iter_points);
-            if (path_poly.empty()) continue;
-            BoundingBox bbox = path_poly.bounding_box();
+            // Of the object's or wipe tower's extrusions.
+            const BoundingBox &bbox = iter->second.bbox;
+            if (! bbox.defined) continue;
             if (plate_printable_bbox.defined) {
                 if (!plate_printable_bbox.contains(bbox)) { // out of the bed area
                     m_result.gcode_check_result.error_code |= (1<<2);
@@ -3104,11 +3179,6 @@ bool GCodeProcessor::check_multi_extruder_gcode_valid(const int                 
             // }
 
             if (extruder_size > 1) {// in multi extruder condition
-                /*//iter_points.insert(iter_points.end(), iter->second.pos_custom.begin(), iter->second.pos_custom.end()); // put custom extrude position in
-                //Polygon     path_poly_custom(iter_points);
-                //BoundingBox bbox_custom = path_poly_custom.bounding_box();
-                //bbox_custom.offset(-scale_(1.0)); // Narrow the range to provide a tolerance for the custom gcode
-                //bbox.merge(bbox_custom);          // merge the custom gcode pos with other pos*/
                 const uint64_t unprintable_mask = unprintable_extruders(bbox);
                 // check printable area
                 if ((extruder_id < unprintable_areas.size()) && (unprintable_mask & (uint64_t(1) << extruder_id))) {
@@ -3824,6 +3894,12 @@ void GCodeProcessor::reset()
     m_fan_speed = 0.0f;
     m_z_offset = 0.0f;
     m_pressure_advance = 0.0f;
+    // Orca: Imported G-code without overhang tags is treated as fully supported.
+    m_overhang_percentage = 0.0f;
+    m_overhang_z_distance = 0.0f;
+    m_overhang_profile.clear();
+    m_overhang_profile_samples = 0;
+    m_open_overhang_line_profile = 0;
 
     m_extrusion_role = erNone;
 
@@ -3892,6 +3968,7 @@ void GCodeProcessor::reset()
 
     m_seams_count = 0;
     m_g29_time_added = false;
+    m_measure_g29_time = false;
     m_preheat_time = 0.f;
     m_preheat_steps = 1;
 }
@@ -4013,6 +4090,29 @@ void GCodeProcessor::process_buffer(const std::string &buffer)
     m_parser.parse_buffer(buffer, [this](GCodeReader&, const GCodeReader::GCodeLine& line) {
         this->process_gcode_line(line, false);
     });
+}
+
+std::vector<GCodeProcessor::Deposit> GCodeProcessor::process_buffer_deferring_deposits(const std::string &buffer)
+{
+    std::vector<Deposit> deposits;
+    m_deferred_deposits = &deposits;
+    const ScopeGuard restore([this] { m_deferred_deposits = nullptr; });
+    this->process_buffer(buffer);
+    return deposits;
+}
+
+void GCodeProcessor::add_deposits(const std::vector<Deposit> &deposits)
+{
+    for (const Deposit &deposit : deposits)
+        this->add_deposit(deposit);
+}
+
+void GCodeProcessor::reserve_moves(double progress)
+{
+    std::vector<GCodeProcessorResult::MoveVertex> &moves = m_result.moves;
+    // Grown to the expected size once the capacity runs short, instead of being copied each time it grows by a half.
+    if (progress > 0. && progress < 1. && moves.capacity() - moves.size() < moves.size() / 10)
+        moves.reserve(std::min(size_t(1.1 * double(moves.size()) / progress), 8 * moves.size()));
 }
 
 void GCodeProcessor::configure_exclusion_volume_path_check(const PrintConfig &config)
@@ -4263,6 +4363,11 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line, bool
     m_start_position = m_end_position;
 
     const std::string_view cmd = line.cmd();
+    // Nearly every line is a G1, so skip the command lookup for it.
+    if (cmd == "G1") {
+        process_G1(line);
+        return;
+    }
     if (m_flavor == gcfKlipper)
     {
         if (ascii_iequals(cmd, "SET_VELOCITY_LIMIT"))
@@ -4301,11 +4406,11 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line, bool
         const std::string_view comment(comment_begin, raw_end - comment_begin);
         if (comment.length() > 2 && comment.front() == ';')
         {
-            std::string comment_content(comment.substr(1)); // only format like ";V{cmd}" is valid
+            const std::string_view comment_content = comment.substr(1); // only format like ";V{cmd}" is valid
             if (comment_content[0] == 'V' || comment_content[0] == 'v') {
                 GCodeReader reader;
                 GCodeReader::GCodeLine new_line;
-                reader.parse_line(comment_content, [&new_line](const auto& greader, const auto& gline) {
+                reader.parse_line(std::string(comment_content), [&new_line](const auto& greader, const auto& gline) {
                     new_line = gline;
                     });
                 m_command_processor.process_comand(new_line.cmd(), new_line);
@@ -4509,6 +4614,10 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
     // extrusion role tag
     if (boost::starts_with(comment, machine_tag(ETags::Role))) {
         set_extrusion_role(ExtrusionEntity::string_to_role(comment.substr(machine_tag(ETags::Role).length())));
+        // A measured role entered without a fresh reading must not inherit the model printed before
+        // a support or another unmeasured section.
+        if (!measures_overhang(m_extrusion_role))
+            m_overhang_percentage = 0.0f;
         if (m_extrusion_role == erExternalPerimeter)
             m_seams_detector.activate(true);
         m_processing_start_custom_gcode = (m_extrusion_role == erCustom && m_g1_line_id == 0);
@@ -4670,6 +4779,89 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
         if (boost::starts_with(comment, machine_tag(ETags::Width))) {
             if (!parse_number(comment.substr(machine_tag(ETags::Width).size()), m_forced_width))
                 BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid value for Width (" << comment << ").";
+            return;
+        }
+        // Orca: Accept only finite, nonnegative spacing. Invalid tags clear a stale override, and this
+        // auxiliary tag alone must not advertise overhang data when no percentages were provided.
+        if (boost::starts_with(comment, machine_tag(ETags::Overhang_Z_Distance))) {
+            float z_distance = 0.0f;
+            if (!parse_overhang_number(comment.substr(machine_tag(ETags::Overhang_Z_Distance).size()), z_distance) ||
+                !std::isfinite(z_distance) || z_distance < 0.0f) {
+                m_overhang_z_distance = 0.0f;
+                BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid Overhang Z distance (" << comment << ").";
+                return;
+            }
+            m_overhang_z_distance = z_distance;
+            return;
+        }
+        // Orca: Validate a temporary value before publishing it: parsing can partially succeed, and
+        // clamping alone does not reject NaN. Clear invalid readings so they cannot poison preview colors.
+        if (boost::starts_with(comment, machine_tag(ETags::Overhang))) {
+            // Orca: A new scalar reading supersedes any pending profile from preceding metadata,
+            // and starts a new line: the pieces of a split line carry no metadata between them.
+            m_overhang_profile.clear();
+            m_overhang_profile_samples = 0;
+            m_open_overhang_line_profile = 0;
+            float percentage = 0.0f;
+            if (!parse_overhang_number(comment.substr(machine_tag(ETags::Overhang).size()), percentage) ||
+                !std::isfinite(percentage)) {
+                m_overhang_percentage = 0.0f;
+                BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid value for Overhang (" << comment << ").";
+                return;
+            }
+            m_overhang_percentage = std::clamp(percentage, 0.0f, MAX_OVERHANG_PERCENTAGE);
+            m_result.has_overhang_metadata = true;
+            return;
+        }
+        // Uniform profiles arrive as total,offset,percentages... in ordered chunks, a run of equal cells as
+        // value*count. Validate complete numbers, bounds and ordering before allowing a profile into the preview.
+        const bool arc_profile = boost::starts_with(comment, machine_tag(ETags::Overhang_Arc));
+        if (arc_profile || boost::starts_with(comment, machine_tag(ETags::Overhang_Line))) {
+            const ETags type = arc_profile ? ETags::Overhang_Arc : ETags::Overhang_Line;
+            m_open_overhang_line_profile = 0;
+            std::string_view data = comment.substr(machine_tag(type).size());
+            const auto next_token = [&data]() {
+                const size_t comma = data.find(',');
+                const std::string_view token = data.substr(0, comma);
+                data = comma == std::string_view::npos ? std::string_view{} : data.substr(comma + 1);
+                return token;
+            };
+            // Orca: The legacy numeric parser supports int, not size_t. Keep the bounded header portable
+            // and reject missing fields before calling converters that require a nonempty string.
+            int total = 0;
+            int offset = 0;
+            bool valid = !data.empty() && data.back() != ',' && parse_overhang_number(next_token(), total) &&
+                !data.empty() && parse_overhang_number(next_token(), offset) && !data.empty() &&
+                total >= 2 && total <= MAX_OVERHANG_PROFILE_SAMPLES && offset >= 0;
+            if (valid && offset == 0) {
+                m_overhang_profile.clear();
+                m_overhang_profile_samples = total;
+                m_overhang_profile_type = type;
+            }
+            valid = valid && type == m_overhang_profile_type &&
+                total == m_overhang_profile_samples && offset == GCodeProcessorResult::overhang_cells(m_overhang_profile);
+            while (valid && !data.empty()) {
+                const std::string_view token = next_token();
+                const size_t star = token.find('*');
+                float percentage = 0.0f;
+                int count = 1;
+                const size_t cells = GCodeProcessorResult::overhang_cells(m_overhang_profile);
+                valid = parse_overhang_number(token.substr(0, star), percentage) && std::isfinite(percentage) &&
+                    percentage >= 0.0f && percentage <= MAX_OVERHANG_PERCENTAGE &&
+                    (star == std::string_view::npos ||
+                        (parse_overhang_number(token.substr(star + 1), count) && count >= 2)) &&
+                    cells + size_t(count) <= size_t(total);
+                // Keep runs, whether the G-code wrote equal cells as value*count or one by one.
+                if (valid && !m_overhang_profile.empty() && m_overhang_profile.back().percentage == percentage)
+                    m_overhang_profile.back().end_cell = uint32_t(cells + count);
+                else if (valid)
+                    m_overhang_profile.push_back({uint32_t(cells + count), percentage});
+            }
+            if (!valid) {
+                m_overhang_profile.clear();
+                m_overhang_profile_samples = 0;
+                BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid overhang profile (" << comment << ").";
+            }
             return;
         }
         // Orca: manual tool change tag
@@ -5294,6 +5486,11 @@ void GCodeProcessor::update_position_known_from_move(const GCodeReader::GCodeLin
 
 void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line, const std::optional<unsigned int>& remaining_internal_g1_lines)
 {
+    const bool new_profile = m_overhang_profile_samples != 0;
+    GCodeProcessorResult::OverhangRuns profile = take_overhang_profile(line, ETags::Overhang_Line);
+    Vec3f start = Vec3f::Zero();
+    if (!profile.empty() && !m_result.moves.empty())
+        start = m_result.moves.back().position;
     std::array<std::optional<double>, 4> g1_axes = { std::nullopt, std::nullopt, std::nullopt, std::nullopt };
     if (line.has_x()) g1_axes[X] = (double)line.x();
     if (line.has_y()) g1_axes[Y] = (double)line.y();
@@ -5310,6 +5507,39 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line, const std::o
             g1_feedrate = line.precise_value(F);
     }
     process_G1(g1_axes, g1_feedrate);
+    if (!new_profile && m_open_overhang_line_profile == 0)
+        return;
+    // Feedrate-only G1 commands may sit between the pieces of a split line.
+    if (!new_profile && !line.has_x() && !line.has_y() && !line.has_z() && !line.has_e())
+        return;
+    // A piece in a role the metadata does not measure ends the split line instead of extending it.
+    GCodeProcessorResult::MoveVertex *move = !m_result.moves.empty() && line.cmd() == "G1" && m_result.moves.back().gcode_id == m_line_id &&
+        m_result.moves.back().type == EMoveType::Extrude && measures_overhang(m_extrusion_role) ? &m_result.moves.back() : nullptr;
+    const unsigned int open_profile = std::exchange(m_open_overhang_line_profile, 0);
+    if (move == nullptr)
+        return;
+    // The planner processes the original G1 once. Only the renderer will subdivide its profile,
+    // including any actual-speed vertices inserted later by the time processor.
+    if (!profile.empty()) {
+        m_result.overhang_line_profiles.push_back({start, move->position, std::move(profile)});
+        move->overhang_profile_id = m_open_overhang_line_profile = static_cast<unsigned int>(m_result.overhang_line_profiles.size());
+        m_result.has_overhang_metadata = true;
+        return;
+    }
+    // The pressure equalizer and the fan mover split a G1 after the profile was written, keeping its marker on
+    // every piece. Extend the profile over the collinear pieces that follow, so each renders its own cells.
+    if (new_profile || open_profile == 0 || !has_inline_tag(line.comment(), ETags::Overhang_Line_Apply))
+        return;
+    GCodeProcessorResult::OverhangLineProfile &open = m_result.overhang_line_profiles[open_profile - 1];
+    const Vec3f chain = move->position - open.start;
+    const Vec3f covered = open.end - open.start;
+    const float chain_length_squared = chain.squaredNorm();
+    // Positions carry three decimals, so the previous end may sit a few microns off the extended line.
+    if (chain_length_squared <= covered.squaredNorm() || covered.dot(chain) <= 0.0f ||
+        (covered - chain * (covered.dot(chain) / chain_length_squared)).norm() > 0.01f)
+        return;
+    open.end = move->position;
+    move->overhang_profile_id = m_open_overhang_line_profile = open_profile;
 }
 
 void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes, const std::optional<double>& feedrate,
@@ -5444,6 +5674,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
             m_used_filaments.increase_model_caches(accounted_volume);
     }
 
+    float overhang_width_ratio = 0.f;
     if (type == EMoveType::Extrude) {
         float area_toolpath_cross_section = static_cast<float>(volume_extruded_filament) / delta_xyz;
         // volume extruded filament / tool displacement = area toolpath cross section
@@ -5489,6 +5720,10 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
         if (m_width == 0.0f)
             m_width = DEFAULT_TOOLPATH_WIDTH;
 
+        // Orca: The overhang angle uses the full width, whether tagged or derived from extrusion. Legacy G-code has
+        // no slice-plane spacing, which differs from the extrusion height when layers have different thicknesses.
+        if (measures_overhang(m_extrusion_role))
+            overhang_width_ratio = m_width / (m_overhang_z_distance > 0.0f ? m_overhang_z_distance : m_height);
         // clamp width to avoid artifacts which may arise from wrong values of m_height
         m_width = std::min(m_width, std::max(2.0f, 4.0f * m_height));
     }
@@ -5863,6 +6098,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
 
     // store move
     store_move_vertex(type);
+    m_result.moves.back().overhang_width_ratio = overhang_width_ratio;
 }
 
 void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
@@ -6194,8 +6430,63 @@ void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
     // do not save the move
 }
 
+bool GCodeProcessor::has_inline_tag(std::string_view comment, ETags tag)
+{
+    // Splitting on semicolons supports both an existing human-readable comment and an appended marker. The two tag
+    // dialects spell a marker alike but for its spacing, which trimming drops, so either dialect's marker matches.
+    const auto trim = [](std::string_view value) {
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
+            value.remove_prefix(1);
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
+            value.remove_suffix(1);
+        return value;
+    };
+    const std::string_view marker = trim(reserved_tag(tag, false));
+    while (!comment.empty()) {
+        const size_t separator = comment.find(';');
+        if (trim(comment.substr(0, separator)) == marker)
+            return true;
+        comment = separator == std::string_view::npos ? std::string_view{} : comment.substr(separator + 1);
+    }
+    return false;
+}
+
+GCodeProcessorResult::OverhangRuns GCodeProcessor::take_overhang_profile(const GCodeReader::GCodeLine& line, ETags type)
+{
+    if (m_overhang_profile_samples == 0)
+        return {};
+    // A profile is inert until an exact standalone marker in this motion's inline comment binds it.
+    const bool apply_overhang_profile = has_inline_tag(line.comment(), type == ETags::Overhang_Arc ?
+        ETags::Overhang_Arc_Apply : ETags::Overhang_Line_Apply);
+
+    // Feedrate-only G1 commands may be inserted between metadata and the extrusion.
+    if (type == ETags::Overhang_Line && !apply_overhang_profile &&
+        !line.has_x() && !line.has_y() && !line.has_z() && !line.has_e())
+        return {};
+
+    // Every motion consumes the candidate, marked or not. Missing chunks or a missing marker leave the scalar
+    // fallback untouched, so a removed or inserted line cannot carry a profile to an unmarked move.
+    GCodeProcessorResult::OverhangRuns overhang_profile;
+    if (apply_overhang_profile && m_overhang_profile_type == type)
+        overhang_profile.swap(m_overhang_profile);
+    else
+        m_overhang_profile.clear();
+    // Orca: An inline marker alone is not metadata: two empty containers also have matching sizes.
+    // Require the minimum valid profile length. A role the metadata does not measure stays N/A, whatever
+    // profile a foreign file attaches to it. The Overhang view becomes available once the profile colours an
+    // extrusion the result keeps.
+    if (!apply_overhang_profile || !measures_overhang(m_extrusion_role) || m_overhang_profile_samples < 2 ||
+        GCodeProcessorResult::overhang_cells(overhang_profile) != m_overhang_profile_samples)
+        overhang_profile.clear();
+    m_overhang_profile_samples = 0;
+    return overhang_profile;
+}
+
 void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool clockwise)
 {
+    const GCodeProcessorResult::OverhangRuns overhang_profile = take_overhang_profile(line, ETags::Overhang_Arc);
+    m_open_overhang_line_profile = 0;
+
     enum class EFitting { None, IJ, R };
     std::string_view axis_pos_I;
     std::string_view axis_pos_J;
@@ -6352,8 +6643,9 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
         m_smooth_arc = SmoothArc{ float(arc.start_radius()), tangent(rel_arc_start), tangent(rel_arc_end), true, false };
     }
 
-    auto internal_only_g1_line = [this](const AxisCoords& target, bool has_z, const std::optional<float>& feedrate,
-        const std::optional<float>& extrusion, const std::optional<unsigned int>& remaining_internal_g1_lines = std::nullopt) {
+    auto internal_only_g1_line = [this, &overhang_profile](const AxisCoords& target, bool has_z, const std::optional<float>& feedrate,
+        const std::optional<float>& extrusion, double start_fraction, double end_fraction,
+        const std::optional<unsigned int>& remaining_internal_g1_lines = std::nullopt) {
           std::array<std::optional<double>, 4> g1_axes = { target[X], target[Y], std::nullopt, std::nullopt };
           std::optional<double> g1_feedrate = std::nullopt;
           if (has_z)
@@ -6362,11 +6654,47 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
               g1_axes[E] = target[E];
           if (feedrate.has_value())
               g1_feedrate = (double)*feedrate / MMMIN_TO_MMSEC;
+          // Orca: Reuse the existing timing/geometry tessellation exactly. Each preview segment gets
+          // its local maximum, including interior profile samples so narrow unsupported patches survive.
+          // Interpolate boundary readings because profile spacing need not match firmware segmentation.
+          const float fallback = m_overhang_percentage;
+          if (const size_t samples = GCodeProcessorResult::overhang_cells(overhang_profile); samples >= 2) {
+              const double last = double(samples - 1);
+              const double begin = std::clamp(start_fraction, 0.0, 1.0) * last;
+              const double end = std::clamp(end_fraction, 0.0, 1.0) * last;
+              const auto at = [&overhang_profile](size_t i) { return GCodeProcessorResult::overhang_run(overhang_profile, i)->percentage; };
+              // The cap stands for no lower edge within reach, not for a distance: between it and a measured sample, a
+              // chord end reads the nearer of the two instead of a blend. A wall clamped at ten widths reads the same
+              // cap, and stands for no one distance either.
+              const auto interpolate = [&at, samples](double position) {
+                  const size_t i = size_t(position);
+                  const size_t next = std::min(i + 1, samples - 1);
+                  const float here = at(i);
+                  const float there = at(next);
+                  if (here != there && std::max(here, there) >= MAX_OVERHANG_PERCENTAGE)
+                      return position - double(i) < 0.5 ? here : there;
+                  return here + float(position - i) * (there - here);
+              };
+              m_overhang_percentage = std::max(interpolate(begin), interpolate(end));
+              // The interior samples from..to, a run at a time.
+              const size_t from = size_t(std::ceil(begin));
+              const size_t to   = size_t(end);
+              for (auto run = GCodeProcessorResult::overhang_run(overhang_profile, from); from <= to; ++run) {
+                  m_overhang_percentage = std::max(m_overhang_percentage, run->percentage);
+                  if (run->end_cell > to)
+                      break;
+              }
+          }
           if (m_smooth_arc)
               m_smooth_arc->last_chord = !remaining_internal_g1_lines.has_value();
           process_G1(g1_axes, g1_feedrate, G1DiscretizationOrigin::G2G3, remaining_internal_g1_lines);
           if (m_smooth_arc)
               m_smooth_arc->first_chord = false;
+          m_overhang_percentage = fallback;
+          // The profile is overhang metadata once it colours an extrusion of this arc that the result keeps.
+          if (!overhang_profile.empty() && !m_result.moves.empty() && m_result.moves.back().gcode_id == m_line_id &&
+              m_result.moves.back().type == EMoveType::Extrude)
+              m_result.has_overhang_metadata = true;
     };
 
     if (m_flavor == gcfMarlinFirmware) {
@@ -6428,14 +6756,15 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
 
                 m_start_position = m_end_position; // this is required because we are skipping the call to process_gcode_line()
                 internal_only_g1_line(adjust_target(arc_target, prev_target), z_per_segment != 0.0, (i == 1) ? feedrate : std::nullopt,
-                    extrusion, segments - i);
+                    extrusion, double(i - 1) / segments, double(i) / segments, segments - i);
                 prev_target = arc_target;
             }
         }
 
         // Ensure last segment arrives at target location.
         m_start_position = m_end_position; // this is required because we are skipping the call to process_gcode_line()
-        internal_only_g1_line(adjust_target(end_position, prev_target), arc.delta_z() != 0.0, (segments == 1) ? feedrate : std::nullopt, extrusion);
+        internal_only_g1_line(adjust_target(end_position, prev_target), arc.delta_z() != 0.0, (segments == 1) ? feedrate : std::nullopt,
+            extrusion, double(segments - 1) / segments, 1.0);
     }
     else {
         // calculate arc segments
@@ -6495,13 +6824,14 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
 
             m_start_position = m_end_position; // this is required because we are skipping the call to process_gcode_line()
             internal_only_g1_line(adjust_target(arc_target, prev_target), z_per_segment != 0.0, (i == 1) ? feedrate : std::nullopt,
-                extrusion, segments - i);
+                extrusion, double(i - 1) / segments, double(i) / segments, segments - i);
             prev_target = arc_target;
         }
 
         // Ensure last segment arrives at target location.
         m_start_position = m_end_position; // this is required because we are skipping the call to process_gcode_line()
-        internal_only_g1_line(adjust_target(end_position, prev_target), arc.delta_z() != 0.0, (segments == 1) ? feedrate : std::nullopt, extrusion);
+        internal_only_g1_line(adjust_target(end_position, prev_target), arc.delta_z() != 0.0, (segments == 1) ? feedrate : std::nullopt,
+            extrusion, double(segments - 1) / segments, 1.0);
     }
 
     m_smooth_arc.reset();
@@ -7110,8 +7440,14 @@ void GCodeProcessor::process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& li
         R"(\s(VELOCITY|ACCEL|ACCEL_TO_DECEL|SQUARE_CORNER_VELOCITY|MINIMUM_CRUISE_RATIO)\s*=\s*([+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)(?=\s|;|$))",
         std::regex::icase);
     const std::string command = line.raw().substr(0, line.raw().find(';'));
-    std::vector<std::pair<std::string, float>> parameters;
-    for (std::sregex_iterator it(command.begin(), command.end(), parameter_pattern), end; it != end; ++it) {
+    // The G-code repeats a few such lines all over, and the pattern is slow to match.
+    using Parameters = std::vector<std::pair<std::string, float>>;
+    static thread_local std::unordered_map<std::string, Parameters> known_commands;
+    if (known_commands.size() > 256)
+        known_commands.clear();
+    const auto [known, is_new] = known_commands.try_emplace(command);
+    Parameters &parameters = known->second;
+    if (is_new) for (std::sregex_iterator it(command.begin(), command.end(), parameter_pattern), end; it != end; ++it) {
         float value;
         try {
             value = std::stof((*it)[2].str());
@@ -7831,7 +8167,9 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, 
         std::max<unsigned int>(1, m_layer_id) - 1,
         internal_only,
         m_object_label_id,
-        m_print_z
+        m_print_z,
+        // Orca: Snapshot the active percentage on every move so libvgcode can split color spans.
+        measures_overhang(m_extrusion_role) ? m_overhang_percentage : NO_OVERHANG_PERCENTAGE
     });
 
     if (type == EMoveType::Seam) {
@@ -7883,11 +8221,21 @@ void GCodeProcessor::add_object_mass(int filament_id, float volume)
 
     const bool   has_density = size_t(filament_id) < m_result.filament_densities.size() && m_result.filament_densities[filament_id] > 0.f;
     const double mass        = double(volume) * (has_density ? m_result.filament_densities[filament_id] : DEFAULT_FILAMENT_DENSITY);
-    // In the frame of the stored moves, the bead's center half its height below the nozzle, from the move's start to its end.
     const Vec3d half_height = 0.5 * double(m_height) * Vec3d::UnitZ();
     const Vec3d offset      = Vec3d(m_x_offset, m_y_offset, -m_z_offset) - half_height + m_extruder_offsets[filament_id].cast<double>();
-    const Vec3d start       = Vec3d(m_start_position[X], m_start_position[Y], m_start_position[Z]) + offset;
-    const Vec3d end         = Vec3d(m_end_position[X], m_end_position[Y], m_end_position[Z]) + offset;
+    const Deposit deposit{ role, volume, m_height, mass, std::max<unsigned int>(1, m_layer_id) - 1,
+                           Vec3d(m_start_position[X], m_start_position[Y], m_start_position[Z]) + offset,
+                           Vec3d(m_end_position[X], m_end_position[Y], m_end_position[Z]) + offset };
+    if (m_deferred_deposits)
+        m_deferred_deposits->emplace_back(deposit);
+    else
+        this->add_deposit(deposit);
+}
+
+void GCodeProcessor::add_deposit(const Deposit &deposit)
+{
+    const auto &[role, volume, height, mass, layer, start, end] = deposit;
+    const Vec3d half_height = 0.5 * double(height) * Vec3d::UnitZ();
     // The second moments of a uniform segment, m (2 s s^T + s e^T + e s^T + 2 e e^T) / 6: its diagonal, and the entries for
     // the axis pairs xy, xz and yz.
     const auto lhs = [](const Vec3d &v) { return Vec3d(v.x(), v.x(), v.y()); };
@@ -7910,13 +8258,12 @@ void GCodeProcessor::add_object_mass(int filament_id, float volume)
         belt_extent.merge(belt_start.cwiseMax(belt_end) + belt_half_height);
     }
     const bool   part  = role != erBrim && !is_support(role);
-    const size_t layer = std::max<unsigned int>(1, m_layer_id) - 1;
 
     m_result.plate_mass.add(sum, extent, belt_extent, layer);
     // The brim belongs to the plate alone.
     if (role == erBrim || !m_mass_locator)
         return;
-    const auto add = [&sum, &extent, &belt_extent, layer](std::vector<GCodeProcessorResult::ObjectMass> &masses, int index) {
+    const auto add = [&sum, &extent, &belt_extent, layer = layer](std::vector<GCodeProcessorResult::ObjectMass> &masses, int index) {
         if (index < 0)
             return;
         if (masses.size() <= size_t(index))

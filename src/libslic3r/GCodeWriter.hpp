@@ -25,6 +25,8 @@ namespace Slic3r {
 
 class GCodeWriter {
 public:
+    GCodeWriter(const GCodeWriter &) = delete;
+
     GCodeConfig config;
     bool multiple_extruders;
 
@@ -43,6 +45,9 @@ public:
         m_last_jerk(0), m_max_jerk_x(0), m_max_jerk_y(0),
         m_last_bed_temperature(0), m_last_bed_temperature_reached(true)
         {}
+    // Takes the state over for a generator that looks ahead on another thread, with filaments of its own to move.
+    void look_ahead_from(const GCodeWriter &source);
+    bool has_first_layer_point_test() const { return bool(m_first_layer_point_test); }
     Extruder* filament(size_t extruder_id) { assert(extruder_id < m_curr_filament_extruder.size()); return m_curr_filament_extruder[extruder_id]; }
     const Extruder* filament(size_t extruder_id) const { assert(extruder_id < m_curr_filament_extruder.size()); return m_curr_filament_extruder[extruder_id]; }
     Extruder* filament() { if (m_curr_extruder_id == -1) return nullptr; return m_curr_filament_extruder[m_curr_extruder_id]; }
@@ -237,7 +242,7 @@ protected:
     // here as m_remap_* / m_build_vol_max; the setters above forward to it.
     // Never null: a CartesianKinematics at the identity remap reproduces the
     // historical behaviour exactly.
-    std::unique_ptr<MachineKinematics> m_kinematics;
+    std::shared_ptr<MachineKinematics> m_kinematics;
 
     // Last configured remap / build volume, replayed onto a newly installed
     // kinematics so set_kinematics() and the setters are order-independent.
@@ -256,6 +261,11 @@ protected:
     size_t     m_cached_extruder_idx;
 
 private:
+    // The copy's pointers still lead to the source, see look_ahead_from().
+    GCodeWriter& operator=(const GCodeWriter &) = default;
+
+    // Of a copy made to look ahead; others share the axes program wide.
+    std::shared_ptr<Extruder::SharedAxes> m_own_shared_axes;
 	// Extruders are sorted by their ID, so that binary search is possible.
     std::vector<Extruder> m_filament_extruders;
     bool            m_single_extruder_multi_material;

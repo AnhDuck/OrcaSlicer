@@ -452,6 +452,8 @@ public:
 
     ModelVolume*            add_volume(const TriangleMesh &mesh, bool modify_to_center_geometry = true);
     ModelVolume*            add_volume(TriangleMesh &&mesh, ModelVolumeType type = ModelVolumeType::MODEL_PART, bool modify_to_center_geometry = true);
+    // Takes the convex hull of the mesh as centered by this function, when the caller has it already.
+    ModelVolume*            add_volume(TriangleMesh &&mesh, TriangleMesh &&convex_hull);
     ModelVolume*            add_volume(const ModelVolume &volume, ModelVolumeType type = ModelVolumeType::INVALID);
     ModelVolume*            add_volume(const ModelVolume &volume, TriangleMesh &&mesh);
     // Adds a volume for a mesh given in this object's coordinates, such as the result of a mesh boolean of its parts.

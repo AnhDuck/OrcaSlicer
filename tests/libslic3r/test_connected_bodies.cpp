@@ -120,6 +120,35 @@ TEST_CASE("The island locator tests the outlines only where boxes overlap", "[Co
     CHECK(locator.find(at(35., 45.)).first == -1);
 }
 
+TEST_CASE("The island locator tests an outline as the polygon does", "[ConnectedBodies]")
+{
+    // A comb with teeth of uneven length, its spine along y, and holes that touch neither each other nor the comb. The small
+    // coordinates put many of the points on edges, on vertices and level with them.
+    Polygon contour;
+    contour.points = { Point(0, 0), Point(40, 0) };
+    for (int tooth = 0; tooth < 12; ++tooth) {
+        const int y = 4 * tooth;
+        contour.points.insert(contour.points.end(), { Point(14 + (tooth * 7) % 23, y + 1), Point(14 + (tooth * 5) % 19, y + 2), Point(12, y + 3), Point(12, y + 4) });
+    }
+    contour.points.emplace_back(0, 50);
+    ExPolygon island(contour);
+    for (int hole = 0; hole < 6; ++hole)
+        island.holes.emplace_back(Points{ Point(2, 8 * hole + 1), Point(3, 8 * hole + 7), Point(9, 8 * hole + 5), Point(9, 8 * hole + 1) });
+    const ExPolygons    islands{ island };
+    const IslandLocator locator(islands, 5);
+
+    size_t inside = 0;
+    for (int y = -4; y <= 54; ++y)
+        for (int x = -4; x <= 44; ++x) {
+            const Point point(x, y);
+            const bool  contains = island.contains(point);
+            inside += contains;
+            if (locator.holds(0, point, true) != contains)
+                FAIL("At " << x << ", " << y);
+        }
+    CHECK(inside > 0);
+}
+
 TEST_CASE("Islands not told apart are found by their boxes", "[ConnectedBodies]")
 {
     const ExPolygons    islands = ring_inner_alone();

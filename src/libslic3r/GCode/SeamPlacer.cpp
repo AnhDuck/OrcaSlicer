@@ -16,7 +16,12 @@
 #include "libslic3r/TriangleSelector.hpp"
 #include "tbb/parallel_for.h"
 #include "tbb/blocked_range.h"
+#include "tbb/parallel_invoke.h"
 #include "tbb/parallel_reduce.h"
+#include "tbb/info.h"
+#include "tbb/task_arena.h"
+#include "tbb/task_group.h"
+#include <array>
 #include <atomic>
 #include <Eigen/Geometry>
 #include <boost/log/trivial.hpp>
@@ -31,11 +36,13 @@
 #include <functional>
 #include <numeric>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <algorithm>
 #include <limits>
 #include <queue>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <utility>
@@ -160,106 +167,513 @@ Vec3f sample_power_cosine_hemisphere(const Vec2f &samples, float power) {
   return Vec3f(cos(term1) * term3, sin(term1) * term3, term2);
 }
 
-std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &raycasting_tree,
-                                      const indexed_triangle_set &triangles,
-                                      const TriangleSetSamples &samples,
-                                      size_t negative_volumes_start_index,
-                                      SeamPosition seam_position = spAligned) {
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: raycast visibility of " << samples.positions.size() << " samples over " << triangles.indices.size()
-      << " triangles: end";
+// Finds the triangle a ray hits first, as AABBTreeIndirect::intersect_ray_first_hit() does. Visibility casts many rays over
+// one small mesh, which pays for a tree of its own: each node tests four boxes at once, and the nearest is entered first.
+class FirstHitFinder {
+public:
+  FirstHitFinder(const AABBTreeIndirect::Tree<3, float> &tree, const indexed_triangle_set &triangles) {
+    if (tree.empty())
+      return;
+    leaves.reserve(triangles.indices.size());
+    add_leaves(tree, 0, triangles);
+    build();
+  }
 
-  //prepare uniform samples of a hemisphere
-  float step_size = 1.0f / SeamPlacer::sqr_rays_per_sample_point;
-  std::vector<Vec3f> precomputed_sample_directions(
-      SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point);
-  for (size_t x_idx = 0; x_idx < SeamPlacer::sqr_rays_per_sample_point; ++x_idx) {
-    float sample_x = x_idx * step_size + step_size / 2.0;
-    for (size_t y_idx = 0; y_idx < SeamPlacer::sqr_rays_per_sample_point; ++y_idx) {
-      size_t dir_index = x_idx * SeamPlacer::sqr_rays_per_sample_point + y_idx;
-      float sample_y = y_idx * step_size + step_size / 2.0;
-      precomputed_sample_directions[dir_index] = sample_hemisphere_uniform( { sample_x, sample_y });
+  // Rays from one point into the half space in front of a plane through it. The faces behind the plane are out of their reach.
+  class RaysFrom {
+  public:
+    bool never_hit() const { return near_leaves_count == 0; }
+
+  private:
+    friend FirstHitFinder;
+    bool in_front(const Vec3f &point) const { return point.dot(plane_normal) > plane_offset; }
+
+    Vec3f origin;
+    Vec3f plane_normal;
+    float plane_offset;
+    // All faces in front of the plane, if they are few.
+    std::array<uint32_t, 8> near_leaves;
+    size_t near_leaves_count { 0 };
+    bool few_leaves { true };
+  };
+
+  RaysFrom rays_from(const Vec3f &origin, const Vec3f &plane_normal) const {
+    RaysFrom rays;
+    rays.origin = origin;
+    rays.plane_normal = plane_normal;
+    // The plane is moved back by more than the rounding error of the coordinates.
+    rays.plane_offset = origin.dot(plane_normal) - 0.005f;
+    if (leaves.empty())
+      return rays;
+
+    std::array<uint32_t, max_stack> stack;
+    size_t stack_size = 0;
+    stack[stack_size++] = root;
+    while (stack_size > 0) {
+      const uint32_t idx = stack[--stack_size];
+      if (idx & leaf_flag) {
+        const Leaf &leaf = leaves[idx & ~leaf_flag];
+        if (std::any_of(leaf.vertices.begin(), leaf.vertices.end(), [&rays](const Vec3d &v) { return rays.in_front(v.cast<float>()); })) {
+          if (rays.near_leaves_count == rays.near_leaves.size()) {
+            rays.few_leaves = false;
+            return rays;
+          }
+          rays.near_leaves[rays.near_leaves_count++] = idx & ~leaf_flag;
+        }
+        continue;
+      }
+      const Node &node = nodes[idx];
+      const std::array<float, 4> front = node.farthest_along(plane_normal);
+      for (size_t i = 0; i < 4; ++i)
+        if (front[i] > rays.plane_offset && node.children[i] != no_child)
+          stack[stack_size++] = node.children[i];
+    }
+    return rays;
+  }
+
+  // The normal of the first face hit, or null. The ray must not lead behind the plane of the rays.
+  const Vec3f* first_hit_normal(const RaysFrom &rays, const Vec3f &dir) const {
+    const Vec3f &origin = rays.origin;
+    // The boxes are tested in single precision, so their tests are loosened by more than its rounding error. The triangles
+    // are tested in double precision.
+    constexpr float loosened = 1.000001f;
+    const Vec3d origin_d = origin.cast<double>();
+    const Vec3d dir_d = dir.cast<double>();
+    const Vec3f inv_dir = dir.cwiseInverse();
+    const std::array<bool, 3> negative { std::signbit(dir.x()), std::signbit(dir.y()), std::signbit(dir.z()) };
+
+    std::array<std::pair<uint32_t, float>, max_stack> stack;
+    size_t stack_size = 0;
+    stack[stack_size++] = { root, 0.f };
+    float best_t = std::numeric_limits<float>::infinity();
+    // Of hits equally far, the first in the order of the leaves counts.
+    uint32_t best_leaf = 0;
+    bool hit = false;
+    auto test_leaf = [&](uint32_t leaf_idx) {
+      const Leaf &leaf = leaves[leaf_idx];
+      double t, u, v;
+      if (AABBTreeIndirect::detail::intersect_triangle(origin_d, dir_d, leaf.vertices[0], leaf.vertices[1], leaf.vertices[2], t, u, v, 0.000001)
+          && t > 0.) {
+        const float t_f = float(t);
+        if (t_f < best_t || (hit && t_f == best_t && leaf_idx < best_leaf)) {
+          best_t = t_f;
+          best_leaf = leaf_idx;
+          hit = true;
+        }
+      }
+    };
+    if (rays.few_leaves) {
+      for (size_t i = 0; i < rays.near_leaves_count; ++i)
+        test_leaf(rays.near_leaves[i]);
+      stack_size = 0;
+    }
+    while (stack_size > 0) {
+      const auto [idx, entry_t] = stack[--stack_size];
+      if (entry_t > best_t * loosened)
+        continue;
+      if (idx & leaf_flag) {
+        test_leaf(idx & ~leaf_flag);
+        continue;
+      }
+
+      const Node &node = nodes[idx];
+      std::array<float, 4> enter { 0.f, 0.f, 0.f, 0.f };
+      std::array<float, 4> leave;
+      leave.fill(best_t);
+      for (size_t axis = 0; axis < 3; ++axis) {
+        const std::array<float, 4> &near_planes = negative[axis] ? node.max[axis] : node.min[axis];
+        const std::array<float, 4> &far_planes = negative[axis] ? node.min[axis] : node.max[axis];
+        for (size_t i = 0; i < 4; ++i) {
+          const float near_t = (near_planes[i] - origin[axis]) * inv_dir[axis];
+          const float far_t = (far_planes[i] - origin[axis]) * inv_dir[axis];
+          // These keep the former value if the ray runs in the plane, where the product is not a number.
+          enter[i] = near_t > enter[i] ? near_t : enter[i];
+          leave[i] = far_t < leave[i] ? far_t : leave[i];
+        }
+      }
+      const std::array<float, 4> front = node.farthest_along(rays.plane_normal);
+      const size_t first = stack_size;
+      for (size_t i = 0; i < 4; ++i)
+        if (enter[i] <= leave[i] * loosened && front[i] > rays.plane_offset && node.children[i] != no_child) {
+          // Keep the nearest on top.
+          size_t at = stack_size++;
+          for (; at > first && stack[at - 1].second < enter[i]; --at)
+            stack[at] = stack[at - 1];
+          stack[at] = { node.children[i], enter[i] };
+        }
+    }
+    return hit ? &leaves[best_leaf].normal : nullptr;
+  }
+
+private:
+  static constexpr uint32_t leaf_flag = 0x80000000;
+  static constexpr uint32_t no_child = 0xFFFFFFFF;
+  // Below this depth the tree is split into equal halves, which takes at most another 32 levels. Each level leaves up to three
+  // entries behind on the stack.
+  static constexpr size_t max_unbalanced_depth = 48;
+  static constexpr size_t max_stack = 3 * (max_unbalanced_depth + 32);
+
+  struct Node {
+    // Per axis, the bounds of the four children.
+    std::array<std::array<float, 4>, 3> min;
+    std::array<std::array<float, 4>, 3> max;
+    std::array<uint32_t, 4> children;
+
+    // Per child, how far its box reaches in a direction.
+    std::array<float, 4> farthest_along(const Vec3f &dir) const {
+      std::array<float, 4> out { 0.f, 0.f, 0.f, 0.f };
+      for (size_t axis = 0; axis < 3; ++axis) {
+        const std::array<float, 4> &planes = std::signbit(dir[axis]) ? min[axis] : max[axis];
+        for (size_t i = 0; i < 4; ++i)
+          out[i] += planes[i] * dir[axis];
+      }
+      return out;
+    }
+  };
+  struct Leaf {
+    std::array<Vec3d, 3> vertices;
+    Vec3f normal;
+  };
+
+  // A face, or the part of a large one, to be put into the tree.
+  struct Part {
+    Eigen::AlignedBox3f box;
+    uint32_t leaf;
+  };
+  // A tree of parts with two children per node. The left child follows its parent.
+  struct BinaryNode {
+    Eigen::AlignedBox3f box;
+    uint32_t right; // Zero for a leaf.
+    uint32_t leaf;
+  };
+
+  static float half_area(const Eigen::AlignedBox3f &box) {
+    const Vec3f size = box.sizes();
+    return size.x() * size.y() + size.y() * size.z() + size.z() * size.x();
+  }
+
+  // The leaves keep their order in the source tree.
+  void add_leaves(const AABBTreeIndirect::Tree<3, float> &tree, size_t source, const indexed_triangle_set &triangles) {
+    if (! tree.node(source).is_leaf()) {
+      add_leaves(tree, tree.left_child_idx(source), triangles);
+      add_leaves(tree, tree.right_child_idx(source), triangles);
+      return;
+    }
+    const size_t face_idx = tree.node(source).idx;
+    const stl_triangle_vertex_indices &face = triangles.indices[face_idx];
+    leaves.push_back({ { triangles.vertices[face[0]].cast<double>(), triangles.vertices[face[1]].cast<double>(),
+                         triangles.vertices[face[2]].cast<double>() }, its_face_normal(triangles, int(face_idx)) });
+  }
+
+  // The box of a convex polygon, a little enlarged to make up for the rounding of the cuts.
+  static Eigen::AlignedBox3f box_of(const std::vector<Vec3d> &polygon) {
+    Eigen::AlignedBox3d box;
+    for (const Vec3d &point : polygon)
+      box.extend(point);
+    const Vec3d margin = 1e-6 * (box.min().cwiseAbs().cwiseMax(box.max().cwiseAbs()) + Vec3d::Ones());
+    return { (box.min() - margin).cast<float>(), (box.max() + margin).cast<float>() };
+  }
+
+  // Cuts a face whose box is much larger than itself into parts with smaller boxes.
+  static void add_parts(std::vector<Part> &parts, uint32_t leaf, const std::vector<Vec3d> &polygon, float face_area, float min_waste, int cuts_left) {
+    const Eigen::AlignedBox3f box = box_of(polygon);
+    int axis;
+    const float length = box.sizes().maxCoeff(&axis);
+    if (cuts_left == 0 || half_area(box) - face_area < min_waste) {
+      parts.push_back({ box, leaf });
+      return;
+    }
+    const double cut = 0.5 * (double(box.min()[axis]) + double(box.max()[axis]));
+    std::array<std::vector<Vec3d>, 2> sides;
+    for (size_t i = 0; i < polygon.size(); ++i) {
+      const Vec3d &a = polygon[i];
+      const Vec3d &b = polygon[(i + 1) % polygon.size()];
+      if (a[axis] <= cut)
+        sides[0].push_back(a);
+      if (a[axis] >= cut)
+        sides[1].push_back(a);
+      if ((a[axis] < cut) != (b[axis] < cut) && a[axis] != cut && b[axis] != cut) {
+        Vec3d crossing = a + (b - a) * ((cut - a[axis]) / (b[axis] - a[axis]));
+        crossing[axis] = cut;
+        sides[0].push_back(crossing);
+        sides[1].push_back(crossing);
+      }
+    }
+    if (length <= 0.f || sides[0].size() < 3 || sides[1].size() < 3) {
+      parts.push_back({ box, leaf });
+      return;
+    }
+    for (const std::vector<Vec3d> &side : sides)
+      add_parts(parts, leaf, side, face_area * 0.5f, min_waste, cuts_left - 1);
+  }
+
+  // Splits the parts where the sum of the areas of the two boxes, weighted by their number of parts, is the least.
+  static void build_binary(Part *parts, size_t count, size_t depth, BinaryNode *out, uint32_t out_idx) {
+    BinaryNode &node = out[out_idx];
+    node.box.setEmpty();
+    if (count == 1) {
+      node = { parts[0].box, 0, parts[0].leaf };
+      return;
+    }
+    Eigen::AlignedBox3f centers;
+    for (size_t i = 0; i < count; ++i) {
+      node.box.extend(parts[i].box);
+      centers.extend(parts[i].box.center());
+    }
+
+    constexpr size_t bins_count = 16;
+    size_t left_count = 0;
+    if (depth < max_unbalanced_depth) {
+      float best_cost = std::numeric_limits<float>::infinity();
+      int best_axis = -1;
+      size_t best_bin = 0;
+      const Vec3f size = centers.sizes();
+      auto bin_of = [&centers, &size](const Part &part, int axis) {
+        return std::min(bins_count - 1, size_t((part.box.center()[axis] - centers.min()[axis]) / size[axis] * float(bins_count)));
+      };
+      for (int axis = 0; axis < 3; ++axis) {
+        if (! (size[axis] > 1e-6f))
+          continue;
+        std::array<Eigen::AlignedBox3f, bins_count> boxes;
+        std::array<size_t, bins_count> counts {};
+        for (size_t i = 0; i < count; ++i) {
+          const size_t bin = bin_of(parts[i], axis);
+          boxes[bin].extend(parts[i].box);
+          ++counts[bin];
+        }
+        std::array<float, bins_count> right_cost;
+        Eigen::AlignedBox3f box;
+        size_t n = 0;
+        for (size_t bin = bins_count - 1; bin > 0; --bin) {
+          box.extend(boxes[bin]);
+          n += counts[bin];
+          right_cost[bin] = n == 0 ? 0.f : half_area(box) * float(n);
+        }
+        box.setEmpty();
+        n = 0;
+        for (size_t bin = 1; bin < bins_count; ++bin) {
+          box.extend(boxes[bin - 1]);
+          n += counts[bin - 1];
+          if (n == 0 || n == count)
+            continue;
+          const float cost = half_area(box) * float(n) + right_cost[bin];
+          if (cost < best_cost) {
+            best_cost = cost;
+            best_axis = axis;
+            best_bin = bin;
+          }
+        }
+      }
+      if (best_axis >= 0)
+        left_count = std::partition(parts, parts + count, [&](const Part &part) { return bin_of(part, best_axis) < best_bin; }) - parts;
+    }
+    if (left_count == 0 || left_count == count) {
+      int axis;
+      centers.sizes().maxCoeff(&axis);
+      left_count = count / 2;
+      std::nth_element(parts, parts + left_count, parts + count,
+                       [axis](const Part &a, const Part &b) { return a.box.center()[axis] < b.box.center()[axis]; });
+    }
+    // A tree of n parts has 2 * n - 1 nodes, so each side has its place, and they can be built at once.
+    node.right = out_idx + uint32_t(2 * left_count);
+    auto left = [&]() { build_binary(parts, left_count, depth + 1, out, out_idx + 1); };
+    auto right = [&]() { build_binary(parts + left_count, count - left_count, depth + 1, out, node.right); };
+    if (count > 2000)
+      tbb::parallel_invoke(left, right);
+    else {
+      left();
+      right();
     }
   }
 
-  bool model_contains_negative_parts = negative_volumes_start_index < triangles.indices.size();
+  void build() {
+    Eigen::AlignedBox3f mesh_box;
+    for (const Leaf &leaf : leaves)
+      for (const Vec3d &vertex : leaf.vertices)
+        mesh_box.extend(vertex.cast<float>());
+    const float min_waste = half_area(mesh_box) * 0.0005f;
+    std::vector<Part> parts;
+    parts.reserve(2 * leaves.size());
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      const auto &v = leaves[i].vertices;
+      const float face_area = 0.5f * float((v[1] - v[0]).cross(v[2] - v[0]).norm());
+      add_parts(parts, uint32_t(i), { v[0], v[1], v[2] }, face_area, min_waste, 6);
+    }
+    std::vector<BinaryNode> binary(2 * parts.size() - 1);
+    build_binary(parts.data(), parts.size(), 0, binary.data(), 0);
+    nodes.reserve(parts.size() / 2 + 1);
+    root = binary.front().right == 0 ? binary.front().leaf | leaf_flag : add_node(binary, 0);
+  }
 
-  std::vector<float> result(samples.positions.size());
-  tbb::parallel_for(tbb::blocked_range<size_t>(0, result.size()),
-                    [&triangles, &precomputed_sample_directions, model_contains_negative_parts, negative_volumes_start_index,
-                     &raycasting_tree, &result, &samples, seam_position](tbb::blocked_range<size_t> r) {
-                      // Maintaining hits memory outside of the loop, so it does not have to be reallocated for each query.
-                      std::vector<igl::Hit<float>> hits;
-                      for (size_t s_idx = r.begin(); s_idx < r.end(); ++s_idx) {
-                        result[s_idx] = 1.0f;
-                        constexpr float decrease_step = 1.0f
-                                                        / (SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point);
+  // Merges an inner node with those below it that are the most likely to be hit.
+  uint32_t add_node(const std::vector<BinaryNode> &binary, uint32_t source) {
+    std::array<uint32_t, 4> sources { source + 1, binary[source].right };
+    size_t count = 2;
+    while (count < 4) {
+      size_t largest = count;
+      for (size_t i = 0; i < count; ++i)
+        if (binary[sources[i]].right != 0 && (largest == count || half_area(binary[sources[i]].box) > half_area(binary[sources[largest]].box)))
+          largest = i;
+      if (largest == count)
+        break;
+      const uint32_t opened = sources[largest];
+      sources[largest] = opened + 1;
+      sources[count++] = binary[opened].right;
+    }
 
-                        const Vec3f &center = samples.positions[s_idx];
-                        const Vec3f &normal = samples.normals[s_idx];
-                        if (seam_position == spAlignedBack) {
-                            const float front_adjustment = std::clamp((normal.dot(Vec3f(0.0f, -1.0f, 0.0f)) + 1.2f) * 0.5f, 0.0f, 1.0f);
-                            result[s_idx] += front_adjustment;
-                        }
+    Node node;
+    node.children.fill(no_child);
+    for (size_t axis = 0; axis < 3; ++axis) {
+      node.min[axis].fill(std::numeric_limits<float>::infinity());
+      node.max[axis].fill(-std::numeric_limits<float>::infinity());
+      for (size_t i = 0; i < count; ++i) {
+        node.min[axis][i] = binary[sources[i]].box.min()[axis];
+        node.max[axis][i] = binary[sources[i]].box.max()[axis];
+      }
+    }
+    const uint32_t idx = uint32_t(nodes.size());
+    nodes.push_back(node);
+    for (size_t i = 0; i < count; ++i) {
+      const BinaryNode &child = binary[sources[i]];
+      const uint32_t child_idx = child.right == 0 ? child.leaf | leaf_flag : add_node(binary, sources[i]);
+      nodes[idx].children[i] = child_idx;
+    }
+    return idx;
+  }
 
-                        // apply the local direction via Frame struct - the local_dir is with respect to +Z being forward
-                        Frame f;
-                        f.set_from_z(normal);
+  std::vector<Node> nodes;
+  std::vector<Leaf> leaves;
+  uint32_t root { 0 };
+};
 
-                        for (const auto &dir : precomputed_sample_directions) {
-                          Vec3f final_ray_dir = (f.to_world(dir));
-                          if (!model_contains_negative_parts) {
-                            igl::Hit<float> hitpoint;
-                            // FIXME: This AABBTTreeIndirect query will not compile for float ray origin and
-                            // direction.
-                            Vec3d final_ray_dir_d = final_ray_dir.cast<double>();
-                            Vec3d ray_origin_d = (center + normal * 0.01f).cast<double>(); // start above surface.
-                            bool hit = AABBTreeIndirect::intersect_ray_first_hit(triangles.vertices,
-                                                                                 triangles.indices, raycasting_tree, ray_origin_d, final_ray_dir_d, hitpoint);
-                            if (hit && its_face_normal(triangles, hitpoint.id).dot(final_ray_dir) <= 0) {
-                              result[s_idx] -= decrease_step;
-                            }
-                          } else { //TODO improve logic for order based boolean operations - consider order of volumes
-                            bool casting_from_negative_volume = samples.triangle_indices[s_idx]
-                                                                >= negative_volumes_start_index;
+// How visible the samples of a mesh are from outside. Each is computed when it is first asked for: those inside the top and
+// bottom surfaces are near no seam candidate.
+class SamplesVisibility {
+public:
+  SamplesVisibility(AABBTreeIndirect::Tree<3, float> raycasting_tree, indexed_triangle_set triangles, const TriangleSetSamples &samples,
+                    size_t negative_volumes_start_index, SeamPosition seam_position)
+      : raycasting_tree(std::move(raycasting_tree)), triangles(std::move(triangles)), samples(samples),
+        negative_volumes_start_index(negative_volumes_start_index), seam_position(seam_position),
+        results(samples.positions.size()) {
+    if (negative_volumes_start_index >= this->triangles.indices.size())
+      first_hits.emplace(this->raycasting_tree, this->triangles);
+    for (std::atomic<float> &result : results)
+      result.store(not_computed, std::memory_order_relaxed);
 
-                            Vec3d ray_origin_d = (center + normal * 0.01f).cast<double>(); // start above surface.
-                            if (casting_from_negative_volume) { // if casting from negative volume face, invert direction, change start pos
-                              final_ray_dir = -1.0 * final_ray_dir;
-                              ray_origin_d = (center - normal * 0.01f).cast<double>();
-                            }
-                            Vec3d final_ray_dir_d = final_ray_dir.cast<double>();
-                            bool some_hit = AABBTreeIndirect::intersect_ray_all_hits(triangles.vertices,
-                                                                                     triangles.indices, raycasting_tree,
-                                                                                     ray_origin_d, final_ray_dir_d, hits);
-                            if (some_hit) {
-                              int counter = 0;
-                              // NOTE: iterating in reverse, from the last hit for one simple reason: We know the state of the ray at that point;
-                              //  It cannot be inside model, and it cannot be inside negative volume
-                              for (int hit_index = int(hits.size()) - 1; hit_index >= 0; --hit_index) {
-                                Vec3f face_normal = its_face_normal(triangles, hits[hit_index].id);
-                                if (hits[hit_index].id >= int(negative_volumes_start_index)) { //negative volume hit
-                                  counter -= sgn(face_normal.dot(final_ray_dir)); // if volume face aligns with ray dir, we are leaving negative space
-                                                                                               // which in reverse hit analysis means, that we are entering negative space :) and vice versa
-                                } else {
-                                  counter += sgn(face_normal.dot(final_ray_dir));
-                                }
-                              }
-                              if (counter == 0) {
-                                result[s_idx] -= decrease_step;
-                              }
-                            }
-                          }
-                        }
-                      }
-                    });
+    //prepare uniform samples of a hemisphere
+    float step_size = 1.0f / SeamPlacer::sqr_rays_per_sample_point;
+    for (size_t x_idx = 0; x_idx < SeamPlacer::sqr_rays_per_sample_point; ++x_idx) {
+      float sample_x = x_idx * step_size + step_size / 2.0;
+      for (size_t y_idx = 0; y_idx < SeamPlacer::sqr_rays_per_sample_point; ++y_idx) {
+        float sample_y = y_idx * step_size + step_size / 2.0;
+        directions[x_idx * SeamPlacer::sqr_rays_per_sample_point + y_idx] = sample_hemisphere_uniform( { sample_x, sample_y });
+      }
+    }
+  }
 
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: raycast visibility of " << samples.positions.size() << " samples over " << triangles.indices.size()
-      << " triangles: end";
+  // Computes the sample unless another thread has done or begun it.
+  void prepare(size_t s_idx) const {
+    float expected = not_computed;
+    if (results[s_idx].load(std::memory_order_relaxed) == not_computed &&
+        results[s_idx].compare_exchange_strong(expected, begun, std::memory_order_relaxed)) {
+      try {
+        results[s_idx].store(compute(s_idx), std::memory_order_relaxed);
+      } catch (...) {
+        // Out of memory. The threads that wait for the result try themselves.
+        results[s_idx].store(not_computed, std::memory_order_relaxed);
+        throw;
+      }
+    }
+  }
 
-  return result;
-}
+  float operator[](size_t s_idx) const {
+    for (;;) {
+      prepare(s_idx);
+      const float result = results[s_idx].load(std::memory_order_relaxed);
+      if (result != begun && result != not_computed)
+        return result;
+      // Another thread is at it, which takes a few microseconds.
+      std::this_thread::yield();
+    }
+  }
+
+private:
+  // Less than any visibility.
+  static constexpr float not_computed = -std::numeric_limits<float>::max();
+  static constexpr float begun = -1000.f;
+  static constexpr size_t rays_per_sample = SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point;
+
+  float compute(size_t s_idx) const {
+    float result = 1.0f;
+    constexpr float decrease_step = 1.0f / rays_per_sample;
+
+    const Vec3f &center = samples.positions[s_idx];
+    const Vec3f &normal = samples.normals[s_idx];
+    if (seam_position == spAlignedBack) {
+      const float front_adjustment = std::clamp((normal.dot(Vec3f(0.0f, -1.0f, 0.0f)) + 1.2f) * 0.5f, 0.0f, 1.0f);
+      result += front_adjustment;
+    }
+
+    // apply the local direction via Frame struct - the local_dir is with respect to +Z being forward
+    Frame f;
+    f.set_from_z(normal);
+
+    if (first_hits) {
+      const FirstHitFinder::RaysFrom rays = first_hits->rays_from(center + normal * 0.01f, normal); // start above surface.
+      if (rays.never_hit())
+        return result;
+      for (const Vec3f &dir : directions) {
+        const Vec3f final_ray_dir = f.to_world(dir);
+        const Vec3f *hit_normal = first_hits->first_hit_normal(rays, final_ray_dir);
+        if (hit_normal != nullptr && hit_normal->dot(final_ray_dir) <= 0)
+          result -= decrease_step;
+      }
+      return result;
+    }
+
+    //TODO improve logic for order based boolean operations - consider order of volumes
+    const bool casting_from_negative_volume = samples.triangle_indices[s_idx] >= negative_volumes_start_index;
+    std::vector<igl::Hit<float>> hits;
+    for (const Vec3f &dir : directions) {
+      Vec3f final_ray_dir = f.to_world(dir);
+      Vec3d ray_origin_d = (center + normal * 0.01f).cast<double>(); // start above surface.
+      if (casting_from_negative_volume) { // if casting from negative volume face, invert direction, change start pos
+        final_ray_dir = -1.0 * final_ray_dir;
+        ray_origin_d = (center - normal * 0.01f).cast<double>();
+      }
+      Vec3d final_ray_dir_d = final_ray_dir.cast<double>();
+      bool some_hit = AABBTreeIndirect::intersect_ray_all_hits(triangles.vertices, triangles.indices, raycasting_tree,
+                                                               ray_origin_d, final_ray_dir_d, hits);
+      if (some_hit) {
+        int counter = 0;
+        // NOTE: iterating in reverse, from the last hit for one simple reason: We know the state of the ray at that point;
+        //  It cannot be inside model, and it cannot be inside negative volume
+        for (int hit_index = int(hits.size()) - 1; hit_index >= 0; --hit_index) {
+          Vec3f face_normal = its_face_normal(triangles, hits[hit_index].id);
+          if (hits[hit_index].id >= int(negative_volumes_start_index)) { //negative volume hit
+            counter -= sgn(face_normal.dot(final_ray_dir)); // if volume face aligns with ray dir, we are leaving negative space
+                                                            // which in reverse hit analysis means, that we are entering negative space :) and vice versa
+          } else {
+            counter += sgn(face_normal.dot(final_ray_dir));
+          }
+        }
+        if (counter == 0)
+          result -= decrease_step;
+      }
+    }
+    return result;
+  }
+
+  const AABBTreeIndirect::Tree<3, float> raycasting_tree;
+  const indexed_triangle_set triangles;
+  const TriangleSetSamples &samples;
+  const size_t negative_volumes_start_index;
+  const SeamPosition seam_position;
+  std::array<Vec3f, rays_per_sample> directions;
+  // Only without negative volumes, which need all the hits.
+  std::optional<FirstHitFinder> first_hits;
+  mutable std::vector<std::atomic<float>> results;
+};
 
 std::vector<float> calculate_polygon_angles_at_vertices(const Polygon &polygon, const std::vector<float> &lengths,
                                                         float min_arm_length) {
@@ -348,12 +762,21 @@ struct PaintedContour {
 };
 
 // structure to store global information about the model - occlusion hits, enforcers, blockers
-struct GlobalModelInfo {
+// Samples of an object's surface and how visible they are.
+struct MeshOcclusion {
   TriangleSetSamples mesh_samples;
-  std::vector<float> mesh_samples_visibility;
+  std::unique_ptr<const SamplesVisibility> mesh_samples_visibility;
   CoordinateFunctor mesh_samples_coordinate_functor;
   KDTreeIndirect<3, float, CoordinateFunctor> mesh_samples_tree { CoordinateFunctor { } };
   float mesh_samples_radius;
+#ifdef DEBUG_FILES
+  indexed_triangle_set debug_mesh;
+#endif
+};
+
+struct GlobalModelInfo {
+  // Set if the seam position takes visibility into account.
+  std::shared_ptr<const MeshOcclusion> occlusion;
 
   indexed_triangle_set enforcers;
   indexed_triangle_set blockers;
@@ -397,30 +820,35 @@ struct GlobalModelInfo {
                                                        blockers_tree, position, radius_sqr);
   }
 
-  float calculate_point_visibility(const Vec3f &position) const {
+  std::vector<size_t> samples_near(const Vec3f &position) const {
+    return find_nearby_points(occlusion->mesh_samples_tree, position, occlusion->mesh_samples_radius);
+  }
+
+  // From the samples near the position.
+  float calculate_point_visibility(const Vec3f &position, const std::vector<size_t> &points) const {
+    if (points.empty()) {
+      return 1.0f;
+    }
+
     auto compute_dist_to_plane = [](const Vec3f &position, const Vec3f &plane_origin, const Vec3f &plane_normal) {
       Vec3f orig_to_point = position - plane_origin;
       return std::abs(orig_to_point.dot(plane_normal));
     };
 
-    // Accumulated in the order find_nearby_points() lists the samples, without collecting them first:
-    // this runs for every seam candidate.
-    bool  any_sample = false;
+    const float mesh_samples_radius = occlusion->mesh_samples_radius;
     float total_weight = 0;
     float total_visibility = 0;
-    visit_nearby_points(mesh_samples_tree, position, mesh_samples_radius, [&](size_t sample_idx) {
-      any_sample = true;
-
-      Vec3f sample_point = this->mesh_samples.positions[sample_idx];
-      Vec3f sample_normal = this->mesh_samples.normals[sample_idx];
+    for (size_t sample_idx : points) {
+      Vec3f sample_point = occlusion->mesh_samples.positions[sample_idx];
+      Vec3f sample_normal = occlusion->mesh_samples.normals[sample_idx];
 
       float weight = mesh_samples_radius - compute_dist_to_plane(position, sample_point, sample_normal);
       weight += (mesh_samples_radius - (position - sample_point).norm());
-      total_visibility += weight * mesh_samples_visibility[sample_idx];
+      total_visibility += weight * (*occlusion->mesh_samples_visibility)[sample_idx];
       total_weight += weight;
-    });
+    }
 
-    return any_sample ? total_visibility / total_weight : 1.0f;
+    return total_visibility / total_weight;
   }
 
 #ifdef DEBUG_FILES
@@ -439,7 +867,7 @@ struct GlobalModelInfo {
       }
 
       for (size_t i = 0; i < divided_mesh.vertices.size(); ++i) {
-        float visibility = calculate_point_visibility(divided_mesh.vertices[i]);
+        float visibility = calculate_point_visibility(divided_mesh.vertices[i], samples_near(divided_mesh.vertices[i]));
         Vec3f color = value_to_rgbf(0.0f, 1.0f, visibility);
         fprintf(fp, "v %f %f %f  %f %f %f\n",
                 divided_mesh.vertices[i](0), divided_mesh.vertices[i](1), divided_mesh.vertices[i](2),
@@ -460,8 +888,9 @@ struct GlobalModelInfo {
         return;
       }
 
+      const TriangleSetSamples &mesh_samples = occlusion->mesh_samples;
       for (size_t i = 0; i < mesh_samples.positions.size(); ++i) {
-        float visibility = mesh_samples_visibility[i];
+        float visibility = (*occlusion->mesh_samples_visibility)[i];
         Vec3f color = value_to_rgbf(0.0f, 1.0f, visibility);
         fprintf(fp, "v %f %f %f  %f %f %f\n",
                 mesh_samples.positions[i](0), mesh_samples.positions[i](1), mesh_samples.positions[i](2),
@@ -1165,30 +1594,50 @@ void process_perimeter_polygon(const Polygon &orig_polygon, float z_coord, const
 }
 
 // Computes all global model info - transforms object, performs raycasting
-void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
-                              std::function<void(void)> throw_if_canceled,
-                              SeamPosition seam_position = spAligned) {
+// Everything the occlusion of an object depends on: its shape, how it stands and the preference for its back.
+struct OcclusionInput {
+  struct Volume {
+    std::shared_ptr<const TriangleMesh> mesh;
+    Transform3d matrix;
+    bool negative;
+  };
+  std::vector<Volume> volumes;
+  Transform3d obj_transform;
+  SeamPosition seam_position;
+
+  OcclusionInput(const PrintObject &po) : obj_transform(po.trafo_sliced()), seam_position(po.config().seam_position.value) {
+    for (const ModelVolume *model_volume : po.model_object()->volumes)
+      if (model_volume->type() == ModelVolumeType::MODEL_PART || model_volume->type() == ModelVolumeType::NEGATIVE_VOLUME)
+        volumes.push_back({ model_volume->mesh_ptr(), model_volume->get_matrix(), model_volume->type() == ModelVolumeType::NEGATIVE_VOLUME });
+  }
+
+  static bool needed(SeamPosition seam_position) {
+    return seam_position == spAligned || seam_position == spNearest || seam_position == spAlignedBack;
+  }
+
+  size_t triangles_count() const {
+    size_t count = 0;
+    for (const Volume &volume : volumes)
+      count += volume.mesh->its.indices.size();
+    return count;
+  }
+};
+
+std::shared_ptr<const MeshOcclusion> compute_global_occlusion(const OcclusionInput &input, const std::function<void(void)> &throw_if_canceled) {
+  auto occlusion = std::make_shared<MeshOcclusion>();
+  MeshOcclusion &result = *occlusion;
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: gather occlusion meshes: start";
-  auto obj_transform = po->trafo_sliced();
   indexed_triangle_set triangle_set;
   indexed_triangle_set negative_volumes_set;
   //add all parts
-  for (const ModelVolume *model_volume : po->model_object()->volumes) {
-    if (model_volume->type() == ModelVolumeType::MODEL_PART
-        || model_volume->type() == ModelVolumeType::NEGATIVE_VOLUME) {
-      auto model_transformation = model_volume->get_matrix();
-      indexed_triangle_set model_its = model_volume->mesh().its;
-      // ORCA fix (not related to Precise Seam, discovered during its development):
-      // Mirror transforms have negative determinant which flips triangle winding.
-      // fix_left_handed=true swaps indices to keep normals pointing outward.
-      its_transform(model_its, model_transformation, true);
-      if (model_volume->type() == ModelVolumeType::MODEL_PART) {
-        its_merge(triangle_set, model_its);
-      } else {
-        its_merge(negative_volumes_set, model_its);
-      }
-    }
+  for (const OcclusionInput::Volume &volume : input.volumes) {
+    indexed_triangle_set model_its = volume.mesh->its;
+    // ORCA fix (not related to Precise Seam, discovered during its development):
+    // Mirror transforms have negative determinant which flips triangle winding.
+    // fix_left_handed=true swaps indices to keep normals pointing outward.
+    its_transform(model_its, volume.matrix, true);
+    its_merge(volume.negative ? negative_volumes_set : triangle_set, model_its);
   }
   throw_if_canceled();
 
@@ -1197,8 +1646,8 @@ void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
 
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: decimate: start";
-  its_short_edge_collpase(triangle_set, SeamPlacer::fast_decimation_triangle_count_target);
-  its_short_edge_collpase(negative_volumes_set, SeamPlacer::fast_decimation_triangle_count_target);
+  its_short_edge_collpase(triangle_set, SeamPlacer::fast_decimation_triangle_count_target, throw_if_canceled);
+  its_short_edge_collpase(negative_volumes_set, SeamPlacer::fast_decimation_triangle_count_target, throw_if_canceled);
 
   size_t negative_volumes_start_index = triangle_set.indices.size();
   its_merge(triangle_set, negative_volumes_set);
@@ -1206,7 +1655,7 @@ void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
   // Object-level transform may include mirroring (negative determinant),
   // which inverts triangle winding. fix_left_handed=true corrects this
   // so visibility ray sampling sees outward-facing normals.
-  its_transform(triangle_set, obj_transform, true);
+  its_transform(triangle_set, input.obj_transform, true);
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: decimate: end";
 
@@ -1248,13 +1697,152 @@ void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
   throw_if_canceled();
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: build AABB tree: end";
-  result.mesh_samples_visibility = raycast_visibility(raycasting_tree, triangle_set, result.mesh_samples,
-                                                      negative_volumes_start_index, seam_position);
-  throw_if_canceled();
 #ifdef DEBUG_FILES
-  result.debug_export(triangle_set);
+  result.debug_mesh = triangle_set;
 #endif
+  result.mesh_samples_visibility = std::make_unique<SamplesVisibility>(std::move(raycasting_tree), std::move(triangle_set), result.mesh_samples,
+                                                                       negative_volumes_start_index, input.seam_position);
+  return occlusion;
 }
+
+// The occlusion of the largest objects of the plate sliced last. It outlives the slicing, as most settings do not affect it.
+class OcclusionCache {
+public:
+  class Entry {
+  public:
+    explicit Entry(const OcclusionInput &input) : m_obj_transform(input.obj_transform), m_seam_position(input.seam_position) {
+      for (const OcclusionInput::Volume &volume : input.volumes)
+        m_volumes.push_back({ volume.mesh, volume.matrix, volume.negative });
+    }
+
+    bool matches(const OcclusionInput &input) const {
+      return m_seam_position == input.seam_position && m_obj_transform.matrix() == input.obj_transform.matrix() &&
+             std::equal(m_volumes.begin(), m_volumes.end(), input.volumes.begin(), input.volumes.end(),
+                        [](const Volume &mine, const OcclusionInput::Volume &other) {
+                          // The meshes never change. One that is gone equals none.
+                          return ! mine.mesh.owner_before(other.mesh) && ! other.mesh.owner_before(mine.mesh) &&
+                                 mine.negative == other.negative && mine.matrix.matrix() == other.matrix.matrix();
+                        });
+    }
+
+    // The occlusion, computed unless it is there. Waits for another thread that is at it.
+    std::shared_ptr<const MeshOcclusion> get(const OcclusionInput &input, const std::function<void(void)> &throw_if_canceled) {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      this->compute(input, throw_if_canceled);
+      return m_occlusion;
+    }
+
+    // The same ahead of time, unless another thread is at it.
+    void prepare(const OcclusionInput &input, const std::function<void(void)> &throw_if_canceled) {
+      if (std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock); lock.owns_lock())
+        this->compute(input, throw_if_canceled);
+    }
+
+  private:
+    struct Volume {
+      std::weak_ptr<const TriangleMesh> mesh;
+      Transform3d matrix;
+      bool negative;
+    };
+
+    void compute(const OcclusionInput &input, const std::function<void(void)> &throw_if_canceled) {
+      // Isolated, so that this thread does not take up another task that waits for the lock it holds.
+      if (m_occlusion == nullptr)
+        tbb::this_task_arena::isolate([&] { m_occlusion = compute_global_occlusion(input, throw_if_canceled); });
+    }
+
+    std::vector<Volume> m_volumes;
+    Transform3d m_obj_transform;
+    SeamPosition m_seam_position;
+    std::mutex m_mutex;
+    std::shared_ptr<const MeshOcclusion> m_occlusion;
+  };
+
+  static OcclusionCache& instance() {
+    static OcclusionCache cache;
+    return cache;
+  }
+
+  // Keeps the entries of these objects only and adds the missing ones.
+  std::vector<std::shared_ptr<Entry>> set(const std::vector<OcclusionInput> &inputs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<std::shared_ptr<Entry>> entries;
+    for (const OcclusionInput &input : inputs) {
+      std::shared_ptr<Entry> entry = find(m_entries, input);
+      if (entry == nullptr)
+        entry = find(entries, input);
+      entries.push_back(entry == nullptr ? std::make_shared<Entry>(input) : entry);
+    }
+    m_entries = entries;
+    return entries;
+  }
+
+  std::shared_ptr<const MeshOcclusion> get(const OcclusionInput &input, const std::function<void(void)> &throw_if_canceled) {
+    std::shared_ptr<Entry> entry;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      entry = find(m_entries, input);
+    }
+    return entry == nullptr ? compute_global_occlusion(input, throw_if_canceled) : entry->get(input, throw_if_canceled);
+  }
+
+private:
+  static std::shared_ptr<Entry> find(const std::vector<std::shared_ptr<Entry>> &entries, const OcclusionInput &input) {
+    const auto it = std::find_if(entries.begin(), entries.end(), [&input](const std::shared_ptr<Entry> &entry) { return entry->matches(input); });
+    return it == entries.end() ? nullptr : *it;
+  }
+
+  std::mutex m_mutex;
+  std::vector<std::shared_ptr<Entry>> m_entries;
+};
+
+// Computes the occlusion of the largest objects on cores that the slicing leaves idle.
+class OcclusionPreparation {
+public:
+  explicit OcclusionPreparation(const Print &print) : m_arena(std::min(4, tbb::info::default_concurrency()), 1, tbb::task_arena::priority::low) {
+    std::vector<OcclusionInput> inputs;
+    for (const PrintObject *po : print.objects())
+      if (po->get_shared_object() == nullptr && OcclusionInput::needed(po->config().seam_position.value)) {
+        OcclusionInput input(*po);
+        // Without decimation it takes a few milliseconds.
+        if (input.triangles_count() > SeamPlacer::fast_decimation_triangle_count_target)
+          inputs.emplace_back(std::move(input));
+      }
+    constexpr size_t max_objects = 8;
+    if (inputs.size() > max_objects) {
+      std::stable_sort(inputs.begin(), inputs.end(), [](const OcclusionInput &l, const OcclusionInput &r) { return l.triangles_count() > r.triangles_count(); });
+      inputs.erase(inputs.begin() + max_objects, inputs.end());
+    }
+    const std::vector<std::shared_ptr<OcclusionCache::Entry>> entries = OcclusionCache::instance().set(inputs);
+    if (! inputs.empty())
+      m_arena.execute([this, &inputs, &entries] {
+        for (size_t i = 0; i < inputs.size(); ++i)
+          m_tasks.run([this, input = std::move(inputs[i]), entry = entries[i]] {
+            try {
+              entry->prepare(input, [this] {
+                if (m_abandoned)
+                  throw CanceledException();
+              });
+            } catch (...) {
+              // The seam placer computes it again and reports the error, if there is one.
+            }
+          });
+      });
+  }
+
+  // Ends the work early if the slicing did not get to finish().
+  ~OcclusionPreparation() {
+    m_abandoned = true;
+    this->finish();
+  }
+
+  void finish() { m_arena.execute([this] { m_tasks.wait(); }); }
+
+private:
+  std::atomic<bool> m_abandoned { false };
+  tbb::task_arena m_arena;
+  tbb::task_group m_tasks;
+};
 
 // Appends the contour of painted triangles without T-joints (shared vertices): their edges used by one
 // triangle only. Paint lies to the left of an edge in the triangle's counterclockwise order.
@@ -1859,11 +2447,16 @@ void SeamPlacer::calculate_candidates_visibility(const PrintObject *po,
   std::vector<PrintObjectSeamData::LayerSeams> &layers = m_seam_per_object.at(po).layers;
   tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()),
                     [&layers, &global_model_info](tbb::blocked_range<size_t> r) {
+                      std::vector<std::vector<size_t>> samples;
                       for (size_t layer_idx = r.begin(); layer_idx < r.end(); ++layer_idx) {
-                        for (auto &perimeter_point : layers[layer_idx].points) {
-                          perimeter_point.visibility = global_model_info.calculate_point_visibility(
-                              perimeter_point.position);
-                        }
+                        auto &points = layers[layer_idx].points;
+                        // First all the samples of the layer, so that those begun by other threads are done when they are read.
+                        samples.clear();
+                        for (const auto &perimeter_point : points)
+                          for (size_t sample_idx : samples.emplace_back(global_model_info.samples_near(perimeter_point.position)))
+                            global_model_info.occlusion->mesh_samples_visibility->prepare(sample_idx);
+                        for (size_t i = 0; i < points.size(); ++i)
+                          points[i].visibility = global_model_info.calculate_point_visibility(points[i].position, samples[i]);
                       }
                     });
 }
@@ -2300,6 +2893,14 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
 
 }
 
+std::shared_ptr<SeamPlacerImpl::OcclusionPreparation> SeamPlacer::prepare_ahead(const Print &print) {
+  return std::make_shared<SeamPlacerImpl::OcclusionPreparation>(print);
+}
+
+void SeamPlacer::finish(SeamPlacerImpl::OcclusionPreparation &preparation) {
+  preparation.finish();
+}
+
 void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_canceled_func) {
   using namespace SeamPlacerImpl;
   m_seam_per_object.clear();
@@ -2325,6 +2926,11 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
         object.precise_seam_weak_volumes,
         object.seam_data->has_precise_seam_strong_volumes,
         po->model_object());
+    // place_seam() looks up shared layers by the object that owns them. Precise Seam still counts every copy's modifiers.
+    if (po->get_shared_object() != nullptr && object.precise_seam_strong_volumes.empty() && object.precise_seam_weak_volumes.empty()) {
+      objects.pop_back();
+      continue;
+    }
     // Workers only set the usage flags. Several print objects of one model object share volumes, and
     // try_emplace keeps what earlier ones recorded.
     for (const ModelVolume* vol : object.precise_seam_strong_volumes)
@@ -2359,8 +2965,11 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
       }
 
       throw_if_canceled_func();
-      if (configured_seam_preference == spAligned || configured_seam_preference == spNearest || configured_seam_preference == spAlignedBack) {
-        compute_global_occlusion(global_model_info, po, throw_if_canceled_func, configured_seam_preference);
+      if (OcclusionInput::needed(configured_seam_preference)) {
+        global_model_info.occlusion = OcclusionCache::instance().get(OcclusionInput(*po), throw_if_canceled_func);
+#ifdef DEBUG_FILES
+        global_model_info.debug_export(global_model_info.occlusion->debug_mesh);
+#endif
       }
       throw_if_canceled_func();
 
@@ -2549,7 +3158,7 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
 }
 
 void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
-                            const Point &last_pos, float& overhang) const {
+                            const Point &last_pos, float& overhang, NearestSeams *nearest_seams, bool add_missing) const {
   using namespace SeamPlacerImpl;
   const PrintObject *po = layer->object();
   // Must not be called with supprot layer.
@@ -2559,7 +3168,7 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
   const size_t layer_index = layer->id() - po->slicing_parameters().raft_layers();
   const double unscaled_z = layer->slice_z;
 
-  auto get_next_loop_point = [loop](ExtrusionLoop::ClosestPathPoint current) {
+  auto get_next_loop_point = [&loop](ExtrusionLoop::ClosestPathPoint current) {
     current.segment_idx += 1;
     if (current.segment_idx >= loop.paths[current.path_idx].polyline.points.size()) {
       current.path_idx = next_idx_modulo(current.path_idx, loop.paths.size());
@@ -2602,11 +3211,18 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
     seam_position = perimeter.final_seam_position;
     seam_index = perimeter.seam_index;
   } else {
-    seam_index =
-        po->config().seam_position == spNearest ?
-                                                pick_nearest_seam_point_index(layer_perimeters.points, perimeter.start_index,
-                                                                              unscaled<float>(last_pos)) :
-                                                perimeter.seam_index;
+    if (po->config().seam_position == spNearest) {
+      const Vec2f position = unscaled<float>(last_pos);
+      const NearestSeams::key_type key{ &layer_perimeters.points[perimeter.start_index], position.x(), position.y() };
+      if (const auto it = nearest_seams ? nearest_seams->find(key) : NearestSeams::iterator(); nearest_seams && it != nearest_seams->end())
+        seam_index = it->second;
+      else {
+        seam_index = pick_nearest_seam_point_index(layer_perimeters.points, perimeter.start_index, position);
+        if (nearest_seams && add_missing)
+          nearest_seams->emplace(key, seam_index);
+      }
+    } else
+      seam_index = perimeter.seam_index;
     seam_position = layer_perimeters.points[seam_index].position;
   }
 

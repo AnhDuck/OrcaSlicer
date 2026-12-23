@@ -29,6 +29,7 @@
 #include <boost/log/trivial.hpp>
 
 #include <tbb/parallel_for.h>
+#include <tbb/parallel_sort.h>
 #include <vector>
 
 #ifndef NDEBUG
@@ -622,14 +623,24 @@ static inline std::vector<IntersectionLines> slice_make_lines(
     );
     // Facet processing above is parallel, so per-layer line order depends on thread scheduling,
     // and make_loops() derives island order and loop start vertices from it. Sort canonically;
-    // edge_type and flags only break ties, std::sort being unstable.
+    // edge_type and flags only break ties, sorting being unstable.
     tbb::parallel_for(tbb::blocked_range<size_t>(0, lines.size()),
         [&lines](const tbb::blocked_range<size_t> &range) {
+            const auto lower = [](const IntersectionLine &l, const IntersectionLine &r) {
+                // Most lines differ in their first edge.
+                if (l.edge_a_id != r.edge_a_id)
+                    return l.edge_a_id < r.edge_a_id;
+                return std::make_tuple(l.edge_b_id, l.a_id, l.b_id, l.a.x(), l.a.y(), l.b.x(), l.b.y(), l.edge_type, l.flags) <
+                       std::make_tuple(r.edge_b_id, r.a_id, r.b_id, r.a.x(), r.a.y(), r.b.x(), r.b.y(), r.edge_type, r.flags);
+            };
+            // A finely meshed flat area can put most of the lines into one layer. The order is total, so that every sort gives
+            // the same result.
+            static constexpr const size_t large_layer = 16384;
             for (size_t i = range.begin(); i < range.end(); ++ i)
-                std::sort(lines[i].begin(), lines[i].end(), [](const IntersectionLine &l, const IntersectionLine &r) {
-                    return std::make_tuple(l.edge_a_id, l.edge_b_id, l.a_id, l.b_id, l.a.x(), l.a.y(), l.b.x(), l.b.y(), l.edge_type, l.flags) <
-                           std::make_tuple(r.edge_a_id, r.edge_b_id, r.a_id, r.b_id, r.a.x(), r.a.y(), r.b.x(), r.b.y(), r.edge_type, r.flags);
-                });
+                if (lines[i].size() < large_layer)
+                    std::sort(lines[i].begin(), lines[i].end(), lower);
+                else
+                    tbb::parallel_sort(lines[i].begin(), lines[i].end(), lower);
         });
     return lines;
 }

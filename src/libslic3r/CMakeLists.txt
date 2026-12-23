@@ -285,6 +285,7 @@ set(lisbslic3r_sources
     GCode/GCodeProcessor.hpp
     GCode/GCodeStatistics.cpp
     GCode/GCodeStatistics.hpp
+    GCode/OverhangMetadata.hpp
     GCode/ElegooGCodeProcessorHelper.cpp
     GCode.hpp
     GCode/PchipInterpolatorHelper.cpp
@@ -340,6 +341,7 @@ set(lisbslic3r_sources
     Geometry.hpp
     Geometry/MedialAxis.cpp
     Geometry/MedialAxis.hpp
+    Geometry/VoronoiCTypes.hpp
     Geometry/Voronoi.cpp
     Geometry/Voronoi.hpp
     Geometry/VoronoiOffset.cpp

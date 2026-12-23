@@ -12,8 +12,7 @@
 
 namespace Slic3r {
 
-std::vector<double> Extruder::m_share_E = std::vector<double>(MAXIMUM_EXTRUDER_NUMBER, 0);
-std::vector<double> Extruder::m_share_retracted = std::vector<double>(MAXIMUM_EXTRUDER_NUMBER, 0);
+Extruder::SharedAxes Extruder::s_shared;
 
 Extruder::Extruder(unsigned int id, GCodeConfig *config, bool share_extruder) :
     m_id(id),
@@ -64,11 +63,11 @@ unsigned int Extruder::retracted_slot_id() const
 
 // filament_nozzle_map is refreshed per layer and may address more hotends than the initial slot
 // count, so grow on demand instead of assuming a fixed size.
-double &Extruder::share_retracted(unsigned int slot)
+double &Extruder::share_retracted(unsigned int slot) const
 {
-    if (slot >= m_share_retracted.size())
-        m_share_retracted.resize(slot + 1, 0.);
-    return m_share_retracted[slot];
+    if (slot >= m_shared->retracted.size())
+        m_shared->retracted.resize(slot + 1, 0.);
+    return m_shared->retracted[slot];
 }
 
 double Extruder::extrude(double dE)
@@ -76,8 +75,8 @@ double Extruder::extrude(double dE)
     // BBS
     if (m_share_extruder) {
         if (m_config->use_relative_e_distances)
-            m_share_E[extruder_id()] = 0.;
-        m_share_E[extruder_id()] += dE;
+            m_shared->E[extruder_id()] = 0.;
+        m_shared->E[extruder_id()] += dE;
         m_absolute_E += dE;
         if (dE < 0.)
             share_retracted(retracted_slot_id()) -= dE;
@@ -121,10 +120,10 @@ double Extruder::retract(double length, double restart_extra)
     // BBS
     if (m_share_extruder) {
         if (m_config->use_relative_e_distances)
-            m_share_E[extruder_id()] = 0.;
+            m_shared->E[extruder_id()] = 0.;
         double to_retract = std::max(0., length - share_retracted(retracted_slot_id()));
         if (to_retract > 0.) {
-            m_share_E[extruder_id()]             -= to_retract;
+            m_shared->E[extruder_id()]             -= to_retract;
             m_absolute_E          -= to_retract;
             share_retracted(retracted_slot_id())     += to_retract;
         }

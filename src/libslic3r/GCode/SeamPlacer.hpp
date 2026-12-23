@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <functional>
+#include <map>
+#include <tuple>
 #include <limits>
 #include <optional>
 #include <unordered_map>
@@ -31,7 +33,7 @@ class Grid;
 
 namespace SeamPlacerImpl {
 
-
+class OcclusionPreparation;
 struct GlobalModelInfo;
 struct SeamComparator;
 
@@ -162,13 +164,23 @@ public:
   //The following data structures hold all perimeter points for all PrintObject.
   std::unordered_map<const PrintObject*, PrintObjectSeamData> m_seam_per_object;
 
+  // Starts the part of init() that depends on nothing but the shape of the objects, on cores that the slicing leaves idle.
+  // finish() waits for it, dropping the last reference before that ends it early.
+  static std::shared_ptr<SeamPlacerImpl::OcclusionPreparation> prepare_ahead(const Print &print);
+  static void finish(SeamPlacerImpl::OcclusionPreparation &preparation);
+
   void init(const Print &print, std::function<void(void)> throw_if_canceled_func);
 
   // Precise Seam user warning prepared by the last init(), empty if there is none. init() does not
   // change the Print: the caller issues the warning where a print step is active (G-code export).
   const std::string &precise_seam_warning() const { return m_precise_seam_warning; }
 
-  void place_seam(const Layer *layer, ExtrusionLoop &loop, const Point &last_pos, float& overhang) const;
+  // The nearest seam of a perimeter, by the perimeter's first candidate and the nozzle's position.
+  using NearestSeams = std::map<std::tuple<const SeamPlacerImpl::SeamCandidate*, float, float>, size_t>;
+
+  // Looks the nearest seam up in `nearest_seams` if given, and adds it when missing if `add_missing`.
+  void place_seam(const Layer *layer, ExtrusionLoop &loop, const Point &last_pos, float& overhang,
+                  NearestSeams *nearest_seams = nullptr, bool add_missing = false) const;
 private:
   std::string m_precise_seam_warning;
 

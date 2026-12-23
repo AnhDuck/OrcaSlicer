@@ -1595,7 +1595,7 @@ TEST_CASE("Seams are picked on every loop of every object when init() places sev
     const size_t object_count = 16;
     std::vector<TriangleMesh> meshes;
     for (size_t i = 0; i < object_count; ++ i)
-        meshes.emplace_back(its_make_cube(10, 10, 1));
+        meshes.emplace_back(its_make_cube(10 + 0.1 * i, 10, 1)); // Equal objects would share the seams of one.
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict("seam_position", "random"); // Random needs no visibility ray tracing.
     Model model;
@@ -1620,4 +1620,92 @@ TEST_CASE("Seams are picked on every loop of every object when init() places sev
     }
     REQUIRE(loops >= object_count);
     CHECK(picked == loops);
+}
+
+TEST_CASE("Objects that share their layers get the seams of the object that owns them", "[SeamPlacer]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict("seam_position", "random");
+    Model model;
+    Print print;
+    Test::init_print({TriangleMesh(its_make_cube(10, 10, 1))}, print, model, config);
+    // add_object() gives the copies extruder 1, and objects only share layers when their configs match.
+    ModelObject *first = model.objects.front();
+    first->config.set_key_value("extruder", new ConfigOptionInt(1));
+    for (int i = 1; i < 3; ++ i)
+        for (ModelInstance *instance : model.add_object(*first)->instances)
+            instance->set_offset(instance->get_offset() + Vec3d(20. * i, 0., 0.));
+    print.apply(model, config);
+    REQUIRE(print.objects().size() == 3);
+    print.process();
+
+    SeamPlacer placer;
+    placer.init(print, [] {});
+
+    size_t sharing = 0;
+    for (const PrintObject *object : print.objects()) {
+        if (object->get_shared_object() != nullptr)
+            ++ sharing;
+        for (size_t layer_idx = 0; layer_idx < object->layers().size(); ++ layer_idx) {
+            // As place_seam() looks them up.
+            const Layer *layer = object->layers()[layer_idx];
+            const std::vector<PrintObjectSeamData::LayerSeams> &layers = placer.m_seam_per_object.at(layer->object()).layers;
+            REQUIRE(layers.size() == object->layers().size());
+            REQUIRE_FALSE(layers[layer_idx].perimeters.empty());
+            for (const SeamPlacerImpl::Perimeter &perimeter : layers[layer_idx].perimeters)
+                CHECK(perimeter.finalized);
+        }
+    }
+    // Proves that the case is covered.
+    CHECK(sharing == 2);
+}
+
+TEST_CASE("Seams are the same whether or not the visibility was prepared while slicing", "[SeamPlacer]")
+{
+    const std::string seam_position = GENERATE("aligned", "aligned_back", "nearest");
+    CAPTURE(seam_position);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict("seam_position", seam_position);
+
+    // Two balls that hide a part of each other, with enough triangles to be decimated first.
+    indexed_triangle_set balls = its_make_sphere(5., PI / 90.);
+    REQUIRE(balls.indices.size() > SeamPlacer::fast_decimation_triangle_count_target);
+    indexed_triangle_set other = balls;
+    its_translate(other, Vec3f(11.f, 3.f, 0.f));
+    its_merge(balls, other);
+    Model model;
+    Print print;
+    Test::init_print({TriangleMesh(std::move(balls))}, print, model, config);
+
+    const auto seams = [&print] {
+        SeamPlacer placer;
+        placer.init(print, [] {});
+        std::vector<std::pair<size_t, float>> out;
+        for (const PrintObjectSeamData::LayerSeams &layer : placer.m_seam_per_object.at(print.objects().front()).layers)
+            for (const SeamPlacerImpl::SeamCandidate &point : layer.points)
+                out.emplace_back(point.perimeter.seam_index, point.visibility);
+        return out;
+    };
+    print.process();
+    const auto prepared = seams();
+    const auto again    = seams();
+
+    // A print without visibility drops what was prepared for the other.
+    DynamicPrintConfig rear = config;
+    rear.set_deserialize_strict("seam_position", "back");
+    Model other_model;
+    Print other_print;
+    Test::init_print({TriangleMesh(its_make_cube(5, 5, 1))}, other_print, other_model, rear);
+    other_print.process();
+    const auto not_prepared = seams();
+
+    // Given up right after its start.
+    SeamPlacer::prepare_ahead(print);
+    const auto given_up = seams();
+
+    REQUIRE_FALSE(not_prepared.empty());
+    CHECK(std::any_of(not_prepared.begin(), not_prepared.end(), [&](const auto &point) { return point.second < 0.9f; }));
+    CHECK(prepared == not_prepared);
+    CHECK(again == not_prepared);
+    CHECK(given_up == not_prepared);
 }

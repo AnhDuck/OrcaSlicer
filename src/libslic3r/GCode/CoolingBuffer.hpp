@@ -1,12 +1,16 @@
 #ifndef slic3r_CoolingBuffer_hpp_
 #define slic3r_CoolingBuffer_hpp_
 
+#include "../Machine.hpp"
 #include "../Point.hpp"
 #include "../PrintConfig.hpp"
 #include "GCodeProcessor.hpp"
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <tbb/concurrent_queue.h>
 #include <cfloat>
 #include <utility>
 #include <vector>
@@ -30,21 +34,31 @@ class CoolingBuffer {
 public:
     CoolingBuffer(GCode &gcodegen);
     void        reset(const Vec3d &position);
-    void        set_current_extruder(unsigned int extruder_id, unsigned int nozzle_id) { m_current_extruder = extruder_id; m_current_nozzle = nozzle_id; }
+    void        set_current_extruder(unsigned int extruder_id, unsigned int nozzle_id) { m_current_extruder = m_parsed_extruder = extruder_id; m_current_nozzle = nozzle_id; }
     std::string process_layer(std::string &&gcode, size_t layer_id, bool flush);
+
+    // The three steps of process_layer(). The layers take the first and the last one in the order of the print, while the
+    // one between them, which takes the longest, only depends on its own layer.
+    struct SlowedLayer;
+    // Null while the layer waits for the next one to be flushed.
+    std::shared_ptr<SlowedLayer> parse_layer(std::string &&gcode, size_t layer_id, bool flush);
+    // Can run on several threads at once, each with a layer of its own.
+    void                         slow_down(SlowedLayer &layer) const;
+    std::string                  finish_layer(SlowedLayer &layer);
+
     // ORCA: Remembers the motion limits that G-code outside the layers sets, such as the start G-code, to time the layers.
     void        remember_motion_settings(const std::string &gcode);
 
 private:
 	CoolingBuffer& operator=(const CoolingBuffer&) = delete;
-    std::vector<PerExtruderAdjustments> parse_layer_gcode(const std::string &gcode, std::vector<float> &current_pos);
+    std::vector<PerExtruderAdjustments> parse_layer_gcode(SlowedLayer &layer, std::vector<float> &current_pos);
     // The slowdown aims at time_scale times each minimum layer time, in the time at the feed rates.
-    float       calculate_layer_slowdown(std::vector<PerExtruderAdjustments> &per_extruder_adjustments, float time_scale);
+    float       calculate_layer_slowdown(std::vector<PerExtruderAdjustments> &per_extruder_adjustments, float time_scale) const;
     // ORCA: Slows the layer down to the minimum layer time as the time estimate gives it, and returns that time.
-    float       slow_down_layer(const std::string &gcode, std::vector<PerExtruderAdjustments> &per_extruder_adjustments);
+    float       slow_down_layer(const SlowedLayer &layer, std::vector<PerExtruderAdjustments> &per_extruder_adjustments) const;
     // ORCA: The time of the layer's timed part, with acceleration, as the preview estimates it.
-    float       estimate_layer_time(const std::string &gcode, const std::vector<PerExtruderAdjustments> &per_extruder_adjustments);
-    void        remember_motion_setting(const std::string &line);
+    float       estimate_layer_time(const SlowedLayer &layer, const std::vector<PerExtruderAdjustments> &per_extruder_adjustments) const;
+    void        remember_motion_setting(std::string_view line);
     // ORCA: The G-code that puts the layer timer in the machine state with this extruder at this position.
     std::string timer_setup(unsigned int extruder, const std::vector<float> &position) const;
     // Apply slow down over G-code lines stored in per_extruder_adjustments, enable fan if needed.
@@ -72,6 +86,8 @@ private:
     // Resolves the filament config index of the per-variant options.
     const GCode                &m_gcodegen;
     unsigned int                m_current_extruder;
+    // The same at the end of the last parsed layer, which may be ahead of the last finished one.
+    unsigned int                m_parsed_extruder;
     unsigned int                m_current_nozzle;
     //BBS: current fan speed
     int                         m_current_fan_speed;
@@ -79,16 +95,14 @@ private:
     // belt (between a ";_BELT_BAND_START" and a ";_BELT_BAND_END"). Kept across layers.
     bool                        m_belt_band_active = false;
 
-    // ORCA: Times the layers. Its config leaves out filament changes, which the layer time does not count.
-    GCodeProcessor              m_layer_timer;
+    // ORCA: Time the layers, one timer for each layer slowed down at the same time. Their config leaves out filament
+    // changes, which the layer time does not count.
+    mutable tbb::concurrent_queue<std::unique_ptr<GCodeProcessor>> m_idle_layer_timers;
     PrintConfig                 m_layer_timer_config;
+    const Machine               m_machine;
     // The last line of each kind that sets an acceleration or another motion limit, and its order.
     std::map<std::string, std::pair<size_t, std::string>> m_motion_settings;
     size_t                      m_motion_settings_count { 0 };
-    // Where the layer's timed part starts in its G-code, and the G-code that sets the timer up for it. The whole layer is
-    // timed, unless a filament change comes before its first extrusion: then it is timed from that extrusion.
-    size_t                      m_timed_from { std::string::npos };
-    std::string                 m_timer_setup;
 };
 
 }

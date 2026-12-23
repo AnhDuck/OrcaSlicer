@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <string_view>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <ios>
 
@@ -173,6 +174,25 @@ std::string float_to_string_decimal_point(double value, int precision, bool shor
     constexpr size_t SIZE = 64;
     char out[SIZE] = "";
     std::to_chars_result res;
+    // The general format has six digits. Numbers with up to three decimals within them, which most settings have, need none of
+    // its arithmetic.
+    if (precision < 0 && !shortest && value >= 0.001 && value < 1000000.) {
+        const double thousandths = std::round(value * 1000.);
+        if (value == std::floor(value) || (value < 999. && std::abs(value * 1000. - thousandths) < 1e-7)) {
+            const auto whole    = uint32_t(uint64_t(thousandths) / 1000);
+            const auto decimals = uint32_t(uint64_t(thousandths) % 1000);
+            char      *end      = std::to_chars(out, out + SIZE, whole).ptr;
+            if (decimals != 0) {
+                *end ++ = '.';
+                *end ++ = char('0' + decimals / 100);
+                *end ++ = char('0' + decimals / 10 % 10);
+                *end ++ = char('0' + decimals % 10);
+                while (end[-1] == '0')
+                    -- end;
+            }
+            return std::string(out, end - out);
+        }
+    }
     if (precision >=0)
         res = std::to_chars(out, out+SIZE, value, std::chars_format::fixed, precision);
     else if (shortest)

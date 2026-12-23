@@ -265,6 +265,7 @@ public:
         m_last_extrusion_role(erNone),
         m_last_notgapfill_extrusion_role(erNone),
         m_last_width(0.0f),
+        m_last_overhang_percentage(0.0f),
 #if ENABLE_GCODE_VIEWER_DATA_CHECKING
         m_last_mm3_per_mm(0.0),
 #endif // ENABLE_GCODE_VIEWER_DATA_CHECKING
@@ -449,8 +450,11 @@ protected:
         void close();
 
         // Write a string into a file.
-        void write(const std::string& what) { this->write(what.c_str()); }
+        void write(const std::string& what);
         void write(const char* what);
+        // The same without running the G-code analyser on it.
+        void write_to_file(const std::string &what);
+        GCodeProcessor& processor() { return m_processor; }
 
         // Write a string into a file.
         // Add a newline, if the string does not end with a newline already.
@@ -544,6 +548,24 @@ protected:
         const size_t                     single_object_idx = size_t(-1),
         // BBS
         const bool                       prime_extruder = false);
+    // What a generator that looked ahead found out about a layer, for process_layer() to look up.
+    struct LayerAnswers
+    {
+        AvoidCrossingPerimeters::Answers      travels;
+        ExtrusionQualityEstimator::Answers    overhangs;
+        RetractWhenCrossingPerimeters::Answers inside_infill;
+        SeamPlacer::NearestSeams              nearest_seams;
+    };
+    LayerAnswers *m_layer_answers{ nullptr };
+    void set_layer_answers(LayerAnswers *answers, bool record);
+    // Whether process_layer() can run on copies of the generator, on other threads and ahead of time.
+    bool can_look_ahead(const Print &print, const ToolOrdering &tool_ordering) const;
+    // A copy to run process_layer() on ahead of the generator, only for the LayerAnswers it leaves behind: its G-code
+    // is incomplete. It shares nothing that either of them changes.
+    std::unique_ptr<GCode> copy_for_lookahead() const;
+    // Hands out such copies.
+    class Lookahead;
+
     // Process all layers of all objects (non-sequential mode) with a parallel pipeline:
     // Generate G-code, run the filters (vase mode, cooling buffer), run the G-code analyser
     // and export G-code into file.
@@ -711,7 +733,7 @@ protected:
 
     std::set<ObjectInstanceID>      m_objsWithBrim; // indicates the object instances with brim
     // Cache for custom seam enforcers/blockers for each layer.
-    SeamPlacer                          m_seam_placer;
+    std::shared_ptr<SeamPlacer>         m_seam_placer{ std::make_shared<SeamPlacer>() };
 
     // One stop of the island-level tour: consecutive islands of a single instance. An instance
     // can have several visits per layer when its islands are toured non-consecutively.
@@ -760,6 +782,10 @@ protected:
     std::map<unsigned int, IslandOrderCacheEntry> m_ordering_cache;
 
     ExtrusionQualityEstimator m_extrusion_quality_estimator;
+    // Opt-in preview data, kept apart from the speed/fan estimate so that it never changes printer commands: walls are
+    // measured against the layer directly below, infill against the material printed under it.
+    ExtrusionQualityEstimator m_wall_overhang_estimator;
+    ExtrusionQualityEstimator m_infill_overhang_estimator;
 
 
     /* Origin of print coordinates expressed in unscaled G-code coordinates.
@@ -886,6 +912,10 @@ protected:
     float                               m_last_layer_z{ 0.0f };
     float                               m_max_layer_z{ 0.0f };
     float                               m_last_width{ 0.0f };
+    // Orca: Last percentage written to the G-code processor metadata stream.
+    float                               m_last_overhang_percentage{ 0.0f };
+    // Orca: Cache the reference-plane spacing separately from extrusion height; -1 forces the first tag.
+    float                               m_last_overhang_z_distance{ -1.0f };
     // Bedslinger mass model: cumulative printed mass at the previous layer change, used to derive
     // previous_layer_mass, the mass of the layer printed since then.
     double                              m_last_layer_accumulated_mass{ 0.0 };
@@ -953,6 +983,11 @@ protected:
 
     std::vector<const PrintObject*> m_printed_objects;
 
+    // This is a copy made by copy_for_lookahead().
+    bool m_looks_ahead{false};
+    // Such a copy leaves the moves to and on the wipe tower out, which the original makes.
+    bool m_leaves_wipe_tower_out{false};
+
     // Processor
     GCodeProcessor m_processor;
     // Command-space endpoint after startup G-code. The processor sees direct
@@ -985,6 +1020,7 @@ protected:
     // reports that sub-height as the effective extrusion height. Reset to 0 afterwards.
     double   m_sub_layer_flow_ratio = 0.0;
     double   m_sub_layer_height     = 0.0;
+    bool     m_repeated_sub_layer   = false;
     bool m_need_change_layer_lift_z = false;
     int m_start_gcode_filament = -1;
     std::string m_filament_instances_code;
@@ -1133,8 +1169,10 @@ protected:
 std::vector<const PrintInstance*> sort_object_instances_by_model_order(const Print& print, bool init_order = false);
 
 // The overhang data ExtrusionQualityEstimator needs for the object layers in `layers`, computed ahead of the generator;
-// `overhang_fan` says whether the overhang fan can switch on for any filament.
-std::vector<PrecomputedOverhangLayer> precompute_overhang_layers(const std::vector<GCode::LayerToPrint> &layers, bool overhang_fan);
+// `overhang_fan` says whether the overhang fan can switch on for any filament, and `metadata` whether overhang metadata
+// is exported.
+std::vector<PrecomputedOverhangLayer> precompute_overhang_layers(const std::vector<GCode::LayerToPrint> &layers, bool overhang_fan,
+                                                                 bool metadata = false, bool allow_arcs = true);
 
 }
 

@@ -81,9 +81,48 @@ public:
         visit_recursive(0, 0, visitor);
     }
 
+    // Index of the closest point accepted by the filter, npos if there is none. Looks at the closer side of each
+    // splitting plane first. `tied` tells whether several points are the closest, in which case any of them is returned.
+    template<typename PointType, typename FilterFn>
+    size_t closest_point(const PointType &point, const FilterFn &filter, bool &tied) const
+    {
+        Closest closest;
+        closest_point_recursive(0, 0, point, filter, closest);
+        tied = closest.tied;
+        return closest.idx;
+    }
+
     CoordinateFn coordinate;
 
 private:
+    struct Closest
+    {
+        size_t    idx              = npos;
+        CoordType squared_distance = std::numeric_limits<CoordType>::max();
+        bool      tied             = false;
+    };
+
+    template<typename PointType, typename FilterFn>
+    void closest_point_recursive(size_t node, size_t dimension, const PointType &point, const FilterFn &filter, Closest &closest) const
+    {
+        if (node >= m_nodes.size() || m_nodes[node] == npos)
+            return;
+        const size_t idx              = m_nodes[node];
+        CoordType    squared_distance = 0;
+        for (size_t i = 0; i < NumDimensions; ++ i) {
+            const CoordType d = point[i] - this->coordinate(idx, i);
+            squared_distance += d * d;
+        }
+        if (squared_distance <= closest.squared_distance && filter(idx))
+            closest = { idx, squared_distance, squared_distance == closest.squared_distance };
+        const CoordType to_plane       = point[dimension] - this->coordinate(idx, dimension);
+        const size_t    left           = node * 2 + 1;
+        const size_t    next_dimension = dimension + 1 == NumDimensions ? 0 : dimension + 1;
+        closest_point_recursive(to_plane > CoordType(0) ? left + 1 : left, next_dimension, point, filter, closest);
+        if (to_plane * to_plane <= closest.squared_distance)
+            closest_point_recursive(to_plane > CoordType(0) ? left : left + 1, next_dimension, point, filter, closest);
+    }
+
     // Build a balanced tree by splitting the input sequence by an axis aligned plane at a dimension.
     void build_recursive(std::vector<size_t> &input, size_t node, const size_t dimension, const size_t left, const size_t right)
     {
@@ -272,7 +311,11 @@ size_t find_closest_point(const KDTreeIndirect<D, CoordT, CoordFn> &kdtree,
                           const PointType                          &point,
                           FilterFn                                  filter)
 {
-    return find_closest_points<1>(kdtree, point, filter)[0];
+    bool         tied = false;
+    const size_t idx  = kdtree.closest_point(point, filter, tied);
+    // Which of equally far points a full visit ends with depends on its order and on how it rounds the search radius.
+    // The order of the extrusions hangs on that choice, so leave it to the full visit.
+    return tied ? find_closest_points<1>(kdtree, point, filter)[0] : idx;
 }
 
 template<typename KDTreeIndirectType, typename PointType>

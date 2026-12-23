@@ -15,6 +15,7 @@
 #include <iterator>
 #include <vector>
 #include <cassert>
+#include <cstddef>
 
 #include "libslic3r/Geometry/Voronoi.hpp"
 #include "libslic3r/Geometry/VoronoiUtils.hpp"
@@ -271,36 +272,21 @@ orientation_of_two_edges(const VD::edge_type &edge_a, const VD::edge_type &edge_
     return orientation;
 }
 
-template<typename SegmentIterator>
-static typename boost::polygon::enable_if<
-    typename boost::polygon::gtl_if<typename boost::polygon::is_segment_concept<
-        typename boost::polygon::geometry_concept<typename std::iterator_traits<SegmentIterator>::value_type>::type>::type>::type,
-    bool>::type
-check_if_three_edges_are_ccw(const VD::edge_type  &edge_first,
-                             const VD::edge_type  &edge_second,
-                             const VD::edge_type  &edge_third,
-                             const SegmentIterator segment_begin,
-                             const SegmentIterator segment_end)
+// Are three edges leaving the same vertex ordered counterclockwise? Takes the orientations of the pairs of them.
+static bool are_three_edges_ccw(const CGAL::Orientation first_to_second, const CGAL::Orientation first_to_third, const CGAL::Orientation second_to_third)
 {
-    assert(is_equal(*edge_first.vertex0(), *edge_second.vertex0()) && is_equal(*edge_second.vertex0(), *edge_third.vertex0()));
-
-    CGAL::Orientation orientation = orientation_of_two_edges(edge_first, edge_second, segment_begin, segment_end);
-    if (orientation == CGAL::Orientation::COLLINEAR) {
+    if (first_to_second == CGAL::Orientation::COLLINEAR) {
         // The first two edges are collinear, so the third edge must be on the right side on the first of them.
-        return orientation_of_two_edges(edge_first, edge_third, segment_begin, segment_end) == CGAL::Orientation::RIGHT_TURN;
-    } else if (orientation == CGAL::Orientation::LEFT_TURN) {
+        return first_to_third == CGAL::Orientation::RIGHT_TURN;
+    } else if (first_to_second == CGAL::Orientation::LEFT_TURN) {
         // CCW oriented angle between vectors (common_pt, pt1) and (common_pt, pt2) is bellow PI.
         // So we need to check if test_pt isn't between them.
-        CGAL::Orientation orientation1 = orientation_of_two_edges(edge_first, edge_third, segment_begin, segment_end);
-        CGAL::Orientation orientation2 = orientation_of_two_edges(edge_second, edge_third, segment_begin, segment_end);
-        return (orientation1 != CGAL::Orientation::LEFT_TURN || orientation2 != CGAL::Orientation::RIGHT_TURN);
+        return first_to_third != CGAL::Orientation::LEFT_TURN || second_to_third != CGAL::Orientation::RIGHT_TURN;
     } else {
-        assert(orientation == CGAL::Orientation::RIGHT_TURN);
+        assert(first_to_second == CGAL::Orientation::RIGHT_TURN);
         // CCW oriented angle between vectors (common_pt, pt1) and (common_pt, pt2) is upper PI.
         // So we need to check if test_pt is between them.
-        CGAL::Orientation orientation1 = orientation_of_two_edges(edge_first, edge_third, segment_begin, segment_end);
-        CGAL::Orientation orientation2 = orientation_of_two_edges(edge_second, edge_third, segment_begin, segment_end);
-        return (orientation1 == CGAL::Orientation::RIGHT_TURN || orientation2 == CGAL::Orientation::LEFT_TURN);
+        return first_to_third == CGAL::Orientation::RIGHT_TURN || second_to_third == CGAL::Orientation::LEFT_TURN;
     }
 }
 
@@ -313,8 +299,11 @@ VoronoiUtilsCgal::is_voronoi_diagram_planar_angle(const VD             &voronoi_
                                                   const SegmentIterator segment_begin,
                                                   const SegmentIterator segment_end)
 {
+    std::vector<const VD::edge_type *> edges;
+    // Orientation of each edge towards the next one. The predicates are exact, thus swapping the edges just flips it.
+    std::vector<CGAL::Orientation>     turns;
     for (const VD::vertex_type &vertex : voronoi_diagram.vertices()) {
-        std::vector<const VD::edge_type *> edges;
+        edges.clear();
         const VD::edge_type               *edge = vertex.incident_edge();
 
         do {
@@ -326,12 +315,17 @@ VoronoiUtilsCgal::is_voronoi_diagram_planar_angle(const VD             &voronoi_
 
         // Checking for CCW make sense for three and more edges.
         if (edges.size() > 2) {
-            for (auto edge_it = edges.begin() ; edge_it != edges.end(); ++edge_it) {
-                const VD::edge_type *prev_edge = edge_it == edges.begin() ? edges.back() : *std::prev(edge_it);
-                const VD::edge_type *curr_edge = *edge_it;
-                const VD::edge_type *next_edge = std::next(edge_it) == edges.end() ? edges.front() : *std::next(edge_it);
+            const size_t count = edges.size();
+            turns.clear();
+            for (size_t i = 0; i < count; ++i)
+                turns.emplace_back(orientation_of_two_edges(*edges[i], *edges[(i + 1) % count], segment_begin, segment_end));
 
-                if (!check_if_three_edges_are_ccw(*prev_edge, *curr_edge, *next_edge, segment_begin, segment_end))
+            for (size_t curr = 0; curr < count; ++curr) {
+                const size_t            prev         = (curr + count - 1) % count;
+                const size_t            next         = (curr + 1) % count;
+                const CGAL::Orientation prev_to_next = count == 3 ? CGAL::opposite(turns[next]) :
+                                                                    orientation_of_two_edges(*edges[prev], *edges[next], segment_begin, segment_end);
+                if (!are_three_edges_ccw(turns[prev], prev_to_next, turns[curr]))
                     return false;
             }
         }

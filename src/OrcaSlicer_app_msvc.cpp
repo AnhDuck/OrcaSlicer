@@ -260,6 +260,8 @@ int wmain(int argc, wchar_t **argv)
 #ifdef SLIC3R_GUI
     // Here one may push some additional parameters based on the wrapper type.
     bool force_mesa = false;
+    // Slicing from the command line draws only the thumbnails of a 3MF it exports.
+    bool slices = false, exports_3mf = false;
 #endif /* SLIC3R_GUI */
     for (int i = 1; i < argc; ++ i) {
 #ifdef SLIC3R_GUI
@@ -272,6 +274,8 @@ int wmain(int argc, wchar_t **argv)
             force_mesa = false;
             continue;
         }
+        slices      |= wcscmp(argv[i], L"--slice") == 0 || wcsncmp(argv[i], L"--slice=", 8) == 0;
+        exports_3mf |= wcsncmp(argv[i], L"--export-3mf", 12) == 0;
 #endif /* SLIC3R_GUI */
         argv_extended.emplace_back(argv[i]);
     }
@@ -282,8 +286,9 @@ int wmain(int argc, wchar_t **argv)
     bool load_mesa =
         // Forced from the command line.
         force_mesa ||
-        // Try to load the default OpenGL driver and test its context version.
-        ! opengl_version_check.load_opengl_dll() || ! opengl_version_check.is_version_greater_or_equal_to(2, 0);
+        // Try to load the default OpenGL driver and test its context version, which opens a window.
+        ((! slices || exports_3mf) &&
+         (! opengl_version_check.load_opengl_dll() || ! opengl_version_check.is_version_greater_or_equal_to(2, 0)));
 #endif /* SLIC3R_GUI */
 
     wchar_t path_to_exe[MAX_PATH + 1] = { 0 };

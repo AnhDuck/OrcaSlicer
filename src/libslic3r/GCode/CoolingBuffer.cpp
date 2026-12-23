@@ -41,13 +41,12 @@
 
 namespace Slic3r {
 
-CoolingBuffer::CoolingBuffer(GCode &gcodegen) : m_config(gcodegen.config()), m_gcodegen(gcodegen), m_toolchange_prefix(gcodegen.writer().toolchange_prefix()), m_current_extruder(0), m_current_nozzle(0),
-    m_layer_timer_config(gcodegen.config())
+CoolingBuffer::CoolingBuffer(GCode &gcodegen) : m_config(gcodegen.config()), m_gcodegen(gcodegen), m_toolchange_prefix(gcodegen.writer().toolchange_prefix()), m_current_extruder(0), m_parsed_extruder(0), m_current_nozzle(0),
+    m_layer_timer_config(gcodegen.config()), m_machine(Machine::from_bambu_flag(gcodegen.writer().is_bbl_printers()))
 {
     m_layer_timer_config.machine_load_filament_time.value   = 0.;
     m_layer_timer_config.machine_unload_filament_time.value = 0.;
     m_layer_timer_config.machine_tool_change_time.value     = 0.;
-    m_layer_timer.set_machine(Machine::from_bambu_flag(gcodegen.writer().is_bbl_printers()));
     this->reset(gcodegen.writer().get_position());
 
     const std::vector<Extruder> &extruders = gcodegen.writer().extruders();
@@ -383,60 +382,92 @@ static float longest_minimum_layer_time(const std::vector<PerExtruderAdjustments
     return longest;
 }
 
+struct CoolingBuffer::SlowedLayer
+{
+    std::string                         gcode;
+    size_t                              layer_id { 0 };
+    std::vector<PerExtruderAdjustments> per_extruder_adjustments;
+    // Where the timed part starts in the G-code, and the G-code that sets a timer up for it. The whole layer is timed,
+    // unless a filament change comes before its first extrusion: then it is timed from that extrusion.
+    size_t                              timed_from { std::string::npos };
+    std::string                         timer_setup;
+    // Once slowed down.
+    float                               time { 0.f };
+};
+
 std::string CoolingBuffer::process_layer(std::string &&gcode, size_t layer_id, bool flush)
+{
+    const std::shared_ptr<SlowedLayer> layer = this->parse_layer(std::move(gcode), layer_id, flush);
+    if (! layer)
+        return {};
+    this->slow_down(*layer);
+    return this->finish_layer(*layer);
+}
+
+std::shared_ptr<CoolingBuffer::SlowedLayer> CoolingBuffer::parse_layer(std::string &&gcode, size_t layer_id, bool flush)
 {
     // Cache the input G-code.
     if (m_gcode.empty())
         m_gcode = std::move(gcode);
     else
         m_gcode += gcode;
+    if (! flush)
+        return {};
 
-    std::string out;
-    if (flush) {
-        // This is either an object layer or the very last print layer. Calculate cool down over the collected support layers
-        // and one object layer.
-        std::vector<PerExtruderAdjustments> per_extruder_adjustments = this->parse_layer_gcode(m_gcode, m_current_pos);
-        const float ra_min          = float(m_config.min_resonance_avoidance_speed.value);
-        const float ra_max          = float(m_config.max_resonance_avoidance_speed.value);
-        const bool  avoid_resonance = m_config.resonance_avoidance.value && ra_min > 0.f;
-        std::vector<PerExtruderAdjustments> unslowed;
-        if (avoid_resonance)
-            unslowed = per_extruder_adjustments;
-        float layer_time_stretched = this->slow_down_layer(m_gcode, per_extruder_adjustments);
-        if (avoid_resonance && std::any_of(per_extruder_adjustments.begin(), per_extruder_adjustments.end(),
-                                           [ra_min, ra_max](const PerExtruderAdjustments &adj) {
-                                               return outer_wall_slowed_into_range(adj, ra_min, ra_max);
-                                           })) {
-            // ORCA: Hold those outer walls at the top of the resonance range and slow the rest of the layer more,
-            // or at the bottom of the range when that cannot reach the layer time.
-            std::vector<PerExtruderAdjustments> held = unslowed;
-            hold_outer_walls(held, per_extruder_adjustments, ra_min, ra_max, ra_max);
-            float held_time = this->slow_down_layer(m_gcode, held);
-            // The slowdown accepts a layer up to 0.2% short of its target.
-            if (held_time < 0.998f * std::min(layer_time_stretched, longest_minimum_layer_time(unslowed))) {
-                held = std::move(unslowed);
-                hold_outer_walls(held, per_extruder_adjustments, ra_min, ra_max, ra_min);
-                held_time = this->slow_down_layer(m_gcode, held);
-            }
-            per_extruder_adjustments = std::move(held);
-            layer_time_stretched     = held_time;
+    // This is either an object layer or the very last print layer. Calculate cool down over the collected support layers
+    // and one object layer.
+    auto layer      = std::make_shared<SlowedLayer>();
+    layer->gcode    = std::exchange(m_gcode, {});
+    layer->layer_id = layer_id;
+    layer->per_extruder_adjustments = this->parse_layer_gcode(*layer, m_current_pos);
+    return layer;
+}
+
+void CoolingBuffer::slow_down(SlowedLayer &layer) const
+{
+    std::vector<PerExtruderAdjustments> &per_extruder_adjustments = layer.per_extruder_adjustments;
+    const float ra_min          = float(m_config.min_resonance_avoidance_speed.value);
+    const float ra_max          = float(m_config.max_resonance_avoidance_speed.value);
+    const bool  avoid_resonance = m_config.resonance_avoidance.value && ra_min > 0.f;
+    std::vector<PerExtruderAdjustments> unslowed;
+    if (avoid_resonance)
+        unslowed = per_extruder_adjustments;
+    layer.time = this->slow_down_layer(layer, per_extruder_adjustments);
+    if (avoid_resonance && std::any_of(per_extruder_adjustments.begin(), per_extruder_adjustments.end(),
+                                       [ra_min, ra_max](const PerExtruderAdjustments &adj) {
+                                           return outer_wall_slowed_into_range(adj, ra_min, ra_max);
+                                       })) {
+        // ORCA: Hold those outer walls at the top of the resonance range and slow the rest of the layer more,
+        // or at the bottom of the range when that cannot reach the layer time.
+        std::vector<PerExtruderAdjustments> held = unslowed;
+        hold_outer_walls(held, per_extruder_adjustments, ra_min, ra_max, ra_max);
+        float held_time = this->slow_down_layer(layer, held);
+        // The slowdown accepts a layer up to 0.2% short of its target.
+        if (held_time < 0.998f * std::min(layer.time, longest_minimum_layer_time(unslowed))) {
+            held = std::move(unslowed);
+            hold_outer_walls(held, per_extruder_adjustments, ra_min, ra_max, ra_min);
+            held_time = this->slow_down_layer(layer, held);
         }
-        out = this->apply_layer_cooldown(m_gcode, layer_id, layer_time_stretched, per_extruder_adjustments);
-        m_gcode.clear();
+        per_extruder_adjustments = std::move(held);
+        layer.time               = held_time;
     }
-    return out;
+}
+
+std::string CoolingBuffer::finish_layer(SlowedLayer &layer)
+{
+    return this->apply_layer_cooldown(layer.gcode, layer.layer_id, layer.time, layer.per_extruder_adjustments);
 }
 
 // The kind of a line that sets a limit the time estimate follows, such as "M204 P T" or "SET_VELOCITY_LIMIT ACCEL",
 // from its command and parameter names; empty for any other line.
-static std::string motion_setting_kind(const std::string &line)
+static std::string motion_setting_kind(std::string_view line)
 {
     const size_t start = line.empty() || (line.front() != ' ' && line.front() != '\t') ? 0 : line.find_first_not_of(" \t");
     if (start >= line.size() || (line[start] != 'M' && line[start] != 'S'))
         return {};
     static constexpr std::array<std::string_view, 7> commands{ "M201", "M203", "M204", "M205", "M221", "M566", "SET_VELOCITY_LIMIT" };
     const size_t           end     = std::min(line.find(';'), line.size());
-    const std::string_view command = std::string_view(line).substr(start, std::min(line.find_first_of(" \t", start), end) - start);
+    const std::string_view command = line.substr(start, std::min(line.find_first_of(" \t", start), end) - start);
     if (std::find(commands.begin(), commands.end(), command) == commands.end())
         return {};
     std::vector<std::string_view> names;
@@ -446,7 +477,7 @@ static std::string motion_setting_kind(const std::string &line)
             break;
         const size_t word_end = std::min(line.find_first_of(" \t", word), end);
         const size_t equals   = line.find('=', word);
-        names.emplace_back(std::string_view(line).substr(word, equals < word_end ? equals - word : 1));
+        names.emplace_back(line.substr(word, equals < word_end ? equals - word : 1));
         word = word_end;
     }
     std::sort(names.begin(), names.end());
@@ -456,10 +487,10 @@ static std::string motion_setting_kind(const std::string &line)
     return kind;
 }
 
-void CoolingBuffer::remember_motion_setting(const std::string &line)
+void CoolingBuffer::remember_motion_setting(std::string_view line)
 {
     if (std::string kind = motion_setting_kind(line); ! kind.empty())
-        m_motion_settings[std::move(kind)] = { m_motion_settings_count ++, line };
+        m_motion_settings[std::move(kind)] = { m_motion_settings_count ++, std::string(line) };
 }
 
 void CoolingBuffer::remember_motion_settings(const std::string &gcode)
@@ -467,7 +498,7 @@ void CoolingBuffer::remember_motion_settings(const std::string &gcode)
     for (size_t begin = 0; begin < gcode.size();) {
         const size_t end      = std::min(gcode.find('\n', begin), gcode.size());
         const size_t line_end = end > begin && gcode[end - 1] == '\r' ? end - 1 : end;
-        this->remember_motion_setting(gcode.substr(begin, line_end - begin));
+        this->remember_motion_setting(std::string_view(gcode).substr(begin, line_end - begin));
         begin = end + 1;
     }
 }
@@ -489,8 +520,9 @@ std::string CoolingBuffer::timer_setup(unsigned int extruder, const std::vector<
 
 // Parse the layer G-code for the moves, which could be adjusted.
 // Return the list of parsed lines, bucketed by an extruder.
-std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::string &gcode, std::vector<float> &current_pos)
+std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(SlowedLayer &layer, std::vector<float> &current_pos)
 {
+    const std::string                  &gcode = layer.gcode;
     std::vector<PerExtruderAdjustments> per_extruder_adjustments(m_extruder_ids.size());
     std::vector<size_t>                 map_extruder_to_per_extruder_adjustment(m_num_extruders, 0);
     for (size_t i = 0; i < m_extruder_ids.size(); ++ i) {
@@ -505,10 +537,11 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
         map_extruder_to_per_extruder_adjustment[extruder_id] = i;
     }
 
-    unsigned int      current_extruder  = m_current_extruder;
+    unsigned int      current_extruder  = m_parsed_extruder;
     PerExtruderAdjustments *adjustment  = &per_extruder_adjustments[map_extruder_to_per_extruder_adjustment[current_extruder]];
     const char       *line_start = gcode.c_str();
     const char       *line_end   = line_start;
+    const char *const gcode_end  = line_start + strlen(line_start);
     // Index of an existing CoolingLine of the current adjustment, which holds the feedrate setting command
     // for a sequence of extrusion moves.
     size_t            active_speed_modifier = size_t(-1);
@@ -519,28 +552,30 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
     // so the change cannot make a quick layer look long enough.
     bool        changed_filament  = false;
     std::string layer_start_setup = this->timer_setup(current_extruder, current_pos);
-    m_timed_from = std::string::npos;
 
-    for (; *line_start != 0; line_start = line_end)
+    const auto starts_with = [](std::string_view text, std::string_view prefix) { return text.substr(0, prefix.size()) == prefix; };
+    for (; line_start != gcode_end; line_start = line_end)
     {
-        while (*line_end != '\n' && *line_end != 0)
-            ++ line_end;
+        line_end = static_cast<const char *>(memchr(line_start, '\n', gcode_end - line_start));
+        if (line_end == nullptr)
+            line_end = gcode_end;
         // sline will not contain the trailing '\n'.
-        std::string sline(line_start, line_end);
+        const std::string_view sline(line_start, line_end - line_start);
+        const char *const      sline_end = line_end;
         // CoolingLine will contain the trailing '\n'.
         if (*line_end == '\n')
             ++ line_end;
         CoolingLine line(0, line_start - gcode.c_str(), line_end - gcode.c_str());
         this->remember_motion_setting(sline);
-        if (boost::starts_with(sline, "G0 "))
+        if (starts_with(sline, "G0 "))
             line.type = CoolingLine::TYPE_G0;
-        else if (boost::starts_with(sline, "G1 "))
+        else if (starts_with(sline, "G1 "))
             line.type = CoolingLine::TYPE_G1;
-        else if (boost::starts_with(sline, "G92 "))
+        else if (starts_with(sline, "G92 "))
             line.type = CoolingLine::TYPE_G92;
-        else if (boost::starts_with(sline, "G2 "))
+        else if (starts_with(sline, "G2 "))
             line.type = CoolingLine::TYPE_G2;
-        else if (boost::starts_with(sline, "G3 "))
+        else if (starts_with(sline, "G3 "))
             line.type = CoolingLine::TYPE_G3;
         if (line.type) {
             // G0, G1 or G92
@@ -548,12 +583,14 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
             if (m_config.use_relative_e_distances.value)
                 // Reset extruder accumulator before the copy, so a line without an E word does not repeat the last one.
                 current_pos[3] = 0.f;
-            std::vector<float> new_pos(current_pos);
+            std::array<float, 7> new_pos;
+            assert(current_pos.size() == new_pos.size());
+            std::copy_n(current_pos.begin(), new_pos.size(), new_pos.begin());
             const char *c = sline.data() + 3;
             for (;;) {
                 // Skip whitespaces.
-                for (; *c == ' ' || *c == '\t'; ++ c);
-                if (*c == 0 || *c == ';')
+                for (; c != sline_end && (*c == ' ' || *c == '\t'); ++ c);
+                if (c == sline_end || *c == ';')
                     break;
 
                 //BBS: Parse the axis.
@@ -562,7 +599,7 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                               (*c == 'I') ? 5 : (*c == 'J') ? 6 : size_t(-1);
                 if (axis != size_t(-1)) {
                     ++ c;
-                    new_pos[axis] = float(atof_decimal_point(std::string_view(c, sline.data() + sline.size() - c)));
+                    new_pos[axis] = float(atof_decimal_point(std::string_view(c, sline_end - c)));
                     if (axis == 4) {
                         // Convert mm/min to mm/sec.
                         new_pos[4] /= 60.f;
@@ -575,26 +612,29 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                     }
                 }
                 // Skip this word.
-                for (; *c != ' ' && *c != '\t' && *c != 0; ++ c);
+                for (; c != sline_end && *c != ' ' && *c != '\t'; ++ c);
             }
-            bool external_perimeter = boost::contains(sline, ";_EXTERNAL_PERIMETER");
-            bool wipe               = boost::contains(sline, ";_WIPE");
+            // The tags follow the moves as comments.
+            const std::string_view tags = sline.substr(std::min(sline.find(';'), sline.size()));
+            const bool external_perimeter = tags.find(";_EXTERNAL_PERIMETER") != std::string_view::npos;
+            const bool wipe               = tags.find(";_WIPE") != std::string_view::npos;
+            const bool sets_speed         = tags.find(";_EXTRUDE_SET_SPEED") != std::string_view::npos;
             if (external_perimeter)
                 line.type |= CoolingLine::TYPE_EXTERNAL_PERIMETER;
             if (wipe)
                 line.type |= CoolingLine::TYPE_WIPE;
 
-            if (! layer_had_extrusion && boost::contains(sline, ";_EXTRUDE_SET_SPEED")) {
+            if (! layer_had_extrusion && sets_speed) {
                 layer_had_extrusion = true;
                 if (changed_filament) {
-                    m_timed_from  = line.line_start;
-                    m_timer_setup = this->timer_setup(current_extruder, current_pos);
+                    layer.timed_from  = line.line_start;
+                    layer.timer_setup = this->timer_setup(current_extruder, current_pos);
                     for (PerExtruderAdjustments &adj : per_extruder_adjustments)
                         for (CoolingLine &earlier : adj.lines)
                             earlier.time = earlier.time_max = 0;
                 } else {
-                    m_timed_from  = 0;
-                    m_timer_setup = std::move(layer_start_setup);
+                    layer.timed_from  = 0;
+                    layer.timer_setup = std::move(layer_start_setup);
                 }
             }
             
@@ -605,7 +645,7 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
             
             // ORCA: Dont slowdown external perimeters for layer time works by not marking the external perimeter as adjustable, 
             // hence the slowdown algorithm ignores it.
-            if (boost::contains(sline, ";_EXTRUDE_SET_SPEED") && ! wipe && adjust_external) {
+            if (sets_speed && ! wipe && adjust_external) {
                 line.type |= CoolingLine::TYPE_ADJUSTABLE;
                 active_speed_modifier = adjustment->lines.size();
             }
@@ -661,11 +701,11 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                     line.type = 0;
                 }
             }
-            current_pos = std::move(new_pos);
-        } else if (boost::starts_with(sline, ";_EXTRUDE_END")) {
+            std::copy(new_pos.begin(), new_pos.end(), current_pos.begin());
+        } else if (starts_with(sline, ";_EXTRUDE_END")) {
             line.type = CoolingLine::TYPE_EXTRUDE_END;
             active_speed_modifier = size_t(-1);
-        } else if (boost::starts_with(sline, m_toolchange_prefix)) {
+        } else if (starts_with(sline, m_toolchange_prefix)) {
             unsigned int new_extruder = 0;
             auto ret = std::from_chars(sline.data() + m_toolchange_prefix.size(), sline.data() + sline.size(), new_extruder);
             if (std::errc::invalid_argument != ret.ec) {
@@ -685,35 +725,35 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                         BOOST_LOG_TRIVIAL(error) << "CoolingBuffer encountered an invalid toolchange, maybe from a custom gcode: " << sline;
                 }
             }
-        } else if (boost::starts_with(sline, ";_OVERHANG_FAN_START")) {
+        } else if (starts_with(sline, ";_OVERHANG_FAN_START")) {
             line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
-        } else if (boost::starts_with(sline, ";_OVERHANG_FAN_END")) {
+        } else if (starts_with(sline, ";_OVERHANG_FAN_END")) {
             line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
-        } else if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_START")) { // ORCA: Add support for separate internal bridge fan speed control
+        } else if (starts_with(sline, ";_INTERNAL_BRIDGE_FAN_START")) { // ORCA: Add support for separate internal bridge fan speed control
             line.type = CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START;
-        } else if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_END")) { // ORCA: Add support for separate internal bridge fan speed control
+        } else if (starts_with(sline, ";_INTERNAL_BRIDGE_FAN_END")) { // ORCA: Add support for separate internal bridge fan speed control
             line.type = CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_END;
-        } else if (boost::starts_with(sline, ";_SUPP_INTERFACE_FAN_START")) {
+        } else if (starts_with(sline, ";_SUPP_INTERFACE_FAN_START")) {
             line.type = CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_START;
-        } else if (boost::starts_with(sline, ";_SUPP_INTERFACE_FAN_END")) {
+        } else if (starts_with(sline, ";_SUPP_INTERFACE_FAN_END")) {
             line.type = CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_END;
-        } else if (boost::starts_with(sline, ";_IRONING_FAN_START")) { // ORCA: Add support for ironing fan speed control
+        } else if (starts_with(sline, ";_IRONING_FAN_START")) { // ORCA: Add support for ironing fan speed control
             line.type = CoolingLine::TYPE_IRONING_FAN_START;
-        } else if (boost::starts_with(sline, ";_IRONING_FAN_END")) { // ORCA: Add support for ironing fan speed control
+        } else if (starts_with(sline, ";_IRONING_FAN_END")) { // ORCA: Add support for ironing fan speed control
             line.type = CoolingLine::TYPE_IRONING_FAN_END;
-        } else if (boost::starts_with(sline, ";_BELT_BAND_START")) {
+        } else if (starts_with(sline, ";_BELT_BAND_START")) {
             line.type = CoolingLine::TYPE_BELT_BAND_START;
-        } else if (boost::starts_with(sline, ";_BELT_BAND_END")) {
+        } else if (starts_with(sline, ";_BELT_BAND_END")) {
             line.type = CoolingLine::TYPE_BELT_BAND_END;
-        } else if (boost::starts_with(sline, "G4 ")) {
+        } else if (starts_with(sline, "G4 ")) {
             // Parse the wait time.
             line.type = CoolingLine::TYPE_G4;
             size_t pos_S = sline.find('S', 3);
             size_t pos_P = sline.find('P', 3);
             line.time = line.time_max = float(
-                (pos_S > 0) ? atof_decimal_point(sline.c_str() + pos_S + 1) :
-                (pos_P > 0) ? atof_decimal_point(sline.c_str() + pos_P + 1) * 0.001 : 0.);
-        } else if (boost::starts_with(sline, ";_FORCE_RESUME_FAN_SPEED")) {
+                (pos_S > 0) ? atof_decimal_point(sline.substr(pos_S + 1)) :
+                (pos_P > 0) ? atof_decimal_point(sline.substr(pos_P + 1)) * 0.001 : 0.);
+        } else if (starts_with(sline, ";_FORCE_RESUME_FAN_SPEED")) {
             line.type = CoolingLine::TYPE_FORCE_RESUME_FAN;
         }
 
@@ -727,6 +767,7 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
             for (CoolingLine &line : adj.lines)
                 line.time = line.time_max = 0;
 
+    m_parsed_extruder = current_extruder;
     return per_extruder_adjustments;
 }
 
@@ -809,7 +850,7 @@ static inline void extruder_range_slow_down_non_proportional(
 }
 
 // Calculate slow down for all the extruders.
-float CoolingBuffer::calculate_layer_slowdown(std::vector<PerExtruderAdjustments> &per_extruder_adjustments, float time_scale)
+float CoolingBuffer::calculate_layer_slowdown(std::vector<PerExtruderAdjustments> &per_extruder_adjustments, float time_scale) const
 {
     // Sort the extruders by an increasing slow_down_layer_time.
     // The layers with a lower slow_down_layer_time are slowed down
@@ -865,19 +906,20 @@ float CoolingBuffer::calculate_layer_slowdown(std::vector<PerExtruderAdjustments
     return elapsed_time_total0;
 }
 
-float CoolingBuffer::estimate_layer_time(const std::string &gcode, const std::vector<PerExtruderAdjustments> &per_extruder_adjustments)
+float CoolingBuffer::estimate_layer_time(const SlowedLayer &layer, const std::vector<PerExtruderAdjustments> &per_extruder_adjustments) const
 {
-    if (m_timed_from == std::string::npos)
+    if (layer.timed_from == std::string::npos)
         return 0.f;
     std::vector<const CoolingLine *> slowed;
     for (const PerExtruderAdjustments &adj : per_extruder_adjustments)
         for (const CoolingLine &line : adj.lines)
-            if (line.slowdown && line.line_start >= m_timed_from)
+            if (line.slowdown && line.line_start >= layer.timed_from)
                 slowed.emplace_back(&line);
     std::sort(slowed.begin(), slowed.end(), [](const CoolingLine *l1, const CoolingLine *l2) { return l1->line_start < l2->line_start; });
 
-    std::string timed = m_timer_setup;
-    size_t      from  = m_timed_from;
+    const std::string &gcode = layer.gcode;
+    std::string timed = layer.timer_setup;
+    size_t      from  = layer.timed_from;
     for (const CoolingLine *line : slowed) {
         // A slowed line only sets the feed rate.
         timed.append(gcode, from, line->line_start - from);
@@ -888,14 +930,22 @@ float CoolingBuffer::estimate_layer_time(const std::string &gcode, const std::ve
     // Plans the last moves to a stop.
     timed += "\nG4 P0\n";
 
-    m_layer_timer.reset();
-    m_layer_timer.initialize_result_moves();
-    m_layer_timer.apply_config(m_layer_timer_config);
-    m_layer_timer.process_buffer(timed);
-    return float(m_layer_timer.get_time(PrintEstimatedStatistics::ETimeMode::Normal));
+    std::unique_ptr<GCodeProcessor> timer;
+    if (m_idle_layer_timers.try_pop(timer))
+        timer->reset();
+    else {
+        timer = std::make_unique<GCodeProcessor>();
+        timer->set_machine(m_machine);
+    }
+    timer->initialize_result_moves();
+    timer->apply_config(m_layer_timer_config);
+    timer->process_buffer(timed);
+    const float time = float(timer->get_time(PrintEstimatedStatistics::ETimeMode::Normal));
+    m_idle_layer_timers.push(std::move(timer));
+    return time;
 }
 
-float CoolingBuffer::slow_down_layer(const std::string &gcode, std::vector<PerExtruderAdjustments> &per_extruder_adjustments)
+float CoolingBuffer::slow_down_layer(const SlowedLayer &layer, std::vector<PerExtruderAdjustments> &per_extruder_adjustments) const
 {
     float time_at_feed_rates = 0.f;
     for (const PerExtruderAdjustments &adj : per_extruder_adjustments)
@@ -908,7 +958,7 @@ float CoolingBuffer::slow_down_layer(const std::string &gcode, std::vector<PerEx
     if (time_at_feed_rates > 1.1f * longest_threshold)
         return time_at_feed_rates;
 
-    const float time = this->estimate_layer_time(gcode, per_extruder_adjustments);
+    const float time = this->estimate_layer_time(layer, per_extruder_adjustments);
     if (time <= 0.f || time_at_feed_rates <= 0.f)
         return this->calculate_layer_slowdown(per_extruder_adjustments, 1.f);
     const float target = longest_minimum_layer_time(per_extruder_adjustments) * 1.001f;
@@ -927,7 +977,7 @@ float CoolingBuffer::slow_down_layer(const std::string &gcode, std::vector<PerEx
     for (int i = 0; i < 6; ++ i) {
         const float prev_at_feed_rates = at_feed_rates;
         at_feed_rates = slow_down(scale);
-        slowed_time   = this->estimate_layer_time(gcode, per_extruder_adjustments);
+        slowed_time   = this->estimate_layer_time(layer, per_extruder_adjustments);
         // A little longer than the target only cools the layer more.
         if (slowed_time >= 0.998f * target && slowed_time <= 1.01f * target)
             return slowed_time;

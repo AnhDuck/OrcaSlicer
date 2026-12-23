@@ -2838,39 +2838,48 @@ void PerimeterGenerator::process_arachne()
             // below use input_params: they sit inside an outer wall that is already printed.
             input_params_tmp.keep_last_printed_line = true;
 
+            // The slices of the layer above near the given contour.
+            auto upper_slices_near = [&](const ExPolygons &contour) {
+                BoundingBox contour_bbox = get_extents(contour);
+                contour_bbox.offset(SCALED_EPSILON);
+                return object_config->interface_shells ?
+                    ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_expolygons(this->upper_slices_same_region->surfaces), contour_bbox) :
+                    ClipperUtils::clip_clipper_polygons_with_subject_bbox(*upper_slices, contour_bbox);
+            };
+
+            // For the top surface, the single wall pass only serves to find that surface inside its wall. That wall is never
+            // narrower than half the nominal width, so where the layer above covers everything deeper than that there is no top
+            // surface to find and the walls are generated with the full count straight away.
+            bool covered = false;
+            if (inner_loop_number >= 0 && ! one_wall_bottom) {
+                const ExPolygons inside = offset_ex(last, -float(bead_width_0) / 2.f);
+                covered = inside.empty() || diff_ex(inside, upper_slices_near(inside)).empty();
+            }
+
             Polygons   last_p = to_polygons(last);
-            Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(loop_number + 1),
+            Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(covered ? inner_loop_number + 2 : loop_number + 1),
                                                    wall_0_inset, layer_height, input_params_tmp);
             std::vector<Arachne::VariableWidthLines>   perimeters = wallToolPaths.getToolPaths();
             ExPolygons  infill_contour = union_ex(wallToolPaths.getInnerContour());
 
             // Check if there are some remaining perimeters to generate (the number of perimeters
             // is greater than one together with enabled the single perimeter on top surface feature).
-            if (inner_loop_number >= 0) {
+            if (inner_loop_number >= 0 && ! covered) {
                 // Get top ExPolygons from the given contour. uncovered reports whether the upper layer leaves any of the
                 // contour uncovered, before bridges and too thin areas are filtered out.
                 auto get_top_expolygons = [&](const ExPolygons &contour, bool &uncovered) {
                     uncovered = false;
                     if (! one_wall_top)
                         return ExPolygons();
-                    // Contour bounding box.
-                    BoundingBox contour_bbox = get_extents(contour);
-                    contour_bbox.offset(SCALED_EPSILON);
-
-                    Polygons upper_slices_clipped;
-                    if (object_config->interface_shells) {
-                        auto upper_slicer_same_region = to_expolygons(this->upper_slices_same_region->surfaces);
-                        upper_slices_clipped = ClipperUtils::clip_clipper_polygons_with_subject_bbox(upper_slicer_same_region, contour_bbox);
-                    } else
-                        upper_slices_clipped = ClipperUtils::clip_clipper_polygons_with_subject_bbox(*upper_slices, contour_bbox);
-
-                    ExPolygons top = diff_ex(contour, upper_slices_clipped);
+                    ExPolygons top = diff_ex(contour, upper_slices_near(contour));
                     uncovered      = !top.empty();
                     if (top.empty())
                         return top;
 
                     if (lower_slices != nullptr) {
                         const float      bridge_offset          = float(std::max<coord_t>(ext_perimeter_spacing, perimeter_width));
+                        BoundingBox      contour_bbox           = get_extents(contour);
+                        contour_bbox.offset(SCALED_EPSILON);
                         const Polygons   lower_slices_clipped   = ClipperUtils::clip_clipper_polygons_with_subject_bbox(*lower_slices, contour_bbox);
                         const ExPolygons current_slices_bridges = offset_ex(diff_ex(top, lower_slices_clipped), bridge_offset);
 

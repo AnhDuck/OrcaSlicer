@@ -212,24 +212,24 @@ bool ExtrusionLoop::split_at_vertex(const Point &point, const double scaled_epsi
                 path->polyline.split_at_index(idx, &p1, &p2);
                 new_paths.reserve(this->paths.size() + 1);
                 {
-                    ExtrusionPath p = *path;
+                    ExtrusionPath p(Polyline3(), *path);
                     std::swap(p.polyline.points, p2.points);
                     std::swap(p.polyline.fitting_result, p2.fitting_result);
-                    if (p.polyline.is_valid()) new_paths.push_back(p);
+                    if (p.polyline.is_valid()) new_paths.push_back(std::move(p));
                 }
             
                 // then we add all paths until the end of current path list
-                new_paths.insert(new_paths.end(), path+1, this->paths.end());  // not including this path
+                new_paths.insert(new_paths.end(), std::make_move_iterator(path+1), std::make_move_iterator(this->paths.end()));  // not including this path
             
                 // then we add all paths since the beginning of current list up to the previous one
-                new_paths.insert(new_paths.end(), this->paths.begin(), path);  // not including this path
+                new_paths.insert(new_paths.end(), std::make_move_iterator(this->paths.begin()), std::make_move_iterator(path));  // not including this path
             
                 // finally we add the first half of current path
                 {
-                    ExtrusionPath p = *path;
+                    ExtrusionPath p(Polyline3(), *path);
                     std::swap(p.polyline.points, p1.points);
                     std::swap(p.polyline.fitting_result, p1.fitting_result);
-                    if (p.polyline.is_valid()) new_paths.push_back(p);
+                    if (p.polyline.is_valid()) new_paths.push_back(std::move(p));
                 }
                 // we can now override the old path list with the new one and stop looping
                 std::swap(this->paths, new_paths);
