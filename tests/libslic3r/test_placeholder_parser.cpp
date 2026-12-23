@@ -3,6 +3,9 @@
 #include <optional>
 #include <string>
 #include <memory>
+#include <atomic>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include "libslic3r/Config.hpp"
 #include "libslic3r/SourceDateEpoch.hpp"
 #include "test_utils.hpp"
@@ -403,6 +406,21 @@ SCENARIO("Placeholder parser names in branches that are not taken", "[Placeholde
         // Boolean expressions are not checked, so compatibility conditions keep their behaviour.
         CHECK(PlaceholderParser::evaluate_boolean_expression("false ? no_such_var == 1 : true", config));
     }
+}
+
+// The G-code of several layers is prepared at the same time, each with a parser of its own.
+TEST_CASE("Placeholder parsers can be made by several threads at once", "[PlaceholderParser]") {
+    const ScopedEnvVar user("USER", "someone");
+    const ScopedEnvVar epoch("ORCA_SOURCE_DATE_EPOCH", "1000000000"); // 2001-09-09 01:46:40 UTC
+    std::atomic<int> wrong{0};
+    tbb::parallel_for(tbb::blocked_range<int>(0, 20000, 1), [&wrong](const tbb::blocked_range<int> &range) {
+        for (int i = range.begin(); i < range.end(); ++i) {
+            const PlaceholderParser parser;
+            if (parser.config().opt_string("user") != "someone" || parser.config().opt_string("timestamp") != "20010909-014640")
+                ++wrong;
+        }
+    });
+    CHECK(wrong == 0);
 }
 
 TEST_CASE("ORCA_SOURCE_DATE_EPOCH is read as a whole number of seconds", "[PlaceholderParser]") {
