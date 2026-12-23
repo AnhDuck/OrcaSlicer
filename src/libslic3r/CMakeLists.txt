@@ -342,6 +342,7 @@ set(lisbslic3r_sources
     Geometry/MedialAxis.cpp
     Geometry/MedialAxis.hpp
     Geometry/VoronoiCTypes.hpp
+    Geometry/VoronoiCircles.hpp
     Geometry/Voronoi.cpp
     Geometry/Voronoi.hpp
     Geometry/VoronoiOffset.cpp

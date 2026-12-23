@@ -4,10 +4,13 @@
 #include "test_utils.hpp"
 
 #include "libslic3r/Geometry/Voronoi.hpp"
+#include "libslic3r/Geometry/VoronoiCircles.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Line.hpp"
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include "libslic3r/BoundingBox.hpp"
 #include <libslic3r/Polygon.hpp>
 #include <libslic3r/Polyline.hpp>
@@ -2202,4 +2205,53 @@ TEST_CASE("Voronoi diagram is the one Boost's own number types give", "[Voronoi]
             CHECK(std::equal(expected.cells().begin(), expected.cells().end(), diagram.cells().begin(),
                              [](const auto &l, const auto &r) { return l.source_index() == r.source_index() && l.source_category() == r.source_category(); }));
         }
+}
+
+TEST_CASE("Exact circles of the Voronoi builder are those of the library to the last bit", "[Voronoi]")
+{
+    using namespace boost::polygon::detail;
+    using Site    = site_event<int32>;
+    using Circle  = circle_event<double>;
+    using Library = voronoi_predicates<voronoi_ctype_traits<int32>>::mp_circle_formation_functor<Site, Circle>;
+    using Ours    = voronoi_predicates<Geometry::VoronoiCTypes::Traits>::mp_circle_formation_functor<Site, Circle>;
+
+    // Both sizes of numbers that the calculation is compiled for, and coordinates from a small part to far off any bed.
+    const auto [length, bed] = GENERATE(std::pair{300, 5000}, std::pair{40000, 200000000}, std::pair{1000000, 200000000}, std::pair{100000000, 1000000000});
+    std::mt19937                           rng(4242);
+    std::uniform_int_distribution<int32_t> place(-bed, bed), step(-length, length), few(-2, 2), kind(0, 3), index(1, 3), wanted(1, 7);
+
+    // Segments of a wall: some parallel, some nearly so, some with a common end, some anyhow.
+    const auto next_to = [&](const Site &s) {
+        const int32_t dx = step(rng), dy = step(rng);
+        switch (kind(rng)) {
+        case 0: return Site(s.x0() + dx, s.y0() + dy, s.x1() + dx, s.y1() + dy);
+        case 1: return Site(s.x0() + dx, s.y0() + dy, s.x1() + dx + few(rng), s.y1() + dy + few(rng));
+        case 2: return Site(s.x1(), s.y1(), s.x1() + dx, s.y1() + dy);
+        default: return Site(s.x0() + step(rng), s.y0() + step(rng), s.x1() + dx, s.y1() + dy);
+        }
+    };
+    const auto same = [](double a, double b) { return std::memcmp(&a, &b, sizeof(a)) == 0 || (std::isnan(a) && std::isnan(b)); };
+
+    Library library;
+    Ours    ours;
+    int     different = 0;
+    for (int i = 0; i < 20000; ++i) {
+        const int32_t x = place(rng), y = place(rng);
+        const Site    s1(x, y, x + step(rng), y + step(rng)), s2 = next_to(s1), s3 = next_to(kind(rng) == 0 ? s1 : s2);
+        const Site    point(x + step(rng), y + step(rng));
+        const int     want = wanted(rng), point_index = index(rng);
+        const bool    c_x = want & 1, c_y = want & 2, lower_x = want & 4;
+        for (const bool with_point : {false, true}) {
+            Circle expected(0., 0., 0.), actual(0., 0., 0.);
+            if (with_point) {
+                library.pss(point, s1, s2, point_index, expected, c_x, c_y, lower_x);
+                ours.pss(point, s1, s2, point_index, actual, c_x, c_y, lower_x);
+            } else {
+                library.sss(s1, s2, s3, expected, c_x, c_y, lower_x);
+                ours.sss(s1, s2, s3, actual, c_x, c_y, lower_x);
+            }
+            different += !same(expected.x(), actual.x()) || !same(expected.y(), actual.y()) || !same(expected.lower_x(), actual.lower_x());
+        }
+    }
+    CHECK(different == 0);
 }

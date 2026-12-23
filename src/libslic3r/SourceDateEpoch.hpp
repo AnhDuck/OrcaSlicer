@@ -2,8 +2,13 @@
 
 #include <ctime>
 #include <optional>
+#include <string>
 
 namespace Slic3r {
+
+// The value of an environment variable in UTF-8, or nullopt if it is not set. Several threads may call this at once,
+// unlike boost::nowide::getenv(), which on Windows returns a pointer into one buffer that all threads share.
+std::optional<std::string> environment_variable(const char *name);
 
 // The time to use in place of the current time: the ORCA_SOURCE_DATE_EPOCH environment variable,
 // a whole number of seconds since the Unix epoch. Unset, empty or anything else gives nullopt.

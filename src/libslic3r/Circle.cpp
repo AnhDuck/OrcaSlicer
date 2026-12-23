@@ -1,10 +1,12 @@
 #include "Circle.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cassert>
 #include <cstddef>
 #include <limits>
 #include <utility>
+#include <vector>
 #include <math.h>
 #include "Point.hpp"
 #include "Line.hpp"
@@ -102,6 +104,100 @@ static bool sum_squared_deviation(const Circle& circle, const Points& points, co
     return true;
 }
 
+// Does the same for many circles through the same points, several points at a time: the loops over a block have no
+// branches, so that the compiler can use vector instructions.
+class SquaredDeviations
+{
+public:
+    explicit SquaredDeviations(const Points &points) : m_points(points), m_x(points.size()), m_y(points.size()), m_length_squared(points.size() - 1)
+    {
+        for (size_t i = 0; i < points.size(); ++i) {
+            m_x[i]   = points[i].x();
+            m_y[i]   = points[i].y();
+            m_extent = std::max({ m_extent, std::fabs(m_x[i]), std::fabs(m_y[i]) });
+        }
+        for (size_t i = 0; i < m_length_squared.size(); ++i) {
+            const double dx = m_x[i + 1] - m_x[i], dy = m_y[i + 1] - m_y[i];
+            m_length_squared[i] = (dx * dx) + (dy * dy);
+            m_has_empty_segment = m_has_empty_segment || m_length_squared[i] == 0.;
+        }
+    }
+
+    // As sum_squared_deviation().
+    bool sum(const Circle &circle, const double tolerance, const double limit, size_t &last_miss, double &total_deviation) const
+    {
+        const double center_x = circle.center.x(), center_y = circle.center.y();
+        // The differences of coordinates below fit into a coordinate, and there is a closest point on each segment.
+        if (m_has_empty_segment || std::max(std::fabs(center_x), std::fabs(center_y)) + m_extent >= double(std::numeric_limits<coord_t>::max()))
+            return sum_squared_deviation(circle, m_points, tolerance, limit, last_miss, total_deviation);
+
+        const auto deviation_of_points = [&](size_t first, double *deviations, size_t count) {
+            const double *x = m_x.data() + first, *y = m_y.data() + first;
+            for (size_t i = 0; i < count; ++i) {
+                const double dx = x[i] - center_x, dy = y[i] - center_y;
+                deviations[i] = std::fabs(std::sqrt(dx * dx + dy * dy) - circle.radius);
+            }
+        };
+        const auto deviation_of_segments = [&](size_t first, double *deviations, size_t count) {
+            const double *x = m_x.data() + first, *y = m_y.data() + first, *length_squared = m_length_squared.data() + first;
+            for (size_t i = 0; i < count; ++i) {
+                const double x_dif = x[i + 1] - x[i], y_dif = y[i + 1] - y[i];
+                const double t = ((center_x - x[i]) * x_dif + (center_y - y[i]) * y_dif) / length_squared[i];
+                // As Circle::get_closest_perpendicular_point(): none at the ends of the segment.
+                const bool   inside = t > 0. && std::fabs(t) >= ZERO_TOLERANCE && t < 1. && std::fabs(t - 1.) >= ZERO_TOLERANCE;
+                const double at     = inside ? t : 0.;
+                const double dx     = double(coord_t(x[i] + at * x_dif)) - center_x, dy = double(coord_t(y[i] + at * y_dif)) - center_y;
+                const double deviation = std::fabs(std::sqrt(dx * dx + dy * dy) - circle.radius);
+                deviations[i] = inside ? deviation : 0.;
+            }
+        };
+
+        const size_t count = m_points.size();
+        total_deviation    = 0;
+        if (last_miss > 0) {
+            double deviation;
+            if (last_miss < count)
+                deviation_of_points(last_miss, &deviation, 1);
+            else
+                deviation_of_segments(last_miss - count, &deviation, 1);
+            if (deviation > tolerance)
+                return false;
+        }
+        // Sums in the order of the points, and thus rounds as adding them one by one.
+        const auto add = [&](size_t first, size_t last, size_t place_offset, auto deviations_from) {
+            constexpr size_t block = 8;
+            double           deviations[block];
+            for (; first < last; first += block) {
+                const size_t size = std::min(block, last - first);
+                if (size == block)
+                    deviations_from(first, deviations, block);
+                else
+                    deviations_from(first, deviations, size);
+                for (size_t i = 0; i < size; ++i) {
+                    if (deviations[i] > tolerance) {
+                        last_miss = place_offset + first + i;
+                        return false;
+                    }
+                    total_deviation += deviations[i] * deviations[i];
+                }
+                if (total_deviation >= limit)
+                    return false;
+            }
+            return true;
+        };
+        return add(1, count - 1, 0, deviation_of_points) && add(0, count - 1, count, deviation_of_segments);
+    }
+
+private:
+    const Points        &m_points;
+    std::vector<double>  m_x;
+    std::vector<double>  m_y;
+    // Of the segment that starts at a point.
+    std::vector<double>  m_length_squared;
+    double               m_extent{ 0. };
+    bool                 m_has_empty_segment{ false };
+};
+
 bool Circle::try_create_circle(const Points& points, const double max_radius, const double tolerance, Circle& new_circle)
 {
     size_t count = points.size();
@@ -119,6 +215,7 @@ bool Circle::try_create_circle(const Points& points, const double max_radius, co
     }
 
     // BBS: Find the circle with the least deviation, if one exists.
+    const SquaredDeviations deviations(points);
     Circle test_circle;
     double least_deviation = std::numeric_limits<double>::infinity();
     size_t last_miss = 0;
@@ -131,7 +228,7 @@ bool Circle::try_create_circle(const Points& points, const double max_radius, co
             continue;
 
         if (Circle::try_create_circle(points[0], points[index], points[count - 1], max_radius, test_circle)
-            && sum_squared_deviation(test_circle, points, tolerance, least_deviation, last_miss, current_deviation))
+            && deviations.sum(test_circle, tolerance, least_deviation, last_miss, current_deviation))
         {
             found_circle = true;
             least_deviation = current_deviation;
