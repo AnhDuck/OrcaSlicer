@@ -5683,11 +5683,9 @@ void GCode::process_layers(
             m_extrusion_quality_estimator.set_precomputed_layers(std::move(precomputed.overhang_layers));
             m_avoid_crossing_perimeters.set_precomputed_layers(std::move(precomputed.travel_outlines));
             this->set_layer_answers(static_cast<LayerAnswers *>(precomputed.answers.get()), false);
-            const ScopeGuard drop_answers([this, &used_answers, &precomputed] {
-                this->set_layer_answers(nullptr, false);
-                used_answers.push(std::move(precomputed.answers));
-            });
+            const std::unique_ptr<GCode, void (*)(GCode *)> drop_answers(this, [](GCode *generator) { generator->set_layer_answers(nullptr, false); });
             LayerResult result = this->process_layer(print, layer.second, layer_tools, &layer == &layers_to_print.back(), &print_object_instances_ordering, tool_ordering.get_most_used_extruder(), size_t(-1));
+            used_answers.push(std::move(precomputed.answers));
             groups.add_layer(result.gcode);
             return result;
         });
@@ -5796,11 +5794,9 @@ void GCode::process_layers(
             m_extrusion_quality_estimator.set_precomputed_layers(std::move(precomputed.overhang_layers));
             m_avoid_crossing_perimeters.set_precomputed_layers(std::move(precomputed.travel_outlines));
             this->set_layer_answers(static_cast<LayerAnswers *>(precomputed.answers.get()), false);
-            const ScopeGuard drop_answers([this, &used_answers, &precomputed] {
-                this->set_layer_answers(nullptr, false);
-                used_answers.push(std::move(precomputed.answers));
-            });
+            const std::unique_ptr<GCode, void (*)(GCode *)> drop_answers(this, [](GCode *generator) { generator->set_layer_answers(nullptr, false); });
             LayerResult result = this->process_layer(print, { std::move(layer) }, tool_ordering.tools_for_layer(layer.print_z()), &layer == &layers_to_print.back(), nullptr, tool_ordering.get_most_used_extruder(), single_object_idx, prime_extruder);
+            used_answers.push(std::move(precomputed.answers));
             groups.add_layer(result.gcode);
             return result;
         });
@@ -6483,9 +6479,11 @@ std::string GCode::generate_skirt(const Print &print,
     // not at the print_z of the interlaced support material layers.
     // Map from extruder ID to <begin, end> index of skirt loops to be extruded with that extruder.
     std::map<unsigned int, std::pair<size_t, size_t>> skirt_loops_per_extruder;
-    skirt_loops_per_extruder = first_layer ?
-        Skirt::make_skirt_loops_per_extruder_1st_layer(print, skirt, layer_tools, skirt_done) :
-        Skirt::make_skirt_loops_per_extruder_other_layers(print, skirt, layer_tools, skirt_done);
+    if (first_layer)
+        skirt_loops_per_extruder = Skirt::make_skirt_loops_per_extruder_1st_layer(print, skirt, layer_tools, skirt_done);
+    // A generator that looks ahead does not know the skirt of the layers before, so it leaves the skirt out.
+    else if (!m_looks_ahead || !skirt_done.empty())
+        skirt_loops_per_extruder = Skirt::make_skirt_loops_per_extruder_other_layers(print, skirt, layer_tools, skirt_done);
 
     if (auto loops_it = skirt_loops_per_extruder.find(extruder_id); loops_it != skirt_loops_per_extruder.end()) {
         const std::pair<size_t, size_t> loops = loops_it->second;

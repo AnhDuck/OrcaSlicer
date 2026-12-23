@@ -576,10 +576,13 @@ public:
     float expected = not_computed;
     if (results[s_idx].load(std::memory_order_relaxed) == not_computed &&
         results[s_idx].compare_exchange_strong(expected, begun, std::memory_order_relaxed)) {
-      float result = not_computed;
-      // Without a result, for lack of memory, the threads that wait for it try themselves.
-      const ScopeGuard publish([&]() { results[s_idx].store(result, std::memory_order_relaxed); });
-      result = compute(s_idx);
+      try {
+        results[s_idx].store(compute(s_idx), std::memory_order_relaxed);
+      } catch (...) {
+        // Out of memory. The threads that wait for the result try themselves.
+        results[s_idx].store(not_computed, std::memory_order_relaxed);
+        throw;
+      }
     }
   }
 

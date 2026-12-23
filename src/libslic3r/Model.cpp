@@ -1537,9 +1537,10 @@ ModelVolume *ModelObject::add_volume(TriangleMesh &&mesh, ModelVolumeType type /
 
 ModelVolume *ModelObject::add_volume(TriangleMesh &&mesh, TriangleMesh &&convex_hull)
 {
-    ModelVolume* v = new ModelVolume(this, std::move(mesh), std::move(convex_hull));
+    ModelVolume* v = new ModelVolume(this, std::move(mesh), TriangleMesh());
     this->volumes.push_back(v);
     v->center_geometry_after_creation();
+    v->m_convex_hull = std::make_shared<const TriangleMesh>(std::move(convex_hull));
     this->invalidate_bounding_box();
     // BBS: backup
     Slic3r::save_object_mesh(*this);

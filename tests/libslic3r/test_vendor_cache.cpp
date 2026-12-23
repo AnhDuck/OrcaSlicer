@@ -1276,6 +1276,15 @@ TEST_CASE("a vendor installed as its cache alone still loads after a library upd
     const auto* cost = fi[0]->config.option<ConfigOptionFloats>("filament_cost");
     REQUIRE(cost != nullptr);
     CHECK_THAT(cost->values.front(), WithinAbs(30., 1e-9));
+
+    // Neither does a single preset take its values from the old library's cache, which is still there.
+    REQUIRE(fs::exists(user / (lib + ".opc")));
+    fs::copy_file(user / "Acme.opc", rsrc / "Acme.opc"); // Vendors are looked up among those the build ships.
+    PresetBundle       bundle;
+    DynamicPrintConfig resolved;
+    std::string        error;
+    REQUIRE(bundle.resolve_system_preset(resolved, Preset::TYPE_FILAMENT, fi[0]->name, ForwardCompatibilitySubstitutionRule::EnableSilent, error));
+    CHECK_THAT(resolved.option<ConfigOptionFloats>("filament_cost")->values.front(), WithinAbs(30., 1e-9));
 }
 
 TEST_CASE("a cache install stopped by a canceled task group throws instead of rejecting the cache", "[VendorCache]")

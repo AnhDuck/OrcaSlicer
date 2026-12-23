@@ -823,6 +823,42 @@ TEST_CASE("Components that share an off-center mesh keep their placement", "[3mf
     }
 }
 
+TEST_CASE("A loaded part has the convex hull of its centered mesh", "[3mf]")
+{
+    // Three corners of this prism are in line. The rounding when the mesh is centered moves the middle one outwards.
+    const std::vector<Vec2f>  outline { { 0.f, 0.f }, { 1.0000014f, 1.f }, { 2.0000028f, 2.f }, { 100.f, 2.f }, { 100.f, 0.f } };
+    const int                 n = int(outline.size());
+    std::vector<Vec3f>        vertices;
+    std::vector<Vec3i32>      faces;
+    for (const float z : { 0.f, 10.f })
+        for (const Vec2f& point : outline)
+            vertices.emplace_back(point.x(), point.y(), z);
+    for (int i = 0; i + 1 < n - 1; ++i) {
+        faces.emplace_back(n - 1, i, i + 1);
+        faces.emplace_back(2 * n - 1, n + i + 1, n + i);
+    }
+    for (int i = 0; i < n; ++i) {
+        const int next = (i + 1) % n;
+        faces.emplace_back(i, n + i, next);
+        faces.emplace_back(next, n + i, n + next);
+    }
+
+    ScopedTemporaryFile temp(".3mf");
+    Model               source;
+    ModelObject*        object = source.add_object();
+    object->name               = "prism";
+    object->add_volume(TriangleMesh(vertices, faces), ModelVolumeType::MODEL_PART, false);
+    object->add_instance();
+    store_project(source, temp.string(), SaveStrategy::Zip64 | SaveStrategy::Silence);
+
+    ScopedTemporaryDir backup_dir("orca_hull");
+    Model              model;
+    REQUIRE(load_project(temp.string(), model, backup_dir));
+    const ModelVolume& volume = *model.objects.front()->volumes.front();
+    REQUIRE_THAT(volume.mesh().its.vertices.front().x(), Catch::Matchers::WithinAbs(-50., 1e-4));
+    CHECK(volume.get_convex_hull().its.vertices == volume.mesh().convex_hull_3d().its.vertices);
+}
+
 TEST_CASE("A project in the 2.4.x layout keeps auto drop off from its build item", "[3mf][Regression]")
 {
     // 2.4.x wrote auto_drop on the build item and left it off the object, so the object is re-laid out here.

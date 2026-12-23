@@ -1347,7 +1347,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         std::vector<ObjectImporter*> m_object_importers;
 
         std::map<int, ModelVolume*> m_shared_meshes;
-        // Hulls of the geometries in m_current_objects, before they are centered.
+        // Hulls of the geometries in m_current_objects, once centered.
         std::map<Id, std::shared_ptr<const TriangleMesh>> m_convex_hulls;
 
         //BBS: plater related structures
@@ -5513,8 +5513,15 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         tbb::parallel_for(tbb::blocked_range<size_t>(0, hulls.size(), 1), [&hulls](const tbb::blocked_range<size_t> &range) {
             for (size_t i = range.begin(); i < range.end(); ++i)
                 // Qhull cannot take a NaN vertex, _generate_volumes_new() reports it.
-                if (const std::vector<Vec3f> &vertices = *hulls[i].first; std::all_of(vertices.begin(), vertices.end(), [](const Vec3f &v) { return v.allFinite(); }))
-                    hulls[i].second = std::make_shared<const TriangleMesh>(its_convex_hull(vertices));
+                if (const std::vector<Vec3f> &vertices = *hulls[i].first; std::all_of(vertices.begin(), vertices.end(), [](const Vec3f &v) { return v.allFinite(); })) {
+                    // Centered as in ModelVolume::center_geometry_after_creation(), whose rounding can change which vertices are on the hull.
+                    indexed_triangle_set centered({}, vertices); // its hull needs no triangles
+                    const Vec3d          shift = bounding_box(centered).center();
+                    if (!shift.isApprox(Vec3d::Zero()))
+                        for (Vec3f &vertex : centered.vertices)
+                            vertex += Vec3f(-float(shift.x()), -float(shift.y()), -float(shift.z()));
+                    hulls[i].second = std::make_shared<const TriangleMesh>(its_convex_hull(centered));
+                }
         });
 
         for (const auto &[id, i] : parts)

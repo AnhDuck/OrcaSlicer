@@ -985,9 +985,12 @@ bool PresetBundle::resolve_from_vendor_cache(DynamicPrintConfig &config, const b
     if (validation_mode)
         return false;
     auto cache_path = [&root_dir](const std::string &id) { return (root_dir / (id + ".opc")).string(); };
-    auto read_cache = [&cache_path](const std::string &id) {
+    auto read_cache = [&cache_path, &root_dir](const std::string &id) {
+        // Judged as in read_vendor(): the profile beside the cache may be newer.
+        const boost::filesystem::path profile = root_dir / (id + ".json");
+        const Semver                  version = boost::filesystem::exists(profile) ? get_version_from_json(profile.string()) : Semver::inf();
         auto data = std::make_unique<VendorCacheData>();
-        return VendorCacheFile::load(cache_path(id), id, Semver::inf(), *data) && data->parse_errors == 0 ? std::move(data) : nullptr;
+        return VendorCacheFile::load(cache_path(id), id, version, *data) && data->parse_errors == 0 ? std::move(data) : nullptr;
     };
     auto entries_of = [type](VendorCacheData &data) -> std::vector<CachedPreset> & {
         return type == Preset::TYPE_PRINTER ? data.machine_entries : type == Preset::TYPE_PRINT ? data.process_entries : data.filament_entries;
