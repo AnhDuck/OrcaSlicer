@@ -340,7 +340,9 @@ def view(name, file):
 
 def stop(name, answer="No"):
     known = state(name)
+    ending = "had already ended"
     if created(known["pid"]) == known["created"]:
+        ending = "closed"
         window = main_window(known["pid"])
         if window:
             user32.PostMessageW(wt.HWND(window[0]), 0x10, 0, 0)
@@ -357,7 +359,7 @@ def stop(name, answer="No"):
             kernel32.TerminateProcess(wt.HANDLE(handle), 1)
             kernel32.CloseHandle(wt.HANDLE(handle))
             time.sleep(1)
-            print("ended by force")
+            ending = "ended by force"
     if answer == "Yes":
         for project in (ROOT / name).glob("*.3mf"):
             shutil.copy2(project, ROOT / "evidence" / name / "saved.3mf")
@@ -366,7 +368,8 @@ def stop(name, answer="No"):
         if not (ROOT / name).exists():
             break
         time.sleep(0.2)
-    print(f"{name}: stopped; evidence: {ROOT / 'evidence' / name}")
+    print(f"{name}: {ending}; evidence: {ROOT / 'evidence' / name}")
+    return ending
 
 
 if __name__ == "__main__":

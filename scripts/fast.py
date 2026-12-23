@@ -131,6 +131,12 @@ def official_program():
     return Path(RELEASE.read_text().strip())
 
 
+def official_build():
+    """Names the build of the official release, so that no result of an earlier one counts for it."""
+    parts = [official_program().parent / name for name in ("OrcaSlicer.dll", "orca-slicer.exe")]
+    return " ".join(f"{part.stat().st_size}-{part.stat().st_mtime_ns}" for part in parts)
+
+
 def install(label, folder=BUILD):
     target = WORK / "builds" / label
     if not target.exists():
@@ -158,12 +164,15 @@ def official(todo):
     """Per case: wall seconds, CPU seconds, memory and G-code hash of the official release, measured once under the present limit."""
     file = OUT / f"official{TREE}{'' if fast_limits.mode() == 'night' else '-day'}.txt"
     rows = {line.split()[0]: line for line in file.read_text().splitlines()} if file.exists() else {}
+    build = f"build {official_build()}"
+    if rows.get("build") != build:
+        rows = {"build": build}
     for name, case in todo.items():
         if name not in rows:
             best = min((measure("official", name, case) for _ in range(2)), key=lambda r: r["wall"])
             rows[name] = f"{name} {best['wall']:.2f} {best['cpu']:.1f} {best['ws']:.0f}MB {best['hash']}"
             file.write_text("\n".join(rows.values()))
-    return {r[0]: (float(r[1]), float(r[2]), r[3], r[4].strip("[]'")) for r in map(str.split, rows.values())}
+    return {r[0]: (float(r[1]), float(r[2]), r[3], r[4].strip("[]'")) for r in map(str.split, rows.values()) if r[0] != "build"}
 
 
 def check(label, rounds):
@@ -203,6 +212,9 @@ def sweep(label, names):
     release = official_program()
     known_file = OUT / f"sweep-official{TREE}.json"
     known = json.loads(known_file.read_text()) if known_file.exists() else {}
+    build = official_build()
+    if known.get("build") != build:
+        known = {"build": build}
 
     def outcome(program, name, path, kind):
         result = run(program, path, 1, OUT / "sweep" / kind / name)
@@ -218,7 +230,12 @@ def sweep(label, names):
             known[key] = outcome(release, name, path, "official")
         got = outcome(WORK / "builds" / label / "orca-slicer.exe", name, path, label)
         # Fuzzy skin draws new random numbers each time. Only the release itself can tell that a project is of that kind.
-        repeats = known[key] == got or all(outcome(release, name, path, "official") == known[key] for _ in range(3))
+        repeats = known[key] == got
+        if not repeats:
+            fresh = [outcome(release, name, path, "official") for _ in range(3)]
+            repeats = fresh[0] == fresh[1] == fresh[2]
+            if repeats:
+                known[key] = fresh[0]
         return name, changes, known[key], got, repeats
 
     todo = [p for p in fast_sweep.projects(BENCH / "corpus" / "ota-plain.3mf", OUT / "sweep" / "projects") if not names or p[0] in names]

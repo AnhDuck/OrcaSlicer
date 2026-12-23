@@ -5,6 +5,7 @@
 
 Opens the project, slices, exports the G-code, types NEW into the field that shows OLD, slices and exports again, and
 closes. The files and pictures are in the evidence folder of "first" and "second". The programs run one after the other.
+Any difference, also of a single pixel, makes it fail.
 """
 import argparse
 import hashlib
@@ -42,6 +43,19 @@ def session(name, program, project, change):
                 time.sleep(0.05)
             return False
 
+        def settled_view(file):
+            """The view once the message that slicing is complete has faded, which starts some seconds after the slicing."""
+            time.sleep(5)
+            last = None
+            for _ in range(20):
+                app.view(name, file)
+                now = picture(evidence / file)
+                if now == last:
+                    return
+                last = now
+                time.sleep(0.5)
+            sys.exit(f"{name}: the view keeps changing")
+
         def slice_and_export(step):
             app.wait(name, "Slice plate", "on", "30", main)
             began = time.monotonic()
@@ -50,9 +64,8 @@ def session(name, program, project, change):
             app.wait(name, "Preview", "on", "30", main)
             app.wait(name, step["button"], "on", "300", main)
             seconds[step["file"]] = round(time.monotonic() - began, 2)
-            time.sleep(1.5)
+            settled_view(f"{step['file']}-view.png")
             app.shot(name, f"{step['file']}.png")
-            app.view(name, f"{step['file']}-view.png")
             if step["button"] != "Export G-code file":
                 app.click(name, "<" + step["button"], main)
                 app.click(name, "Export G-code file", "panel")
@@ -68,7 +81,12 @@ def session(name, program, project, change):
             app.enter(name, *change)
             slice_and_export({"file": "2-changed", "button": "Export G-code file"})
     finally:
-        app.stop(name, "Yes")
+        ending = app.stop(name, "Yes")
+    # Otherwise the project it was given would pass for the saved one.
+    if ending != "closed":
+        sys.exit(f"{name}: {ending}, so it saved nothing")
+    if change and settings(evidence / "saved.3mf") == settings(Path(project)):
+        sys.exit(f"{name}: the changed setting is not in the saved project")
     return evidence, seconds
 
 
@@ -83,6 +101,10 @@ def contents(project):
     with zipfile.ZipFile(project) as archive:
         return {name: re.sub(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d{4}-\d\d-\d\d", b"", archive.read(name))
                 for name in archive.namelist()}
+
+
+def settings(project):
+    return contents(project).get("Metadata/project_settings.config")
 
 
 def picture(file):
@@ -103,13 +125,20 @@ def picture_difference(first, second):
         sys.exit(f"{first}: nothing drawn in it")
     if size != other_size:
         return f"sizes {size} and {other_size}"
-    row = size[0] * 3 + 1
-    spots = [(x // 3, y) for y in range(size[1]) if a[y * row:(y + 1) * row] != b[y * row:(y + 1) * row]
-             for x in range(0, size[0] * 3, 3) if a[y * row + 1 + x:y * row + 4 + x] != b[y * row + 1 + x:y * row + 4 + x]]
-    if not spots:
-        return "every pixel the same"
-    xs, ys = [s[0] for s in spots], [s[1] for s in spots]
-    return f"{len(spots)} pixels differ, all between ({min(xs)}, {min(ys)}) and ({max(xs)}, {max(ys)}): look at them"
+    if a == b:
+        return None
+    # The rows of a file are filtered, each in a way of its own, so only the decoded pictures say where they differ.
+    from PIL import Image, ImageChops
+    pictures = [Image.open(file).convert("RGBA") for file in (first, second)]
+    channels = ImageChops.difference(*pictures).split()
+    spots = channels[0]
+    for channel in channels[1:]:
+        spots = ImageChops.lighter(spots, channel)
+    if not spots.getbbox():
+        return None
+    left, top, right, bottom = spots.getbbox()
+    count = size[0] * size[1] - spots.histogram()[0]
+    return f"{count} pixels differ, all between ({left}, {top}) and ({right - 1}, {bottom - 1}): look at them"
 
 
 def main():
@@ -128,7 +157,9 @@ def main():
     if len(results) == 2:
         first, second = (folder for folder, _ in results)
         for file in sorted(first.glob("*.png")):
-            print(f"{file.name}: {picture_difference(file, second / file.name)}")
+            difference = picture_difference(file, second / file.name)
+            different += difference is not None
+            print(f"{file.name}: {difference or 'every pixel the same'}")
         saved = [contents(folder / "saved.3mf") for folder in (first, second)]
         unequal = [n for n in sorted({*saved[0], *saved[1]}) if saved[0].get(n) != saved[1].get(n)]
         print(f"saved.3mf: {len(saved[0])} files in it, different: {unequal or 'none'}")
