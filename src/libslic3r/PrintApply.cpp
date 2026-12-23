@@ -1571,6 +1571,14 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // for any multi-extruder printer and permanently invalidate fresh slice results.
     print_diff.erase(std::remove(print_diff.begin(), print_diff.end(), "filament_map_2"), print_diff.end());
     t_config_option_keys full_config_diff = full_print_config_diffs(m_full_print_config, new_full_config, this->m_plate_index);
+    // G-code made ahead lists the prime towers of the other plates as well, which the comparison leaves out.
+    if (m_plate_ahead)
+        for (const char *key : {"wipe_tower_x", "wipe_tower_y"}) {
+            const ConfigOption *opt_old = m_full_print_config.option(key);
+            const ConfigOption *opt_new = new_full_config.option(key);
+            if (opt_old != nullptr && opt_new != nullptr && *opt_old != *opt_new)
+                full_config_diff.emplace_back(key);
+        }
     // Collect changes to object and region configs.
     t_config_option_keys object_diff      = m_default_object_config.diff(new_full_config);
     t_config_option_keys region_diff      = m_default_region_config.diff(new_full_config);

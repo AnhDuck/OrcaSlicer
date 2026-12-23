@@ -729,6 +729,8 @@ bool BackgroundSlicingProcess::take_ahead_gcode()
     BOOST_LOG_TRIVIAL(info) << "slicing ahead: G-code taken over";
     *m_gcode_result          = std::move(gcode->result);
     m_gcode_result->filename = m_temp_output_path;
+    // Print::export_gcode() writes it into the result by itself, and the assignment leaves it out.
+    m_gcode_result->conflict_result = gcode->result.conflict_result;
     LifecycleEventContext ctx;
     ctx.id                 = std::to_string(m_fff_print->model().id().id);
     ctx.name               = m_fff_print->get_model_name();

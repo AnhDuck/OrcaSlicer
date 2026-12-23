@@ -1,6 +1,7 @@
 #ifdef _WIN32
 // Keep this first. A header below reaches boost/regex, whose w32_regex_traits
 // needs the Win32 types declared already.
+#include <initializer_list>
 #include <Windows.h>
 #endif
 
@@ -3658,6 +3659,20 @@ void Print::swap_config(SlicedConfig &other)
 
 void Print::hide_plate_ahead()
 {
+    // Steps that change the walls and the infill in place, or add to them, would do so twice if they were continued after a stop.
+    {
+        std::scoped_lock<std::mutex> lock(this->state_mutex());
+        for (PrintObject *object : m_objects) {
+            const auto stopped = [object](std::initializer_list<PrintObjectStep> steps) {
+                return std::any_of(steps.begin(), steps.end(), [object](PrintObjectStep step) { return object->is_step_started_unguarded(step); });
+            };
+            if (stopped({posPrepareInfill, posIroning, posContouring, posSimplifyPath, posSimplifyInfill}))
+                object->invalidate_step(posPerimeters);
+            if (stopped({posSimplifySupportPath}))
+                object->invalidate_step(posSupportMaterial);
+            object->update_slicing_parameters();
+        }
+    }
     if (!m_plate_ahead || m_plate_ahead->hidden)
         return;
     m_plate_ahead->hidden = true;
