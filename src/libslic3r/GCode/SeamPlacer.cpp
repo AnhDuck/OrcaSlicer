@@ -2406,15 +2406,16 @@ Vec3f place_on_loop(const std::vector<SeamCandidate> &points, size_t index, cons
 // Gather SeamCandidates of each layer into vector and build KDtree over them
 // Store results in the SeamPlacer variables m_seam_per_object
 void SeamPlacer::gather_seam_candidates(const PrintObject *po, const SeamPlacerImpl::GlobalModelInfo &global_model_info,
-                                        PreciseSeam::PreciseSeamWarnings* warnings) {
+                                        PreciseSeam::PreciseSeamWarnings* warnings, const std::function<void()> &throw_if_canceled) {
   using namespace SeamPlacerImpl;
   PrintObjectSeamData &seam_data = m_seam_per_object.at(po);
   seam_data.layers.resize(po->layer_count());
 
   tbb::parallel_for(tbb::blocked_range<size_t>(0, po->layers().size()),
-                    [po, &global_model_info, &seam_data, warnings]
+                    [po, &global_model_info, &seam_data, warnings, &throw_if_canceled]
                     (tbb::blocked_range<size_t> r) {
                       for (size_t layer_idx = r.begin(); layer_idx < r.end(); ++layer_idx) {
+                        throw_if_canceled();
                         PrintObjectSeamData::LayerSeams &layer_seams = seam_data.layers[layer_idx];
                         const Layer *layer = po->get_layer(layer_idx);
                         auto unscaled_z = layer->slice_z;
@@ -2445,13 +2446,15 @@ void SeamPlacer::gather_seam_candidates(const PrintObject *po, const SeamPlacerI
 }
 
 void SeamPlacer::calculate_candidates_visibility(const PrintObject *po,
-                                                 const SeamPlacerImpl::GlobalModelInfo &global_model_info) {
+                                                 const SeamPlacerImpl::GlobalModelInfo &global_model_info,
+                                                 const std::function<void()> &throw_if_canceled) {
 
   std::vector<PrintObjectSeamData::LayerSeams> &layers = m_seam_per_object.at(po).layers;
   tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()),
-                    [&layers, &global_model_info](tbb::blocked_range<size_t> r) {
+                    [&layers, &global_model_info, &throw_if_canceled](tbb::blocked_range<size_t> r) {
                       std::vector<std::vector<size_t>> samples;
                       for (size_t layer_idx = r.begin(); layer_idx < r.end(); ++layer_idx) {
+                        throw_if_canceled();
                         auto &points = layers[layer_idx].points;
                         // First all the samples of the layer, so that those begun by other threads are done when they are read.
                         samples.clear();
@@ -2464,19 +2467,20 @@ void SeamPlacer::calculate_candidates_visibility(const PrintObject *po,
                     });
 }
 
-void SeamPlacer::calculate_overhangs_and_layer_embedding(const PrintObject *po) {
+void SeamPlacer::calculate_overhangs_and_layer_embedding(const PrintObject *po, const std::function<void()> &throw_if_canceled) {
   using namespace SeamPlacerImpl;
   using PerimeterDistancer = AABBTreeLines::LinesDistancer<Linef>;
 
   std::vector<PrintObjectSeamData::LayerSeams> &layers = m_seam_per_object.at(po).layers;
   tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()),
-                    [po, &layers](tbb::blocked_range<size_t> r) {
+                    [po, &layers, &throw_if_canceled](tbb::blocked_range<size_t> r) {
                       std::unique_ptr<PerimeterDistancer> prev_layer_distancer;
                       if (r.begin() > 0) { // previous layer exists
                         prev_layer_distancer = std::make_unique<PerimeterDistancer>(to_unscaled_linesf(po->layers()[r.begin() - 1]->lslices));
                       }
 
                       for (size_t layer_idx = r.begin(); layer_idx < r.end(); ++layer_idx) {
+                        throw_if_canceled();
                         size_t regions_with_perimeter = 0;
                         for (const LayerRegion *region : po->layers()[layer_idx]->regions()) {
                           if (region->perimeters.entities.size() > 0) {
@@ -2978,14 +2982,14 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
 
       BOOST_LOG_TRIVIAL(debug)
           << "SeamPlacer: gather_seam_candidates: start";
-      gather_seam_candidates(po, global_model_info, &precise_seam_warnings);
+      gather_seam_candidates(po, global_model_info, &precise_seam_warnings, throw_if_canceled_func);
       BOOST_LOG_TRIVIAL(debug)
           << "SeamPlacer: gather_seam_candidates: end";
       throw_if_canceled_func();
       if (configured_seam_preference == spAligned || configured_seam_preference == spNearest || configured_seam_preference == spAlignedBack) {
         BOOST_LOG_TRIVIAL(debug)
             << "SeamPlacer: calculate_candidates_visibility : start";
-        calculate_candidates_visibility(po, global_model_info);
+        calculate_candidates_visibility(po, global_model_info, throw_if_canceled_func);
         BOOST_LOG_TRIVIAL(debug)
             << "SeamPlacer: calculate_candidates_visibility : end";
       }
@@ -2993,7 +2997,7 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
     throw_if_canceled_func();
     BOOST_LOG_TRIVIAL(debug)
         << "SeamPlacer: calculate_overhangs and layer embdedding : start";
-    calculate_overhangs_and_layer_embedding(po);
+    calculate_overhangs_and_layer_embedding(po, throw_if_canceled_func);
     BOOST_LOG_TRIVIAL(debug)
         << "SeamPlacer: calculate_overhangs and layer embdedding: end";
     throw_if_canceled_func();

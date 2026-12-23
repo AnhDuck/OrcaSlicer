@@ -2431,6 +2431,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
         std::set<ExPolygon*> removed_overhang;
 
         for (size_t layer_id = layer_id_start; layer_id < num_layers; layer_id++) {
+            if (object.print()->canceled())
+                return SupportGeneratorLayersPtr();
             const Layer* layer = object.get_layer(layer_id);
             for (auto& overhang : overhangs_per_layers[layer_id]) {
                 OverhangCluster* cluster = add_overhang(clusters, &overhang, layer_id, fw_scaled);
@@ -2440,6 +2442,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
         }
 
         for (OverhangCluster& cluster : clusters) {
+            if (object.print()->canceled())
+                return SupportGeneratorLayersPtr();
             // 3. check whether the small overhang is sharp tail
             cluster.is_sharp_tail = false;
             for (size_t layer_id = cluster.min_layer; layer_id <= cluster.max_layer; layer_id++) {
@@ -2494,10 +2498,9 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
         }
     }
 
-    if (object.print()->canceled())
-        return SupportGeneratorLayersPtr();
-
     for (size_t layer_id = layer_id_start; layer_id < num_layers; layer_id++) {
+        if (object.print()->canceled())
+            return SupportGeneratorLayersPtr();
         const Layer& layer = *object.layers()[layer_id];
         Polygons            overhang_polygons = to_polygons(overhangs_per_layers[layer_id]);
         Polygons            lower_layer_polygons = (layer_id == 0) ? Polygons() : to_polygons(object.layers()[layer_id - 1]->lslices);
@@ -2882,6 +2885,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_and_
     // Last top contact layer visited when collecting the projection of contact areas.
     int       contact_idx = int(top_contacts.size()) - 1;
     for (int layer_id = int(object.total_layer_count()) - 2; layer_id >= 0; -- layer_id) {
+        if (object.print()->canceled())
+            return bottom_contacts;
         BOOST_LOG_TRIVIAL(trace) << "Support generator - bottom_contact_layers - layer " << layer_id;
         const Layer &layer = *object.get_layer(layer_id);
         // Collect projections of all contact areas above or at the same level as this top surface.
@@ -3264,6 +3269,8 @@ void PrintObjectSupportMaterial::generate_base_layers(
             // Counting down due to the way idx_lower_or_equal caches indices to avoid repeated binary search over the complete sequence.
             for (int idx_intermediate = int(range.end()) - 1; idx_intermediate >= int(range.begin()); -- idx_intermediate)
             {
+                if (object.print()->canceled())
+                    break;
                 BOOST_LOG_TRIVIAL(trace) << "Support generator - generate_base_layers - creating layer " << 
                     idx_intermediate << " of " << intermediate_layers.size();
                 SupportGeneratorLayer &layer_intermediate = *intermediate_layers[idx_intermediate];
@@ -3457,6 +3464,8 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
                 return false;
             };
             for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+                if (object.print()->canceled())
+                    break;
                 SupportGeneratorLayer &support_layer = *nonempty_layers[idx_layer];
                 // BOOST_LOG_TRIVIAL(trace) << "Support generator - trim_support_layers_by_object - trimmming non-empty layer " << idx_layer << " of " << nonempty_layers.size();
                 assert(! support_layer.polygons.empty() && support_layer.print_z >= m_slicing_params.raft_contact_top_z + EPSILON);

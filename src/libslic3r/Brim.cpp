@@ -607,7 +607,7 @@ static ExPolygons make_brim_ears(const PrintObject* object)
 }
 
 //BBS: create all brims
-static ExPolygons outer_inner_brim_area(const Print& print,
+static ExPolygons outer_inner_brim_area(const Print& print, PrintTryCancel& try_cancel,
     const float no_brim_offset, std::map<ObjectInstanceID, ExPolygons>& brimAreaMap,
     std::vector<std::pair<ObjectID, unsigned int>>& objPrintVec,
     std::vector<unsigned int>& printExtruders)
@@ -642,6 +642,7 @@ static ExPolygons outer_inner_brim_area(const Print& print,
     for (unsigned int extruderNo : printExtruders) {
         ++extruderNo;
         for (const auto& objectWithExtruder : objPrintVec) {
+            try_cancel();
             const PrintObject* object = print.get_object(objectWithExtruder.first);
             const BrimType     brim_type = object->config().brim_type.value;
             float              brim_offset = scale_(object->config().brim_object_gap.value);
@@ -837,6 +838,7 @@ static ExPolygons outer_inner_brim_area(const Print& print,
     }
 
     for (const PrintObject* object : print.objects()) {
+        try_cancel();
         ExPolygons extruder_no_brim_area = no_brim_area;
         auto iter = std::find_if(objPrintVec.begin(), objPrintVec.end(), [object](const std::pair<ObjectID, unsigned int>& item) {
             return item.first == object->id();
@@ -890,6 +892,7 @@ static ExPolygons outer_inner_brim_area(const Print& print,
             map_it->second.clear();
 
             for (int ia = 0; ia != tempArea.size(); ++ia) {
+                try_cancel();
                 // find this object's other brim area
                 ExPolygons otherExPoly;
                 for (int iao = 0; iao != tempArea.size(); ++iao)
@@ -1098,7 +1101,7 @@ void make_brim(const Print& print, PrintTryCancel try_cancel, Polygons& islands_
 
     std::map<ObjectInstanceID, ExPolygons> brimAreaMap;
     Flow                 flow = print.brim_flow();
-    ExPolygons           islands_area_ex = outer_inner_brim_area(print,
+    ExPolygons           islands_area_ex = outer_inner_brim_area(print, try_cancel,
         float(flow.scaled_spacing()), brimAreaMap, objPrintVec, printExtruders);
 
     if (!print.config().combine_brims) {
