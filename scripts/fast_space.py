@@ -35,14 +35,9 @@ def folders(parent):
     return [e for e in os.scandir(parent) if not is_link(e.stat(follow_symlinks=False)) and e.is_dir()] if parent.is_dir() else []
 
 
-def inside(work, name):
-    """This folder of work, or one that does not exist if a link on the way leads elsewhere: nothing there is ours to delete."""
-    path = work
-    for part in name.split("/"):
-        path /= part
-        if path.exists() and is_link(path.lstat()):
-            return work / "a link"
-    return path
+def linked(work, name):
+    """Whether a link on the way to this folder of work leads elsewhere, where nothing is ours to delete."""
+    return any(path.exists() and is_link(path.lstat()) for path in (work / name, *(work / name).parents) if path.is_relative_to(work) and path != work)
 
 
 def files(folder):
@@ -125,14 +120,14 @@ class Space:
 
         keep = self.work / "builds/keep.txt"
         named = {line.split("#")[0].strip() for line in keep.read_text().splitlines()} if keep.exists() else set()
-        builds = sorted((e for e in folders(inside(self.work, "builds"))), key=compiled, reverse=True)
+        builds = [] if linked(self.work, "builds") else sorted(folders(self.work / "builds"), key=compiled, reverse=True)
         whole = [e.name for e in builds if not e.name.startswith(OLD)]
         safe = KEPT_BUILDS | named | set(needed) | set(whole[:NEWEST_BUILDS])
         return [Path(e.path) for e in reversed(builds) if e.name not in safe]
 
     def can_go(self):
         """What can be made again, the cheapest kind first, the oldest of each kind first."""
-        gcode = [(info.st_mtime, path) for path, info in files(inside(self.work, "bench/out")) if path.endswith(".gcode")]
+        gcode = [] if linked(self.work, "bench/out") else [(info.st_mtime, path) for path, info in files(self.work / "bench/out") if path.endswith(".gcode")]
         yield from (Path(path) for _, path in sorted(gcode))
         side = [n for n in self.sizes if n.startswith((*SIDE_BUILDS, OLD)) and n not in self.touched]
         yield from (self.work / n for n in sorted(side, key=lambda n: self.sizes[n][1]))
