@@ -12,6 +12,7 @@ from pathlib import Path
 
 WORK = Path(os.environ.get("FAST_WORK", Path(__file__).resolve().parents[2]))
 CHOICE = WORK / "bench/out/limit.txt"
+MEMORY_GB = 10
 IDLE_PRIORITY, BELOW_NORMAL_PRIORITY = 0x40, 0x4000
 
 
@@ -26,8 +27,9 @@ def cores():
 
 
 def jobs():
-    """Compilers at once. Each can take about 1 GB."""
-    return max(1, len(cores()) * 3 // 4)
+    """Compilers at once. The largest files take over 2 GB each, and a compiler that finds no memory fails."""
+    wanted = max(1, len(cores()) * 3 // 4)
+    return min(wanted, MEMORY_GB * 2 // 5) if mode() == "day" else wanted
 
 
 def apply():
@@ -49,7 +51,7 @@ def apply():
     limits.flags = 0x10 | 0x20 | (0x200 if day else 0)  # Processors, priority, memory of all together.
     limits.affinity = sum(1 << core for core in cores())
     limits.priority = IDLE_PRIORITY if day else BELOW_NORMAL_PRIORITY
-    limits.job_memory = 10 << 30
+    limits.job_memory = MEMORY_GB << 30
     job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
     if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) \
             or not kernel.AssignProcessToJobObject(job, ctypes.c_void_p(kernel.GetCurrentProcess())):
