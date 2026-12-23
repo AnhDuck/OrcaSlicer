@@ -1,8 +1,11 @@
 """The one tool for building and measuring this fork. It starts no shells, and only one job runs at a time.
 
   fast.py build [TARGET...]            compile (default: OrcaSlicer), print the errors and the time taken
+  fast.py quick                        compile with precompiled headers and put the program into builds/quick: only for trying
+                                       and timing an idea, because its exceptions can crash (llvm/llvm-project#53486)
   fast.py install LABEL                put the compiled program into builds/LABEL
-  fast.py check LABEL [-n ROUNDS]      every case against the official release: speed, CPU, memory, same G-code
+  fast.py check LABEL [-n ROUNDS]      every case against the official release: speed, CPU, memory, same G-code.
+                                       By day without the cases marked "night" in cases.json, which resemble others
   fast.py sweep LABEL [NAME...]        several hundred small projects over the settings, against the official release: same G-code
   fast.py repeat LABEL NAME... [-n ROUNDS]    projects of the sweep that the release does not repeat: which results each build gives, how often
   fast.py compare A B [CASE...] [-n ROUNDS]   two builds in turn, so other load on the machine hits both
@@ -72,11 +75,11 @@ def refuse_shell_wrapper():
         sys.exit(f"fast.py: shell scripts in {BENCH}: {', '.join(scripts)}. Add the job to scripts/fast.py instead and delete them.")
 
 
-def build(targets):
+def build(targets, **settings):
     log = OUT / "build.txt"
     with open(log, "wb") as file:
         code = subprocess.run([sys.executable, str(BENCH / "build.py"), *targets], stdout=file, stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL, creationflags=HIDDEN, env={**os.environ, "JOBS": str(fast_limits.jobs())}).returncode
+                              stdin=subprocess.DEVNULL, creationflags=HIDDEN, env={**os.environ, "JOBS": str(fast_limits.jobs()), **settings}).returncode
     lines = log.read_text(errors="replace").splitlines()
     shown = 0
     for i, line in enumerate(lines):
@@ -87,12 +90,22 @@ def build(targets):
     return code
 
 
-def install(label):
+def quick():
+    folder = WORK / "build-quick"
+    settings = {"BDIR": folder.name, "QUICK": "1"}
+    code = 0 if (folder / "build.ninja").exists() else build(["configure"], **settings)
+    code = code or build(["OrcaSlicer"], **settings)
+    if code == 0:
+        install("quick", folder)
+    return code
+
+
+def install(label, folder=WORK / "build"):
     target = WORK / "builds" / label
     if not target.exists():
         shutil.copytree(WORK / "builds" / "r3", target)
     for name in ("OrcaSlicer.dll", "OrcaSlicer.pdb", "orca-slicer.exe"):
-        shutil.copy2(WORK / "build/src/Release" / name, target / name)
+        shutil.copy2(folder / "src/Release" / name, target / name)
 
 
 def cases(names=()):
@@ -110,31 +123,34 @@ def measure(label, name, case):
     return run(program, BENCH / "corpus" / case[0], case[1], OUT / f"tmp-{label}" / name)
 
 
-def official():
+def official(todo):
     """Per case: wall seconds, CPU seconds, memory and G-code hash of the official release, measured once under the present limit."""
     file = OUT / ("official.txt" if fast_limits.mode() == "night" else "official-day.txt")
-    if not file.exists():
-        lines = []
-        for name, case in cases().items():
-            runs = sorted((measure("official", name, case) for _ in range(2)), key=lambda r: r["wall"])
-            lines.append(f"{name} {runs[0]['wall']:.2f} {runs[0]['cpu']:.1f} {runs[0]['ws']:.0f}MB {runs[0]['hash']}")
-        file.write_text("\n".join(lines))
-    rows = (line.split() for line in file.read_text().splitlines())
-    return {r[0]: (float(r[1]), float(r[2]), r[3], r[4].strip("[]'")) for r in rows}
+    rows = {line.split()[0]: line for line in file.read_text().splitlines()} if file.exists() else {}
+    for name, case in todo.items():
+        if name not in rows:
+            best = min((measure("official", name, case) for _ in range(2)), key=lambda r: r["wall"])
+            rows[name] = f"{name} {best['wall']:.2f} {best['cpu']:.1f} {best['ws']:.0f}MB {best['hash']}"
+            file.write_text("\n".join(rows.values()))
+    return {r[0]: (float(r[1]), float(r[2]), r[3], r[4].strip("[]'")) for r in map(str.split, rows.values())}
 
 
 def check(label, rounds):
-    reference = official()
-    different = []
-    for name, case in cases().items():
+    todo = {name: case for name, case in cases().items() if fast_limits.mode() == "night" or "night" not in case}
+    reference = official(todo)
+    different, gains = [], []
+    for name, case in todo.items():
         runs = [measure(label, name, case) for _ in range(rounds)]
         wall, cpu, memory, digest = reference[name]
         now = statistics.median(r["wall"] for r in runs)
+        gains.append(wall / now)
         same = all(r["rc"] == 0 and r["hash"] == digest for r in runs)
         if not same:
             different.append(name)
         print(f"{name:13} {wall:6.2f} -> {now:5.2f} s  {wall / now:4.2f}x  cpu {cpu:5.1f} -> {statistics.median(r['cpu'] for r in runs):5.1f}"
               f"  mem {memory} -> {max(r['ws'] for r in runs):.0f}MB  {'same' if same else 'DIFFERENT'}", flush=True)
+    # The geometric mean, so that a small plate counts as much as a large one.
+    print(f"{len(todo)} cases, {statistics.geometric_mean(gains):.2f}x on average, {min(gains):.2f}x to {max(gains):.2f}x")
     if different:
         print("G-code differs from the official release:", ", ".join(different))
     return 1 if different else 0
@@ -240,6 +256,11 @@ def profile(name, runs):
     print(len(merged), "samples in", OUT / f"prof-{name}.json")
 
 
+def refuse_quick(label):
+    if label == "quick":
+        sys.exit("fast.py: the quick build is no proof of anything but speed. Use build and install.")
+
+
 def test(args):
     code = build(["all"])
     if code:
@@ -251,7 +272,7 @@ def test(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("job", choices=["build", "install", "check", "sweep", "repeat", "compare", "profile", "test", "limit"])
+    parser.add_argument("job", choices=["build", "quick", "install", "check", "sweep", "repeat", "compare", "profile", "test", "limit"])
     parser.add_argument("names", nargs="*")
     parser.add_argument("-n", type=int, default=3)
     args, rest = parser.parse_known_args()
@@ -259,7 +280,7 @@ def main():
         if any(x.startswith("-") for x in rest):
             parser.error(f"unknown: {' '.join(rest)}")
         args.names += rest  # argparse leaves names that follow an option here.
-        least = {"build": 0, "compare": 2, "repeat": 2}.get(args.job, 1)
+        least = {"build": 0, "quick": 0, "compare": 2, "repeat": 2}.get(args.job, 1)
         if len(args.names) < least:
             parser.error(f"{args.job} needs {least} name(s)")
     refuse_shell_wrapper()
@@ -272,8 +293,14 @@ def main():
         fast_limits.apply()
         if args.job == "build":
             return build(args.names or ["OrcaSlicer"])
+        if args.job == "quick":
+            return quick()
         if args.job == "install":
+            if args.names == ["quick"]:
+                parser.error("quick is the label of the quick build")
             return install(*args.names)
+        if args.job in ("check", "sweep"):
+            refuse_quick(args.names[0])
         if args.job == "check":
             return check(*args.names, args.n)
         if args.job == "sweep":

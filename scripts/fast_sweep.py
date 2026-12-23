@@ -29,6 +29,9 @@ PLATES = {
     "painted": [[("20mm_cube", "normal_part", 1, (0, 0, 0), "paint_color")], [("extruder_idler", "normal_part", 1, (0, 0, 0), "paint_color")]],
     "seam-paint": [[("extruder_idler", "normal_part", 1, (0, 0, 0), "paint_seam")]],
     "support-paint": [[("overhang", "normal_part", 1, (0, 0, 0), "paint_supports")]],
+    # Equal distances everywhere: the order of the walls depends on which of several closest points is taken.
+    "pillars": [[("20mm_cube", "normal_part", .2, (9 * x, 9 * y, 0), "") for x in range(4) for y in range(4)]],
+    "copies": [[("small_dorito", "normal_part", 1, (0, 0, 0), "")]] * 4 + [[("20mm_cube", "normal_part", .4, (0, 0, 0), "")]] * 8,
     "fuzzy-paint": [[("20mm_cube", "normal_part", 1, (0, 0, 0), "paint_fuzzy_skin")]],
 }
 
