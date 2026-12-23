@@ -2257,9 +2257,13 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         lock.close();
 
+        // The case of other letters than ASCII is up to the file system, so such names may be the same file too.
+        bool                  ascii_names = true;
         std::set<std::string> thumbnail_files;
-        for (const auto& thumbnail : thumbnails)
+        for (const auto& thumbnail : thumbnails) {
+            ascii_names &= std::all_of(thumbnail.first.begin(), thumbnail.first.end(), [](unsigned char c) { return c < 0x80; });
             thumbnail_files.insert(boost::algorithm::to_lower_copy(boost::filesystem::path(thumbnail.first).lexically_normal().generic_string()));
+        }
         std::atomic<bool> thumbnails_written{ true };
         auto write_thumbnail = [&thumbnails, &thumbnails_written, &backup_path = m_backup_path](size_t i) {
             const auto& [name, contents] = thumbnails[i];
@@ -2273,7 +2277,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             if (!file)
                 thumbnails_written = false;
         };
-        if (thumbnail_files.size() == thumbnails.size())
+        if (ascii_names && thumbnail_files.size() == thumbnails.size())
             tbb::parallel_for(size_t(0), thumbnails.size(), write_thumbnail);
         else // Of those that may name the same file, the last one stays.
             for (size_t i = 0; i < thumbnails.size(); ++i)
@@ -5688,15 +5692,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             else {
                 //create volume to use shared mesh
                 volume = object.add_volume_with_shared_mesh(*shared_volume);
+                volume->calculate_convex_hull();
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": line %1%, create volume using shared_mesh %2%")%__LINE__%shared_volume;
             }
             // stores the volume matrix taken from the metadata, if present
             if (has_transform)
                 volume->source.transform = Slic3r::Geometry::Transformation(volume_matrix_to_object);
-
-            // Only a mesh of a single triangle has no hull yet.
-            if (! volume->get_convex_hull_shared_ptr())
-                volume->calculate_convex_hull();
 
             //set transform from 3mf
             Slic3r::Geometry::Transformation comp_transformatino(sub_comp.transform);

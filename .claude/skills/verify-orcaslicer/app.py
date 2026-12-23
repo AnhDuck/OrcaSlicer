@@ -146,7 +146,8 @@ def launch(name, program, project=None):
         sys.exit(f"{name}: already started. Run: app.py stop {name}")
     data = folder / "data"
     data.mkdir(parents=True)
-    (ROOT / "evidence" / name).mkdir(parents=True, exist_ok=True)
+    evidence = ROOT / "evidence" / name
+    evidence.mkdir(parents=True, exist_ok=True)
     (data / "OrcaSlicer.conf").write_text(json.dumps(SETTINGS, indent=1))
     program = Path(program).resolve()
     if project:  # A copy, because the app writes next to the project it has open.
@@ -161,25 +162,32 @@ def launch(name, program, project=None):
                          folder, {**os.environ, "ORCA_MCP_TOKEN": token}, folder / "output.txt")
     (folder / "state.json").write_text(json.dumps({"pid": pid, "created": created(pid), "program": str(program),
                                                    "port": port, "token": token}))
-    settled = 0
-    while time.monotonic() - began < 40:
-        if created(pid) is None:
-            code = wt.DWORD()
-            kernel32.GetExitCodeProcess(wt.HANDLE(process), ctypes.byref(code))
-            sys.exit(f"{name}: ended with code {code.value:#x}, see {folder / 'output.txt'}")
-        window = main_window(pid)
-        dialogs = [w[2] for w in windows(pid) if window and w[0] != window[0] and w[2]]
-        # The window has its title once it is built. A question over it (for instance "Modified G-code") waits for the user.
-        if window and window[2] and (not dialogs or dialogs != ["Loading..."]) and answers(window[0]):
-            settled += 1
-        else:
-            settled = 0
-        if settled == 3:
-            print(json.dumps({"pid": pid, "window_id": window[0], "title": window[2], "dialogs": dialogs,
-                              "seconds": round(time.monotonic() - began, 2), "evidence": str(ROOT / "evidence" / name)}))
-            return
-        time.sleep(0.2)
-    sys.exit(f"{name}: no main window after 40 s; windows: {windows(pid)}")
+    settled, ready = 0, False
+    try:
+        while time.monotonic() - began < 90:
+            if created(pid) is None:
+                code = wt.DWORD()
+                kernel32.GetExitCodeProcess(wt.HANDLE(process), ctypes.byref(code))
+                sys.exit(f"{name}: ended with code {code.value:#x}, see {evidence / 'output.txt'}")
+            window = main_window(pid)
+            dialogs = [w[2] for w in windows(pid) if window and w[0] != window[0] and w[2]]
+            # The window has its title once it is built. A question over it (for instance "Modified G-code") waits for the user.
+            if window and window[2] and (not dialogs or dialogs != ["Loading..."]) and answers(window[0]):
+                settled += 1
+            else:
+                settled = 0
+            if settled == 3:
+                print(json.dumps({"pid": pid, "window_id": window[0], "title": window[2], "dialogs": dialogs,
+                                  "seconds": round(time.monotonic() - began, 2), "evidence": str(evidence)}))
+                ready = True
+                return
+            time.sleep(0.2)
+        sys.exit(f"{name}: no main window after 90 s; windows: {windows(pid)}")
+    finally:
+        kernel32.CloseHandle(wt.HANDLE(process))
+        if not ready:  # Nobody would see that it is still running.
+            shutil.copy2(folder / "output.txt", evidence)
+            stop(name)
 
 
 def doctor(name):
