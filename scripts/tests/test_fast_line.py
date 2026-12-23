@@ -41,7 +41,7 @@ class Line(unittest.TestCase):
         done = self.build()
         self.assertEqual((done.returncode, done.stdout.split()), (3, ["compiled", "OrcaSlicer"]), done.stderr)
         asked = json.loads((self.home / "ramq.py.asked").read_text())
-        self.assertEqual(asked[:5], ["run", "--kind", "orca-build", "--label", "OrcaSlicer build OrcaSlicer"])
+        self.assertEqual(asked[:7], ["run", "--project", "OrcaSlicer", "--guess", "8,10", "--label", "OrcaSlicer build OrcaSlicer"])
 
     def test_a_crash_code_passes_through(self):
         (self.work / "bench/build.py").write_text("import os\nos._exit(-1073741819)")

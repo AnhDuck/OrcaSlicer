@@ -45,6 +45,6 @@ def start(job, names, size):
     end_together()
     # By day a job may use less memory. The labels of builds change all the time, so only a build's targets count.
     key = " ".join([job, *(sorted(names) if job in BUILDS else []), size, fast_limits.mode()])
-    return subprocess.run([sys.executable, str(line), "run", "--kind", "orca-build" if job in BUILDS else "orca-test",
+    return subprocess.run([sys.executable, str(line), "run", "--project", "OrcaSlicer", "--guess", "8,10" if job in BUILDS else "4,6",
                            "--label", " ".join(["OrcaSlicer", job, *names[:3]]), "--key", key,
                            "--", sys.executable, *sys.argv], env={**os.environ, WAITED: size}).returncode
