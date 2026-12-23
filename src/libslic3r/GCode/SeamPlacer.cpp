@@ -1796,10 +1796,13 @@ private:
   std::vector<std::shared_ptr<Entry>> m_entries;
 };
 
-// Computes the occlusion of the largest objects on cores that the slicing leaves idle.
+// Computes the occlusion of the largest objects on cores that the slicing leaves idle. A slice ahead leaves them to other programs:
+// its own threads do this too, as they run at a lower priority.
 class OcclusionPreparation {
 public:
-  explicit OcclusionPreparation(const Print &print) : m_arena(std::min(4, tbb::info::default_concurrency()), 1, tbb::task_arena::priority::low) {
+  explicit OcclusionPreparation(const Print &print)
+    : m_arena(print.is_slicing_ahead() ? tbb::task_arena(tbb::task_arena::attach()) :
+                                         tbb::task_arena(std::min(4, tbb::info::default_concurrency()), 1, tbb::task_arena::priority::low)) {
     std::vector<OcclusionInput> inputs;
     for (const PrintObject *po : print.objects())
       if (po->get_shared_object() == nullptr && OcclusionInput::needed(po->config().seam_position.value)) {
@@ -1815,12 +1818,12 @@ public:
     }
     const std::vector<std::shared_ptr<OcclusionCache::Entry>> entries = OcclusionCache::instance().set(inputs);
     if (! inputs.empty())
-      m_arena.execute([this, &inputs, &entries] {
+      m_arena.execute([this, &print, &inputs, &entries] {
         for (size_t i = 0; i < inputs.size(); ++i)
-          m_tasks.run([this, input = std::move(inputs[i]), entry = entries[i]] {
+          m_tasks.run([this, &print, input = std::move(inputs[i]), entry = entries[i]] {
             try {
-              entry->prepare(input, [this] {
-                if (m_abandoned)
+              entry->prepare(input, [this, &print] {
+                if (m_abandoned || print.canceled())
                   throw CanceledException();
               });
             } catch (...) {
