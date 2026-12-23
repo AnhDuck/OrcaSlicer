@@ -2,6 +2,7 @@
 name: Fast slicing dependencies
 
 on:
+  workflow_dispatch:
   push:
     branches: ['fast-nightly']
     paths: ['.github/workflows/fast_deps.yml', 'deps/**']
