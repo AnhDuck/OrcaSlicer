@@ -59,6 +59,7 @@
 #include <Eigen/Geometry>
 #include <Shiny/ShinyMacros.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <boost/algorithm/string/predicate.hpp>
@@ -5231,6 +5232,44 @@ size_t GCode::get_nozzle_config_index(int filament_id) const
 }
 
 namespace {
+// Layers pass through the pipeline in groups, as handing a small layer from thread to thread takes longer than working on it.
+class LayerGroups
+{
+public:
+    // One thread works on the layers of a group, so a print of few layers is not grouped: it would leave threads idle.
+    explicit LayerGroups(size_t layer_count) : m_max_layers(std::clamp<size_t>(layer_count / 32, 1, 8)) {}
+
+    // How many layers the next group should have: small ones only, so that a group holds little memory.
+    size_t next_size() const
+    {
+        const size_t size = m_recent_layer_size;
+        return size == 0 ? 1 : std::clamp<size_t>(target_size / size, 1, m_max_layers);
+    }
+    void   add_layer(const std::string &gcode)
+    {
+        const size_t recent = m_recent_layer_size;
+        m_recent_layer_size = (recent == 0 ? gcode.size() : (recent * 7 + gcode.size()) / 8) + 1;
+    }
+
+private:
+    static constexpr size_t target_size = 65536;
+    const size_t            m_max_layers;
+    // Written by the generator only.
+    std::atomic<size_t>     m_recent_layer_size { 0 };
+};
+
+// A pipeline step that takes the layers of a group one after another.
+template<class In, class Out, class Mode, class Work> auto make_layer_filter(Mode mode, Work work)
+{
+    return tbb::make_filter<std::vector<In>, std::vector<Out>>(mode, [work](std::vector<In> group) {
+        std::vector<Out> out;
+        out.reserve(group.size());
+        for (In &layer : group)
+            out.push_back(work(std::move(layer)));
+        return out;
+    });
+}
+
 struct PrecomputedLayer
 {
     size_t                                                 index{size_t(-1)}; // size_t(-1) for the empty layer after the last
@@ -5519,21 +5558,26 @@ static std::vector<AvoidCrossingPerimeters::LayerOutlinesPtr> precompute_travel_
 
 // Hands out the index of each layer to process_layers(), then computes the layers' overhang and travel data in parallel.
 template<typename LayersAt, typename LookAhead>
-static auto precomputed_layers_source(size_t &next_index, size_t layer_count, bool nop_layer, bool overhang_fan,
+static auto precomputed_layers_source(const LayerGroups &groups, size_t &next_index, size_t layer_count, bool nop_layer, bool overhang_fan,
                                       bool metadata, bool allow_arcs, bool travel_outlines, LayersAt layers_at, LookAhead look_ahead)
 {
-    return tbb::make_filter<void, PrecomputedLayer>(slic3r_tbb_filtermode::serial_in_order,
-               [&next_index, layer_count, nop_layer](tbb::flow_control &fc) -> PrecomputedLayer {
-                   if (next_index < layer_count)
-                       return {next_index++};
-                   // The pressure equalizer returns one layer back, so it gets an empty layer after the last.
-                   if (next_index == layer_count + (nop_layer ? 1 : 0))
-                       fc.stop();
-                   else
-                       ++next_index;
-                   return {};
+    return tbb::make_filter<void, std::vector<PrecomputedLayer>>(slic3r_tbb_filtermode::serial_in_order,
+               [&groups, &next_index, layer_count, nop_layer](tbb::flow_control &fc) {
+                   std::vector<PrecomputedLayer> group;
+                   for (size_t size = groups.next_size(); group.size() < size && next_index < layer_count;)
+                       group.push_back({next_index++});
+                   if (group.empty()) {
+                       // The pressure equalizer returns one layer back, so it gets an empty layer after the last.
+                       if (next_index == layer_count + (nop_layer ? 1 : 0))
+                           fc.stop();
+                       else {
+                           ++next_index;
+                           group.emplace_back();
+                       }
+                   }
+                   return group;
                }) &
-           tbb::make_filter<PrecomputedLayer, PrecomputedLayer>(slic3r_tbb_filtermode::parallel,
+           make_layer_filter<PrecomputedLayer, PrecomputedLayer>(slic3r_tbb_filtermode::parallel,
                [layers_at, overhang_fan, metadata, allow_arcs, travel_outlines, look_ahead](PrecomputedLayer layer) -> PrecomputedLayer {
                    if (layer.index != size_t(-1)) {
                        layer.overhang_layers = precompute_overhang_layers(layers_at(layer.index), overhang_fan, metadata, allow_arcs);
@@ -5551,22 +5595,43 @@ static bool overhang_fan_enabled(const PrintConfig &config, bool cooling_markers
     return cooling_markers && any_enabled(config.enable_overhang_bridge_fan);
 }
 
+// Slows consecutive layers down side by side.
+static auto cooling_filter(CoolingBuffer &cooling_buffer)
+{
+    using Layer = std::shared_ptr<CoolingBuffer::SlowedLayer>;
+    return make_layer_filter<LayerResult, Layer>(slic3r_tbb_filtermode::serial_in_order,
+               [&cooling_buffer](LayerResult in) {
+                   return in.nop_layer_result ? nullptr : cooling_buffer.parse_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
+               }) &
+           make_layer_filter<Layer, Layer>(slic3r_tbb_filtermode::parallel,
+               [&cooling_buffer](Layer layer) {
+                   if (layer)
+                       cooling_buffer.slow_down(*layer);
+                   return layer;
+               }) &
+           make_layer_filter<Layer, std::string>(slic3r_tbb_filtermode::serial_in_order,
+               [&cooling_buffer](Layer layer) { return layer ? cooling_buffer.finish_layer(*layer) : std::string(); });
+}
+
 // Writes each layer to the file, runs the G-code analyser on it and weighs what it extrudes, side by side for consecutive
 // layers.
 template<class OutputStream> static auto output_filter(OutputStream &output_stream, size_t layer_count)
 {
-    return tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
+    return make_layer_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
                [&output_stream](std::string gcode) {
                    output_stream.write_to_file(gcode);
                    return gcode;
                }) &
-           tbb::make_filter<std::string, std::vector<GCodeProcessor::Deposit>>(slic3r_tbb_filtermode::serial_in_order,
+           make_layer_filter<std::string, std::vector<GCodeProcessor::Deposit>>(slic3r_tbb_filtermode::serial_in_order,
                [&processor = output_stream.processor(), layer_count, layers_done = std::make_shared<size_t>(0)](const std::string &gcode) {
                    processor.reserve_moves(double((*layers_done)++) / double(layer_count));
                    return processor.process_buffer_deferring_deposits(gcode);
                }) &
-           tbb::make_filter<std::vector<GCodeProcessor::Deposit>, void>(slic3r_tbb_filtermode::serial_in_order,
-               [&processor = output_stream.processor()](const std::vector<GCodeProcessor::Deposit> &deposits) { processor.add_deposits(deposits); });
+           tbb::make_filter<std::vector<std::vector<GCodeProcessor::Deposit>>, void>(slic3r_tbb_filtermode::serial_in_order,
+               [&processor = output_stream.processor()](const std::vector<std::vector<GCodeProcessor::Deposit>> &group) {
+                   for (const std::vector<GCodeProcessor::Deposit> &deposits : group)
+                       processor.add_deposits(deposits);
+               });
 }
 
 // Process all layers of all objects (non-sequential mode) with a parallel pipeline:
@@ -5583,7 +5648,8 @@ void GCode::process_layers(
     size_t layer_to_print_idx = 0;
     // Answers are freed by the threads that look ahead, as freeing them takes a while.
     tbb::concurrent_queue<std::shared_ptr<void>> used_answers;
-    const auto source = precomputed_layers_source(layer_to_print_idx, layers_to_print.size(), m_pressure_equalizer != nullptr,
+    LayerGroups groups(layers_to_print.size());
+    const auto source = precomputed_layers_source(groups, layer_to_print_idx, layers_to_print.size(), m_pressure_equalizer != nullptr,
         overhang_fan_enabled(print.config(), m_enable_cooling_markers), print.config().gcode_overhangs, !should_disable_arc_fitting(),
         print.config().reduce_crossing_wall,
         [&layers_to_print](size_t index) -> const std::vector<LayerToPrint> & { return layers_to_print[index].second; },
@@ -5597,8 +5663,8 @@ void GCode::process_layers(
                                             &print_object_instances_ordering, tool_ordering.get_most_used_extruder(), size_t(-1));
                 });
         });
-    const auto generator = tbb::make_filter<PrecomputedLayer, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
-        [this, &print, &tool_ordering, &print_object_instances_ordering, &layers_to_print, &used_answers](PrecomputedLayer precomputed) -> LayerResult {
+    const auto generator = make_layer_filter<PrecomputedLayer, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
+        [this, &print, &tool_ordering, &print_object_instances_ordering, &layers_to_print, &used_answers, &groups](PrecomputedLayer precomputed) -> LayerResult {
             if (precomputed.index == size_t(-1))
                 return LayerResult::make_nop_layer_result();
             const std::pair<coordf_t, std::vector<LayerToPrint>>& layer = layers_to_print[precomputed.index];
@@ -5621,9 +5687,11 @@ void GCode::process_layers(
                 this->set_layer_answers(nullptr, false);
                 used_answers.push(std::move(precomputed.answers));
             });
-            return this->process_layer(print, layer.second, layer_tools, &layer == &layers_to_print.back(), &print_object_instances_ordering, tool_ordering.get_most_used_extruder(), size_t(-1));
+            LayerResult result = this->process_layer(print, layer.second, layer_tools, &layer == &layers_to_print.back(), &print_object_instances_ordering, tool_ordering.get_most_used_extruder(), size_t(-1));
+            groups.add_layer(result.gcode);
+            return result;
         });
-    const auto spiral_mode = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
+    const auto spiral_mode = make_layer_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [&spiral_mode = *this->m_spiral_vase.get(), &layers_to_print](LayerResult in) -> LayerResult {
         	if (in.nop_layer_result)
                 return in;
@@ -5637,17 +5705,12 @@ void GCode::process_layers(
             out.gcode = spiral_mode.process_layer(std::move(in.gcode), last_spiral_layer);
             return out;
         });
-    const auto pressure_equalizer = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
+    const auto pressure_equalizer = make_layer_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [pressure_equalizer = this->m_pressure_equalizer.get()](LayerResult in) -> LayerResult {
             return pressure_equalizer->process_layer(std::move(in));
         });
-    const auto cooling = tbb::make_filter<LayerResult, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&cooling_buffer = *this->m_cooling_buffer.get()](LayerResult in) -> std::string {
-        	if (in.nop_layer_result)
-                return in.gcode;
-            return cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
-        });
-    const auto pa_processor_filter = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
+    const auto cooling = cooling_filter(*m_cooling_buffer);
+    const auto pa_processor_filter = make_layer_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
             [&pa_processor = *this->m_pa_processor](std::string in) -> std::string {
                 return pa_processor.process_layer(std::move(in));
             }
@@ -5655,7 +5718,7 @@ void GCode::process_layers(
     
     const auto output = output_filter(output_stream, layers_to_print.size() + (m_pressure_equalizer ? 1 : 0));
 
-    const auto fan_mover = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
+    const auto fan_mover = make_layer_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
             [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
 
         CNumericLocalesSetter locales_setter;
@@ -5706,7 +5769,8 @@ void GCode::process_layers(
     size_t layer_to_print_idx = 0;
     // Answers are freed by the threads that look ahead, as freeing them takes a while.
     tbb::concurrent_queue<std::shared_ptr<void>> used_answers;
-    const auto source = precomputed_layers_source(layer_to_print_idx, layers_to_print.size(), m_pressure_equalizer != nullptr,
+    LayerGroups groups(layers_to_print.size());
+    const auto source = precomputed_layers_source(groups, layer_to_print_idx, layers_to_print.size(), m_pressure_equalizer != nullptr,
         overhang_fan_enabled(print.config(), m_enable_cooling_markers), print.config().gcode_overhangs, !should_disable_arc_fitting(),
         print.config().reduce_crossing_wall,
         [&layers_to_print](size_t index) { return std::vector<LayerToPrint>{layers_to_print[index]}; },
@@ -5720,8 +5784,8 @@ void GCode::process_layers(
                                             nullptr, tool_ordering.get_most_used_extruder(), single_object_idx, prime_extruder);
                 });
         });
-    const auto generator = tbb::make_filter<PrecomputedLayer, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
-        [this, &print, &tool_ordering, &layers_to_print, single_object_idx, prime_extruder, &used_answers](PrecomputedLayer precomputed) -> LayerResult {
+    const auto generator = make_layer_filter<PrecomputedLayer, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
+        [this, &print, &tool_ordering, &layers_to_print, single_object_idx, prime_extruder, &used_answers, &groups](PrecomputedLayer precomputed) -> LayerResult {
             if (precomputed.index == size_t(-1))
                 return LayerResult::make_nop_layer_result();
             LayerToPrint &layer = layers_to_print[precomputed.index];
@@ -5736,9 +5800,11 @@ void GCode::process_layers(
                 this->set_layer_answers(nullptr, false);
                 used_answers.push(std::move(precomputed.answers));
             });
-            return this->process_layer(print, { std::move(layer) }, tool_ordering.tools_for_layer(layer.print_z()), &layer == &layers_to_print.back(), nullptr, tool_ordering.get_most_used_extruder(), single_object_idx, prime_extruder);
+            LayerResult result = this->process_layer(print, { std::move(layer) }, tool_ordering.tools_for_layer(layer.print_z()), &layer == &layers_to_print.back(), nullptr, tool_ordering.get_most_used_extruder(), single_object_idx, prime_extruder);
+            groups.add_layer(result.gcode);
+            return result;
         });
-    const auto spiral_mode = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
+    const auto spiral_mode = make_layer_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [&spiral_mode = *this->m_spiral_vase.get(), &layers_to_print](LayerResult in)->LayerResult {
             if (in.nop_layer_result)
                 return in;
@@ -5751,17 +5817,12 @@ void GCode::process_layers(
             out.gcode = spiral_mode.process_layer(std::move(in.gcode), last_spiral_layer);
             return out;
         });
-    const auto pressure_equalizer = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
+    const auto pressure_equalizer = make_layer_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [pressure_equalizer = this->m_pressure_equalizer.get()](LayerResult in) -> LayerResult {
              return pressure_equalizer->process_layer(std::move(in));
         });
-    const auto cooling = tbb::make_filter<LayerResult, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&cooling_buffer = *this->m_cooling_buffer.get()](LayerResult in)->std::string {
-            if (in.nop_layer_result)
-                return in.gcode;
-            return cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
-        });
-    const auto pa_processor_filter = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
+    const auto cooling = cooling_filter(*m_cooling_buffer);
+    const auto pa_processor_filter = make_layer_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
         [&pa_processor = *this->m_pa_processor](std::string in) -> std::string {
             return pa_processor.process_layer(std::move(in));
         }
@@ -5769,7 +5830,7 @@ void GCode::process_layers(
     
     const auto output = output_filter(output_stream, layers_to_print.size() + (m_pressure_equalizer ? 1 : 0));
 
-    const auto fan_mover = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
+    const auto fan_mover = make_layer_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
         [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
 
         if (config.fan_speedup_time.value != 0 || config.fan_kickstart.value > 0) {
