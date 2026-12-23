@@ -640,6 +640,64 @@ TEST_CASE("Slicing lifecycle events identify the model", "[Print][LifecycleEvent
     }
 }
 
+TEST_CASE("Slicing ahead calculates only the steps of the objects and tells no plugin", "[Print][SlicingAhead]")
+{
+    int events = 0;
+    ScopedLifecycleHook hook([&events](LifecycleEvent, const LifecycleEventContext&) { ++ events; });
+    Print print;
+    Model model;
+    init_print({cube(20)}, print, model);
+
+    print.process_objects_ahead();
+
+    const PrintObject &object = *print.objects().front();
+    CHECK(object.is_step_done(posPerimeters));
+    CHECK(object.is_step_done(posInfill));
+    CHECK(object.is_step_done(posSupportMaterial));
+    CHECK_FALSE(print.is_step_done(psWipeTower));
+    CHECK_FALSE(print.is_step_done(psSkirtBrim));
+    CHECK(events == 0);
+
+    // The slice that follows is an ordinary one.
+    print.process();
+    CHECK(print.is_step_done(psSkirtBrim));
+    CHECK(events > 0);
+}
+
+TEST_CASE("What was sliced ahead is kept only while nothing changes", "[Print][SlicingAhead]")
+{
+    Print print;
+    Model model;
+    init_print({cube(20)}, print, model, {{"layer_height", 0.2}, {"sparse_infill_density", "15%"}});
+    const DynamicPrintConfig config = print.full_print_config();
+    print.apply(model, config);
+    print.process_objects_ahead();
+
+    SECTION("Nothing changed") {
+        CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_UNCHANGED);
+        CHECK(print.objects().front()->is_step_done(posSlice));
+        CHECK(print.objects().front()->is_step_done(posSupportMaterial));
+    }
+    SECTION("A setting that no step of an object reads") {
+        DynamicPrintConfig changed = config;
+        changed.set_deserialize_strict("skirt_loops", "3");
+        CHECK(print.apply(model, changed) == PrintBase::APPLY_STATUS_INVALIDATED);
+        CHECK_FALSE(print.objects().front()->is_step_done(posSlice));
+    }
+    SECTION("The object was moved") {
+        model.objects.front()->instances.front()->set_offset(model.objects.front()->instances.front()->get_offset() + Vec3d(5., 0., 0.));
+        CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_INVALIDATED);
+        CHECK_FALSE(print.objects().front()->is_step_done(posSlice));
+    }
+    SECTION("After the slice that was asked for, a change costs only the steps it concerns") {
+        print.process();
+        DynamicPrintConfig changed = config;
+        changed.set_deserialize_strict("skirt_loops", "3");
+        print.apply(model, changed);
+        CHECK(print.objects().front()->is_step_done(posSlice));
+    }
+}
+
 TEST_CASE("Slicing lifecycle event name is empty without model metadata", "[Print][LifecycleEvents]")
 {
     std::string event_id;

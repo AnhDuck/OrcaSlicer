@@ -6,6 +6,7 @@
 #include "libslic3r/Thread.hpp"
 
 //#include "slic3r/GUI/3DScene.hpp"
+#include "slic3r/GUI/BackgroundSlicingProcess.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Shortcuts.hpp"
@@ -823,6 +824,7 @@ void GLGizmoFdmSupports::update_support_volumes()
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "join thread returns "<<ret;
     }
     m_cancel = false;
+    BackgroundSlicingProcess::stop_any_ahead();
     m_thread = create_thread([this]{this->run_thread();});
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ",created thread to generate support volumes";
     return;

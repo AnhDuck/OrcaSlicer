@@ -2373,6 +2373,11 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         update_filament_self_index_cache();
     }
 
+    if (apply_status != APPLY_STATUS_UNCHANGED)
+        for (PrintObject *object : m_objects)
+            if (object->invalidate_ahead_steps())
+                update_apply_status(true);
+
     // Update SlicingParameters for each object where the SlicingParameters is not valid.
     // If it is not valid, then it is ensured that PrintObject.m_slicing_params is not in use
     // (posSlicing and posSupportMaterial was invalidated).

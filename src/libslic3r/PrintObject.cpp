@@ -2004,6 +2004,16 @@ bool PrintObject::invalidate_all_steps()
 	return result;
 }
 
+bool PrintObject::invalidate_ahead_steps()
+{
+    bool invalidated = false;
+    for (int step = 0; step < int(posCount); ++ step)
+        if (m_ahead_steps.test(step))
+            invalidated |= this->invalidate_step(PrintObjectStep(step));
+    m_ahead_steps.reset();
+    return invalidated;
+}
+
 // ORCA: the area top_surface_expansion or bottom_surface_expansion adds to `surfaces`, by `distance` in `direction`.
 // Each island of `slices` is grown and clipped separately, inside the island less its walls (`wall_band`) and `margin`:
 // growing one island's surface across a gap into another - which may have no such surface at all, leaving a partially

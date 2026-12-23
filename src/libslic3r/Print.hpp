@@ -38,6 +38,7 @@
 
 #include <Eigen/Geometry>
 
+#include <bitset>
 #include <cstddef>
 #include <cmath>
 #include <algorithm>
@@ -574,6 +575,8 @@ public:
     bool                    invalidate_step(PrintObjectStep step);
     // Invalidates all PrintObject and Print steps.
     bool                    invalidate_all_steps();
+    // Invalidates what process_objects_ahead() calculated. Returns whether there was anything.
+    bool                    invalidate_ahead_steps();
     // Invalidate steps based on a set of parameters changed.
     // It may be called for both the PrintObjectConfig and PrintRegionConfig.
     bool                    invalidate_state_by_config_options(
@@ -584,6 +587,9 @@ public:
     static PrintObjectConfig object_config_from_model_object(const PrintObjectConfig &default_object_config, const ModelObject &object, size_t num_extruders, std::vector<int>& variant_index);
 
 private:
+    // Steps that nobody but process_objects_ahead() has calculated.
+    std::bitset<posCount> m_ahead_steps;
+
     void make_perimeters();
     void prepare_infill();
     void infill();
@@ -1423,6 +1429,12 @@ public:
     CalibMode& calib_mode() { return m_calib_params.mode; }
     const CalibMode calib_mode() const { return m_calib_params.mode; }
     void set_calib_params(const Calib_Params& params);
+
+    // Slicing ahead: calculates the steps of the objects before the user asks for the slice, so that the next process() finds them done.
+    // The steps of the whole plate are left out: the window shows the prime tower as soon as it is calculated, and the filament grouping
+    // is written back into the configuration.
+    // apply() drops these steps after any change, as a step that is calculated again after others did not always give what a fresh slice does.
+    void process_objects_ahead();
     const Calib_Params& calib_params() const { return m_calib_params; }
     Vec2d translate_to_print_space(const Vec2d &point) const;
     // Orca: precise counterpart of compacted_wipe_tower_clearance_valid(), run once the tower exists.
@@ -1565,6 +1577,7 @@ private:
 
     static SlicingPipelineHookFn s_slicing_pipeline_hook_fn;
     bool m_pipeline_plugin_active { false };
+    bool m_objects_ahead { false };
     void run_pipeline_hook(SlicingPipelineStepPlugin step, const PrintObject* object) {
         if (m_pipeline_plugin_active && s_slicing_pipeline_hook_fn)
             s_slicing_pipeline_hook_fn(*this, object, step);

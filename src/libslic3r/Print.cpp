@@ -5,6 +5,7 @@
 #endif
 
 #include "PrintBase.hpp"
+#include <atomic>
 #include <utility>
 #include <string>
 #include <mutex>
@@ -3615,6 +3616,13 @@ std::map<ObjectID, unsigned int> getObjectExtruderMap(const Print& print) {
     return objectExtruderMap;
 }
 
+void Print::process_objects_ahead()
+{
+    m_objects_ahead = true;
+    ScopeGuard guard([this]() { m_objects_ahead = false; });
+    this->process();
+}
+
 // Slicing process, running at a background thread.
 void Print::process(long long *time_cost_with_cache, bool use_cache)
 {
@@ -3638,6 +3646,16 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     if (m_objects.empty())
         return;
     m_map_assigns_tools_sliced = this->filament_map_assigns_tools();
+    // A plugin takes part in the slice that the user asks for.
+    if (m_objects_ahead && m_pipeline_plugin_active)
+        return;
+    for (PrintObject *obj : m_objects)
+        if (!m_objects_ahead)
+            obj->m_ahead_steps.reset();
+        else
+            for (int step = 0; step < int(posCount); ++ step)
+                if (!obj->is_step_done(PrintObjectStep(step)))
+                    obj->m_ahead_steps.set(step);
 
     // Belt purge prism: _plan_belt_purge() (psWipeTower) truncates the prism's
     // layers and drops its unclaimed fills, stashing both so a replan can undo
@@ -3652,7 +3670,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         for (PrintObject *obj : m_objects)
             obj->belt_undo_purge_plan();
 
-    {
+    if (!m_objects_ahead) { // Plugins learn of the slice that the user asks for.
         LifecycleEventContext ctx;
         ctx.id = std::to_string(m_model.id().id);
         ctx.name = get_model_name();
@@ -3970,8 +3988,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             obj->copy_layers_overhang_from_shared_object();
         }
     }
-
-
+    if (m_objects_ahead)
+        return;
 
     if (this->set_started(psWipeTower)) {
         {
