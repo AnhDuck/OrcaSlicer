@@ -17,7 +17,7 @@ cmake --build build --config Release --target all --
 cmake --build . --config Release --target ALL_BUILD -- -m
 ```
 
-In this fork, build and measure with `python scripts/fast.py`, as one background command. Read `docs/enforcement-log.md` before changing a guard.
+In this fork, push the `fast-*` branch: GitHub builds it, runs all unit tests and compares the G-code of 406 projects with the official program. `python scripts/fast.py fetch LABEL` then downloads the program. Compile on the own computer only for small trials, and measure times only there, with `python scripts/fast.py`, as one background command. Read `docs/enforcement-log.md` before changing a guard.
 
 This fork is public. Write on GitHub only with `python scripts/private_guard.py gh …`, which takes the arguments of `gh` and searches the texts and files for personal information first. Run `python scripts/private_guard.py install` once in a new clone.
 

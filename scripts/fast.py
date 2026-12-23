@@ -5,6 +5,8 @@
   fast.py quick                        compile with precompiled headers and put the program into builds/quick: only for trying
                                        and timing an idea, because its exceptions can crash (llvm/llvm-project#53486)
   fast.py deps PACKAGE...              build these dependencies, for those that changed since the ones in FAST_WORK/deps
+  fast.py fetch LABEL                  put the program that GitHub built from the current commit into builds/LABEL, instead of
+                                       compiling here. Push the branch first
   fast.py install LABEL                put the compiled program into builds/LABEL. Older builds go, except those in builds/keep.txt
   fast.py check LABEL [-n ROUNDS]      every case against the official release: speed, CPU, memory, same G-code.
                                        By day without the cases marked "night" in cases.json, which resemble others
@@ -23,7 +25,6 @@ The projects, builds and compiler are kept outside the repository, in FAST_WORK 
 """
 import argparse
 import ctypes
-import hashlib
 import json
 import os
 import re
@@ -44,6 +45,7 @@ OUT = BENCH / "out"
 # Trees on different releases stand side by side, each with its own dependencies, build folder and official results.
 TREE = "" if REPO.name == "orca" else f"-{REPO.name}"
 BUILD = WORK / f"build{TREE}"
+GITHUB = "AnhDuck/OrcaSlicer"
 RELEASE = BENCH / f"official-path{TREE}.txt"
 # The app and the launcher that loads it.
 PROGRAM = ["OrcaSlicer", "OrcaSlicer_app_gui"]
@@ -170,6 +172,24 @@ def install(label, folder=BUILD):
     SPACE.installed(label)
 
 
+def fetch(label):
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, check=True).stdout.strip()
+    runs = json.loads(subprocess.run(["gh", "run", "list", "-R", GITHUB, "--workflow", "fast.yml", "--commit", commit, "--json", "databaseId,status"],
+                                     capture_output=True, text=True, check=True, creationflags=HIDDEN).stdout)
+    target = WORK / "builds" / label
+    if not runs:
+        sys.exit(f"fast.py: GitHub has not built {commit[:9]}. Push the branch first.")
+    if target.exists():
+        sys.exit(f"fast.py: {target} exists. Take another label.")
+    SPACE.room({"builds", label}, fast_space.GB)
+    code = subprocess.run(["gh", "run", "download", str(runs[0]["databaseId"]), "-R", GITHUB, "-n", "OrcaSlicer-fast-win-x64", "-D", str(target)],
+                          stdin=subprocess.DEVNULL, creationflags=HIDDEN).returncode
+    if code:
+        shutil.rmtree(target, ignore_errors=True)
+        sys.exit(f"fast.py: no program of {commit[:9]} on GitHub. Its run is {runs[0]['status']}; programs are kept for 2 days.")
+    SPACE.installed(label)
+
+
 def cases(names=()):
     known = json.loads((BENCH / "cases.json").read_text())
     unknown = [n for n in names if n not in known]
@@ -222,77 +242,19 @@ def check(label, rounds):
     return 1 if different else 0
 
 
-def refusal(log):
-    """The program's last messages above the level of information, without the times, threads and addresses that differ in every run."""
-    lines = [re.sub(r"^\[[^\]]*\]\s*\[0x[0-9a-f]+\]\s*", "", x.strip()) for x in log]
-    serious = [x for x in lines if x and "found error, exit" not in x and not re.match(r"\[(trace|debug|info)\s*\]", x)]
-    return " | ".join(re.sub(r"\b(0x)?[0-9A-Fa-f]{16}\b", "ADDRESS", x) for x in serious[-3:])
-
-
 def sweep(label, names):
-    """Speed does not matter here, so a few slice at once. The official results are kept by the contents of the project."""
-    import concurrent.futures
+    """The official results are kept by the contents of the project."""
     import fast_sweep
-    sys.path.insert(0, str(BENCH))
-    from bench import run
-    release = official_program()
     known_file = OUT / f"sweep-official{TREE}.json"
     known = json.loads(known_file.read_text()) if known_file.exists() else {}
     build = official_build()
+    build += " with the parts apart"
     if known.get("build") != build:
         known = {"build": build}
-    moves = {}
-
-    def outcome(program, name, path, kind):
-        folder = OUT / "sweep" / kind / name
-        result = run(program, path, 1, folder, keep=True)
-        log = (folder / "log.txt").read_text(errors="replace").splitlines()
-        gcode = folder / "plate_1.gcode"
-        if kind == label:
-            moves[name] = hashlib.sha256(re.sub(rb"(?m)^;.*$", b"", gcode.read_bytes())).digest() if gcode.exists() else None
-        if not keep_gcode:
-            shutil.rmtree(folder, ignore_errors=True)
-        # A refused project must be refused for the same reason.
-        reason = "" if result["rc"] == 0 else refusal(log)
-        return [result["rc"], result["hash"], reason]
-
-    def one(project):
-        name, changes, path = project
-        key = fast_sweep.fingerprint(path)
-        if key not in known:
-            known[key] = outcome(release, name, path, "official")
-        got = outcome(WORK / "builds" / label / "orca-slicer.exe", name, path, label)
-        # Fuzzy skin draws new random numbers each time. Only the release itself can tell that a project is of that kind.
-        repeats = known[key] == got
-        if not repeats:
-            fresh = [outcome(release, name, path, "official") for _ in range(3)]
-            repeats = fresh[0] == fresh[1] == fresh[2]
-            if repeats:
-                known[key] = fresh[0]
-        return name, changes, known[key], got, repeats
-
     todo = [p for p in fast_sweep.projects(BENCH / "corpus" / "ota-plain.3mf", OUT / "sweep" / "projects") if not names or p[0] in names]
-    same = refused = 0
-    different, random_ones = [], []
-    with concurrent.futures.ThreadPoolExecutor(max(1, len(fast_limits.cores()) // 3)) as pool:
-        for name, changes, expected, got, repeats in pool.map(one, todo):
-            if expected == got:
-                same += expected[0] == 0
-                refused += expected[0] != 0
-            elif not repeats and got[0] == 0:
-                random_ones.append(name)
-            else:
-                different.append(name)
-                print(f"DIFFERENT {name} {changes}\n   official {expected}\n   {label} {got}", flush=True)
+    different = fast_sweep.compare(official_program(), WORK / "builds" / label / "orca-slicer.exe", label, todo, OUT / "sweep",
+                                   max(1, len(fast_limits.cores()) // 3), known, keep_gcode)
     known_file.write_text(json.dumps(known))
-
-    # A setting that moves nothing tests nothing. Some equal the base project, most would mean that the app ignored the setting.
-    plain = {p[0]: moves[p[0]] for p in todo if p[0].startswith("plain-")}
-    idle = [n for n, changes, _ in todo if not n.startswith(("plain-", "random-")) and f"plain-{changes['plate']}" in plain
-            and moves[n] == plain[f"plain-{changes['plate']}"]]
-    print(f"{len(idle)} settings without any effect on the movements: {', '.join(idle)}")
-    print(f"{len(todo)} projects: {same} with the same G-code, {refused} refused by both for the same reason, {len(different)} different, "
-          f"{len(random_ones)} that the official release does not repeat itself: {', '.join(random_ones)}")
     if different and not keep_gcode:
         print(f"To look at the G-code: fast.py sweep {label} {different[0]} --keep")
     return 1 if different else 0
@@ -366,7 +328,7 @@ def test(args):
 def main():
     global keep_gcode
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("job", choices=["build", "quick", "deps", "install", "check", "sweep", "repeat", "compare", "profile", "test", "limit", "space"])
+    parser.add_argument("job", choices=["build", "quick", "deps", "fetch", "install", "check", "sweep", "repeat", "compare", "profile", "test", "limit", "space"])
     parser.add_argument("names", nargs="*")
     parser.add_argument("-n", type=int, default=3)
     parser.add_argument("--all", action="store_true", help="build, however many files that compiles")
@@ -400,6 +362,8 @@ def main():
             return quick()
         if args.job == "deps":
             return build(["deps", *args.names])
+        if args.job == "fetch":
+            return fetch(*args.names)
         if args.job == "install":
             if args.names == ["quick"]:
                 parser.error("quick is the label of the quick build")
