@@ -293,11 +293,14 @@ def refuse_quick(label):
 
 
 def test(args):
-    code = build(["all"])
+    # Without this, ctest finds no tests and reports success.
+    cache = BUILD / "CMakeCache.txt"
+    code = 0 if cache.exists() and "BUILD_TESTS:BOOL=ON" in cache.read_text(errors="replace") else build(["configure", "tests"])
+    code = code or build(["all"])
     if code:
         return code
     ctest = WORK / "tools/py/Scripts/ctest.exe"
-    return subprocess.run([str(ctest), "--test-dir", str(BUILD), "-C", "Release", "--output-on-failure", "-j", str(fast_limits.jobs()), *args],
+    return subprocess.run([str(ctest), "--test-dir", str(BUILD), "-C", "Release", "--output-on-failure", "--no-tests=error", "-j", str(fast_limits.jobs()), *args],
                           stdin=subprocess.DEVNULL, creationflags=HIDDEN, stdout=sys.stdout, stderr=sys.stderr).returncode
 
 
