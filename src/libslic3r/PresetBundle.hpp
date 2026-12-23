@@ -923,6 +923,14 @@ private:
                                            ForwardCompatibilitySubstitutionRule compatibility_rule,
                                            std::string &error, bool allow_cache = false);
 
+    // The preset caches read by resolve_from_vendor_cache, null where one could not be used.
+    std::map<std::string, std::unique_ptr<VendorCacheData>> m_source_vendor_caches;
+
+    // Resolve a preset of a vendor installed as its preset cache alone, installing nothing but the presets it is made of.
+    // False where the whole vendor has to be loaded to tell.
+    bool resolve_from_vendor_cache(DynamicPrintConfig &config, const boost::filesystem::path &root_dir, const std::string &vendor_id,
+                                   Preset::Type type, const std::string &name);
+
     // Orca: validation only - flag any printer with two or more compatible
     // filament presets sharing one filament_id (ambiguous AMS subtype match).
     bool check_duplicate_filament_subtypes() const;
