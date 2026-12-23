@@ -39,6 +39,8 @@ OUT = BENCH / "out"
 TREE = "" if REPO.name == "orca" else f"-{REPO.name}"
 BUILD = WORK / f"build{TREE}"
 RELEASE = BENCH / f"official-path{TREE}.txt"
+# The app and the launcher that loads it.
+PROGRAM = ["OrcaSlicer", "OrcaSlicer_app_gui"]
 # One hidden console for all the processes of a job.
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -100,7 +102,7 @@ def quick():
     folder = WORK / f"build-quick{TREE}"
     settings = {"BDIR": folder.name, "QUICK": "1"}
     code = 0 if (folder / "build.ninja").exists() else build(["configure"], **settings)
-    code = code or build(["OrcaSlicer"], **settings)
+    code = code or build(PROGRAM, **settings)
     if code == 0:
         install("quick", folder)
     return code
@@ -302,7 +304,7 @@ def main():
     with OneJob():
         fast_limits.apply()
         if args.job == "build":
-            return build(args.names or ["OrcaSlicer"])
+            return build(args.names or PROGRAM)
         if args.job == "quick":
             return quick()
         if args.job == "deps":
