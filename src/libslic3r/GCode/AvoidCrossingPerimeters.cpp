@@ -1049,13 +1049,20 @@ static std::vector<float> contour_distance(const EdgeGrid::Grid     &grid,
                     const Vec2d  v        = (segment.second - segment.first).cast<double>();
                     const Vec2d  va       = (this->point - segment.first).cast<double>();
                     const double l2       = v.squaredNorm(); // avoid a sqrt
+                    // Most segments are farther than the closest one so far, and so is the line through them. One unit makes up for
+                    // rounding below. The cross product is exact for vectors of this size.
+                    constexpr double max_exact = 1e15;
+                    if (l2 < max_exact && va.squaredNorm() < max_exact && sqr(cross2(v, va)) > sqr(this->distance + 1.) * l2)
+                        continue;
                     const double t        = (l2 == 0.0) ? 0. : std::clamp(va.dot(v) / l2, 0., 1.);
                     // Closest point from this->point to the segment.
                     const Vec2d  foot     = segment.first.cast<double>() + t * v;
                     const Vec2d  bisector = foot - this->point.cast<double>();
+                    if (!(this->dir_inside.dot(bisector) > 0))
+                        continue;
                     const double dist     = bisector.norm();
 
-                    if ((!this->found || dist < this->distance) && this->dir_inside.dot(bisector) > 0) {
+                    if (!this->found || dist < this->distance) {
                         bool accept = true;
                         if (it_contour_and_segment->first == idx_contour) {
                             // Complex case: The closest segment originates from the same contour as the starting point.
