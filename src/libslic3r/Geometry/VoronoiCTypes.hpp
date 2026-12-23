@@ -18,6 +18,28 @@
 // falls back to exact arithmetic for many of the events of nearly parallel walls, where it spends most of its time.
 namespace Slic3r::Geometry::VoronoiCTypes {
 
+// a * b + addend + carry, which fits 128 bits. The high half goes to the carry.
+inline uint64_t multiply_add(uint64_t a, uint64_t b, uint64_t addend, uint64_t &carry)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_ARM64)
+    uint64_t low = a * b, high = __umulh(a, b);
+#else
+    uint64_t high, low = _umul128(a, b, &high);
+#endif
+    low += addend;
+    high += low < addend;
+    low += carry;
+    high += low < carry;
+    carry = high;
+    return low;
+#else
+    const unsigned __int128 product = static_cast<unsigned __int128>(a) * b + addend + carry;
+    carry                           = uint64_t(product >> 64);
+    return uint64_t(product);
+#endif
+}
+
 // Signed big integer without its own memory, as boost::polygon::detail::extended_int, but made of 64 bit limbs.
 class WideInt
 {
@@ -100,28 +122,6 @@ private:
     static constexpr uint32_t max_limbs = 40;
 
     uint32_t digit(size_t i) const { return uint32_t(m_limbs[i / 2] >> (32 * (i % 2))); }
-
-    // a * b + addend + carry, which fits 128 bits. The high half goes to the carry.
-    static uint64_t multiply_add(uint64_t a, uint64_t b, uint64_t addend, uint64_t &carry)
-    {
-#if defined(_MSC_VER) && !defined(__clang__)
-#if defined(_M_ARM64)
-        uint64_t low = a * b, high = __umulh(a, b);
-#else
-        uint64_t high, low = _umul128(a, b, &high);
-#endif
-        low += addend;
-        high += low < addend;
-        low += carry;
-        high += low < carry;
-        carry = high;
-        return low;
-#else
-        const unsigned __int128 product = static_cast<unsigned __int128>(a) * b + addend + carry;
-        carry                           = uint64_t(product >> 64);
-        return uint64_t(product);
-#endif
-    }
 
     static int compare_magnitude(const WideInt &a, const WideInt &b)
     {
@@ -278,8 +278,8 @@ struct ToWideExponentDouble
     }
 };
 
-// Coordinate type traits for boost::polygon::voronoi_builder<int32_t>.
-struct Traits
+// Coordinate type traits for boost::polygon::voronoi_builder<int32_t>, with the circles as the library calculates them.
+struct LibraryTraits
 {
     using int_type               = boost::polygon::detail::int32;
     using int_x2_type            = boost::polygon::detail::int64;
@@ -291,6 +291,10 @@ struct Traits
     using to_fpt_converter_type  = ToDouble;
     using to_efpt_converter_type = ToWideExponentDouble;
 };
+
+// The same with the circles of VoronoiCircles.hpp.
+struct Traits : LibraryTraits
+{};
 
 } // namespace Slic3r::Geometry::VoronoiCTypes
 
