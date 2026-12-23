@@ -7439,8 +7439,14 @@ void GCodeProcessor::process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& li
         R"(\s(VELOCITY|ACCEL|ACCEL_TO_DECEL|SQUARE_CORNER_VELOCITY|MINIMUM_CRUISE_RATIO)\s*=\s*([+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)(?=\s|;|$))",
         std::regex::icase);
     const std::string command = line.raw().substr(0, line.raw().find(';'));
-    std::vector<std::pair<std::string, float>> parameters;
-    for (std::sregex_iterator it(command.begin(), command.end(), parameter_pattern), end; it != end; ++it) {
+    // The G-code repeats a few such lines all over, and the pattern is slow to match.
+    using Parameters = std::vector<std::pair<std::string, float>>;
+    static thread_local std::unordered_map<std::string, Parameters> known_commands;
+    if (known_commands.size() > 256)
+        known_commands.clear();
+    const auto [known, is_new] = known_commands.try_emplace(command);
+    Parameters &parameters = known->second;
+    if (is_new) for (std::sregex_iterator it(command.begin(), command.end(), parameter_pattern), end; it != end; ++it) {
         float value;
         try {
             value = std::stof((*it)[2].str());

@@ -12,9 +12,13 @@
 #include <boost/lexical_cast.hpp>
 #include <boost/lexical_cast/bad_lexical_cast.hpp>
 
+#include <cmath>
 #include <cstddef>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
+#include <vector>
 
 using namespace Slic3r;
 
@@ -32,6 +36,25 @@ TEST_CASE("Floats print as printf prints them in the C locale", "[LocalesUtils]"
         {1e21, 2, "1000000000000000000000.00"},
     }));
     CHECK(float_to_string_decimal_point(value, precision) == text);
+}
+
+TEST_CASE("Floats with few decimals print as streams print them", "[LocalesUtils]")
+{
+    std::vector<double> values{ 0., -0., 0.0001, 0.0009994, 0.0009995, 0.001, 0.0015, 0.9995, 998.9995, 999.0005, 9999.995, 99999.95, 999999., 999999.4, 999999.5 };
+    for (double decimals : { 1., 10., 100., 1000., 10000. })
+        for (int i = 1; i < 20000; i += 7)
+            values.insert(values.end(), { i / decimals, 37 * i / decimals, -i / decimals, i / decimals * 1.1 });
+    std::vector<std::string> printed, expected;
+    for (double value : values)
+        // Also the neighbors, as a result of arithmetic is often off by the last bit.
+        for (double near_value : { std::nextafter(value, -1e9), value, std::nextafter(value, 1e9), value * (1. + 1e-10), value * (1. + 1e-6) }) {
+            printed.push_back(float_to_string_decimal_point(near_value));
+            std::ostringstream stream;
+            stream.imbue(std::locale::classic());
+            stream << near_value;
+            expected.push_back(stream.str());
+        }
+    CHECK(printed == expected);
 }
 
 TEST_CASE("The stream fallback prints the shortest float text as std::to_chars does", "[LocalesUtils][Regression]")
