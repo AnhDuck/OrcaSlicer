@@ -9,6 +9,7 @@ Any difference, also of a single pixel, makes it fail.
 """
 import argparse
 import hashlib
+import json
 import re
 import struct
 import sys
@@ -46,6 +47,7 @@ def session(name, program, project, change):
         def settled_view(file):
             """The view once the message that slicing is complete has faded, which starts some seconds after the slicing."""
             time.sleep(5)
+            app.clear_of_mouse(pid)
             last = None
             for _ in range(20):
                 app.view(name, file)
@@ -85,7 +87,7 @@ def session(name, program, project, change):
     # Otherwise the project it was given would pass for the saved one.
     if ending != "closed":
         sys.exit(f"{name}: {ending}, so it saved nothing")
-    if change and settings(evidence / "saved.3mf") == settings(Path(project)):
+    if change and not changed_to(change[1], settings(Path(project)), settings(evidence / "saved.3mf")):
         sys.exit(f"{name}: the changed setting is not in the saved project")
     return evidence, seconds
 
@@ -104,7 +106,11 @@ def contents(project):
 
 
 def settings(project):
-    return contents(project).get("Metadata/project_settings.config")
+    return json.loads(contents(project).get("Metadata/project_settings.config", b"{}"))
+
+
+def changed_to(value, before, after):
+    return any(value in (now if isinstance(now, list) else [now]) and now != before.get(key) for key, now in after.items())
 
 
 def picture(file):

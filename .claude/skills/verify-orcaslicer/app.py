@@ -329,6 +329,21 @@ def shot(name, file, title=None):
     print(target)
 
 
+def clear_of_mouse(pid):
+    """Moves the window from under the pointer, which would highlight what it is over, and tells its controls so."""
+    window, box, pointer = main_window(pid)[0], wt.RECT(), wt.POINT()
+    user32.GetWindowRect(wt.HWND(window), ctypes.byref(box))
+    user32.GetCursorPos(ctypes.byref(pointer))
+    width = box.right - box.left
+    if box.left <= pointer.x < box.right and box.top <= pointer.y < box.bottom:
+        # To the side with more room. A part of it may be off the screen, which it draws all the same.
+        left = pointer.x + 1 if pointer.x < user32.GetSystemMetrics(0) // 2 else pointer.x - width
+        user32.SetWindowPos(wt.HWND(window), None, left, box.top, 0, 0, 0x0001 | 0x0004 | 0x0010)
+    for child in children(window):
+        user32.PostMessageW(wt.HWND(child[0]), 0x0200, 0, 1 << 16 | 1)
+    time.sleep(0.3)
+
+
 def view(name, file):
     our_pid(name)
     known = state(name)
@@ -342,7 +357,7 @@ def stop(name, answer="No"):
     known = state(name)
     ending = "had already ended"
     if created(known["pid"]) == known["created"]:
-        ending = "closed"
+        process = wt.HANDLE(kernel32.OpenProcess(0x1000, False, known["pid"]))
         window = main_window(known["pid"])
         if window:
             user32.PostMessageW(wt.HWND(window[0]), 0x10, 0, 0)
@@ -359,7 +374,10 @@ def stop(name, answer="No"):
             kernel32.TerminateProcess(wt.HANDLE(handle), 1)
             kernel32.CloseHandle(wt.HANDLE(handle))
             time.sleep(1)
-            ending = "ended by force"
+        code = wt.DWORD()
+        kernel32.GetExitCodeProcess(process, ctypes.byref(code))
+        kernel32.CloseHandle(process)
+        ending = "closed" if code.value == 0 else f"ended with exit code {code.value:#x}"
     if answer == "Yes":
         for project in (ROOT / name).glob("*.3mf"):
             shutil.copy2(project, ROOT / "evidence" / name / "saved.3mf")
