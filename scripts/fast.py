@@ -24,6 +24,7 @@ Run a long job as ONE background command and wait for its notification. Do not s
 The projects, builds and compiler are kept outside the repository, in FAST_WORK (default: the folder that holds the clone).
 """
 import argparse
+import contextlib
 import ctypes
 import json
 import os
@@ -35,6 +36,7 @@ import time
 from pathlib import Path
 
 import fast_limits
+import fast_line
 import fast_space
 
 REPO = Path(__file__).resolve().parents[1]
@@ -94,6 +96,15 @@ class OneJob:
             self.file.close()
 
 
+@contextlib.contextmanager
+def rest_of_job():
+    """What a job does after its wait in the PC's line. The process that waited holds the lock, but only this one knows which folders it filled."""
+    try:
+        yield
+    finally:
+        SPACE.settle()
+
+
 # A change to the slicing code alone compiles about a dozen files, one to GCodeWriter.hpp 468.
 MOST_FILES = 100
 
@@ -126,10 +137,11 @@ def build(targets, **settings):
 
 
 def refuse_long_build(targets):
-    """Editing a header that the whole program includes rebuilds code that has nothing to do with slicing."""
+    """Editing a header that the whole program includes rebuilds code that has nothing to do with slicing.
+    Returns how many files the build compiles, or None before the first one."""
     ninja = WORK / "tools/py/Scripts/ninja.exe"
     if not (ninja.exists() and (BUILD / "build-Release.ninja").exists()):
-        return
+        return None
     plan = subprocess.run([str(ninja), "-C", str(BUILD), "-f", "build-Release.ninja", "-n", *targets], capture_output=True, text=True,
                           stdin=subprocess.DEVNULL, creationflags=HIDDEN).stdout
     files = [line for line in plan.splitlines() if "Building C" in line]
@@ -139,6 +151,7 @@ def refuse_long_build(targets):
         sys.exit(f"fast.py: this would compile {len(files)} files, {window} of them window code, which takes over half an hour by day.\n"
                  "Keep the change out of headers that the whole program includes, such as GCodeWriter.hpp, Extruder.hpp, Point.hpp or\n"
                  "PrintConfig.hpp. If that is impossible, collect such changes for one build at night: fast.py build --all")
+    return len(files)
 
 
 def quick():
@@ -351,11 +364,23 @@ def main():
         SPACE.count(everything=True)
         print(f"{SPACE.table()}\n  {SPACE.total() / fast_space.GB:6.1f} GB of {fast_space.LIMIT_GB}")
         return 0
-    with OneJob(*([f"build-quick{TREE}"] if args.job == "quick" else [])):
+    with rest_of_job() if fast_line.waited() else OneJob(*([f"build-quick{TREE}"] if args.job == "quick" else [])):
+        while True:
+            files = refuse_long_build(args.names or PROGRAM) if args.job == "build" and not args.all else None
+            begun = args.job == "quick" and (WORK / f"build-quick{TREE}/build.ninja").exists()
+            size = f"under {2 ** files.bit_length()} files" if files is not None else "changes" if begun else "everything"
+            size += " " + fast_limits.mode()  # By day a job may use less memory.
+            if fast_line.waited():
+                if fast_line.waited() != size:  # An edit or a new limit during the wait changed how much memory this takes.
+                    return fast_line.CHANGED
+                break
+            code = fast_line.start(args.job, args.names, size)
+            if code is None:
+                break
+            if code != fast_line.CHANGED:
+                return code
         fast_limits.apply()
         if args.job == "build":
-            if not args.all:
-                refuse_long_build(args.names or PROGRAM)
             return build(args.names or PROGRAM)
         if args.job == "quick":
             return quick()
@@ -386,4 +411,6 @@ if __name__ == "__main__":
     # A crash in a job is reported by its exit code, not by a window that waits for a click.
     if os.name == "nt":
         ctypes.windll.kernel32.SetErrorMode(0x8003)
-    sys.exit(main())
+    code = main() or 0
+    # Windows reports a crash as a code above the largest one Python can exit with, which it would turn into another.
+    sys.exit(code - (1 << 32) if code > 0x7FFFFFFF else code)
