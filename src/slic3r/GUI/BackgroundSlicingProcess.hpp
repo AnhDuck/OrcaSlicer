@@ -329,7 +329,9 @@ private:
 		~AheadGCode();
 	};
 	std::unique_ptr<AheadGCode> m_ahead_gcode;
-	// Makes it the G-code of the plate. Returns false if there is none for the print.
+	// Handed to the worker thread by start().
+	std::unique_ptr<AheadGCode> m_taken_gcode;
+	// Makes it the G-code of the plate. Returns false if there is none that is still valid.
 	bool						take_ahead_gcode();
 	// The thumbnails that m_ahead waits for. Guarded by m_ahead_mutex.
 	std::shared_ptr<UITask>		m_ahead_ui_task;

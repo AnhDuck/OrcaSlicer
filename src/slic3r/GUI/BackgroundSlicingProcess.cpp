@@ -720,19 +720,19 @@ BackgroundSlicingProcess::AheadGCode::~AheadGCode()
 
 bool BackgroundSlicingProcess::take_ahead_gcode()
 {
-    if (!m_fff_print->is_step_done(psGCodeExport))
+    const std::unique_ptr<AheadGCode> gcode = std::move(m_taken_gcode);
+    if (!gcode || !m_fff_print->take_gcode_ahead([this, &gcode] {
+            boost::nowide::remove(m_temp_output_path.c_str());
+            if (rename_file(gcode->path, m_temp_output_path))
+                return false;
+            *m_gcode_result          = std::move(gcode->result);
+            m_gcode_result->filename = m_temp_output_path;
+            // Print::export_gcode() writes it into the result by itself, and the assignment leaves it out.
+            m_gcode_result->conflict_result = gcode->result.conflict_result;
+            return true;
+        }))
         return false;
-    const std::unique_ptr<AheadGCode> gcode = std::move(m_ahead_gcode);
-    boost::nowide::remove(m_temp_output_path.c_str());
-    if (!gcode || gcode->print != m_fff_print || rename_file(gcode->path, m_temp_output_path)) {
-        m_fff_print->invalidate_gcode_export_from_worker();
-        return false;
-    }
     BOOST_LOG_TRIVIAL(info) << "slicing ahead: G-code taken over";
-    *m_gcode_result          = std::move(gcode->result);
-    m_gcode_result->filename = m_temp_output_path;
-    // Print::export_gcode() writes it into the result by itself, and the assignment leaves it out.
-    m_gcode_result->conflict_result = gcode->result.conflict_result;
     LifecycleEventContext ctx;
     ctx.id                 = std::to_string(m_fff_print->model().id().id);
     ctx.name               = m_fff_print->get_model_name();
@@ -791,8 +791,12 @@ bool BackgroundSlicingProcess::start()
         return false;
     if (!this->idle())
         throw Slic3r::RuntimeError("Cannot start a background task, the worker thread is not idle.");
-    if (m_print == m_fff_print)
+    m_taken_gcode.reset();
+    if (m_print == m_fff_print) {
         m_fff_print->take_ahead();
+        if (m_ahead_gcode && m_ahead_gcode->print == m_fff_print)
+            m_taken_gcode = std::move(m_ahead_gcode);
+    }
     m_state = STATE_STARTED;
     m_print->set_cancel_callback([this]() { this->stop_internal(); });
     lck.unlock();

@@ -1435,12 +1435,15 @@ public:
     void process_objects_ahead();
     // Then the steps of the whole plate, with export_gcode at the end. They write the filament grouping back into the configuration, and the
     // window shows the prime tower as soon as it is calculated. So plates with a tower are left out, and hide_plate_ahead() has to
-    // follow in the thread that calls apply(): it puts all of this aside until process() finds it.
+    // follow in the thread that calls apply(): it puts all of this aside until take_ahead().
     void process_plate_ahead(const std::function<void()> &export_gcode);
     void hide_plate_ahead();
     // Makes what was calculated ahead part of the slice that the user asks for. To be called before process(), in the thread that
     // calls apply(), as apply() may read all of this while process() runs.
     void take_ahead();
+    // In place of export_gcode(): finishes the export with the G-code that was made ahead, which take_file() puts into its place.
+    // Returns false if there is none, if something has changed since take_ahead(), or if take_file() fails.
+    bool take_gcode_ahead(const std::function<bool()> &take_file);
     // Whether even the G-code has been made ahead.
     bool is_plate_ahead_finished() const { return m_plate_ahead && m_plate_ahead->hidden && m_plate_ahead->steps.test(psGCodeExport); }
     // Whether the slice that is running was not asked for. Plugins are not told of it.
@@ -1613,13 +1616,16 @@ private:
         std::vector<PrintStateBase::Warning> warnings[psCount];
     };
     std::unique_ptr<PlateAhead> m_plate_ahead;
-    // take_ahead() has found the G-code, so that process() has nothing to do unless something is invalidated in between.
-    bool m_taken_ahead { false };
+    // take_ahead() has found everything done but the export, which take_gcode_ahead() finishes. Cleared by apply() if anything changes.
+    std::atomic<bool> m_taken_ahead { false };
+    std::vector<PrintStateBase::Warning> m_taken_export_warnings;
     PlateIdentity plate_identity() const
         { return { m_plate_index, m_origin, m_plate_name, m_machine, m_no_check, m_calib_params.mode == CalibMode::Calib_None }; }
     void swap_config(SlicedConfig &other);
-    // Shows the steps that were hidden, and returns them.
+    // Shows the steps that were hidden, except the export, and returns them all.
     std::bitset<psCount> take_plate_ahead();
+    // To the step that is running.
+    void add_current_warnings(const std::vector<PrintStateBase::Warning> &warnings);
 
     void run_pipeline_hook(SlicingPipelineStepPlugin step, const PrintObject* object) {
         if (m_pipeline_plugin_active && s_slicing_pipeline_hook_fn)

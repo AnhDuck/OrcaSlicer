@@ -3640,7 +3640,7 @@ static bool reads_clock(const std::string &gcode)
         if (gcode[begin] == '{' || gcode[begin] == '[')
             ++ depth;
         else if (gcode[begin] == '}' || gcode[begin] == ']')
-            -- depth;
+            depth = std::max(depth - 1, 0); // Comments may hold brackets without a partner.
         else if (is_name(gcode[begin])) {
             while (end < gcode.size() && is_name(gcode[end]))
                 ++ end;
@@ -3674,8 +3674,6 @@ void Print::process_plate_ahead(const std::function<void()> &export_gcode)
     SlicedConfig before{m_config, m_full_print_config, m_ori_full_print_config, m_placeholder_parser, m_nozzle_group_result, m_layered_nozzle_group_result,
                         m_has_auto_filament_map_result};
     std::bitset<psCount> steps = this->take_plate_ahead();
-    // The caller did not keep the G-code, for example because it sliced another plate ahead.
-    this->invalidate_step_from_worker(psGCodeExport);
     for (int step = 0; step < int(psCount); ++ step)
         if (!this->is_step_done(PrintStep(step)))
             steps.set(step);
@@ -3691,7 +3689,28 @@ void Print::take_ahead()
 {
     for (PrintObject *object : m_objects)
         object->m_ahead_steps.reset();
-    m_taken_ahead = this->take_plate_ahead().test(psGCodeExport);
+    const bool exported = m_plate_ahead && m_plate_ahead->steps.test(psGCodeExport);
+    if (exported)
+        m_taken_export_warnings = m_plate_ahead->warnings[psGCodeExport];
+    this->take_plate_ahead();
+    m_taken_ahead = exported;
+}
+
+bool Print::take_gcode_ahead(const std::function<bool()> &take_file)
+{
+    // What apply() changes before the step is started clears the flag, and what it changes after that cancels the step.
+    if (!m_taken_ahead || !this->set_started(psGCodeExport) || !m_taken_ahead.exchange(false) || !take_file())
+        return false;
+    this->add_current_warnings(m_taken_export_warnings);
+    this->set_done(psGCodeExport);
+    return true;
+}
+
+void Print::add_current_warnings(const std::vector<PrintStateBase::Warning> &warnings)
+{
+    for (const PrintStateBase::Warning &warning : warnings)
+        if (warning.current)
+            this->active_step_add_warning(warning.level, warning.message, PrintStateBase::SlicingNotificationType(warning.message_id));
 }
 
 void Print::swap_config(SlicedConfig &other)
@@ -3746,10 +3765,8 @@ std::bitset<psCount> Print::take_plate_ahead()
     const std::unique_ptr<PlateAhead> plate = std::move(m_plate_ahead);
     this->swap_config(plate->config);
     for (int step = 0; step < int(psCount); ++ step)
-        if (plate->steps.test(step) && this->set_started(PrintStep(step))) {
-            for (const PrintStateBase::Warning &warning : plate->warnings[step])
-                if (warning.current)
-                    this->active_step_add_warning(warning.level, warning.message, PrintStateBase::SlicingNotificationType(warning.message_id));
+        if (step != psGCodeExport && plate->steps.test(step) && this->set_started(PrintStep(step))) {
+            this->add_current_warnings(plate->warnings[step]);
             this->set_done(PrintStep(step));
         }
     return plate->steps;
@@ -3812,7 +3829,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         fire_lifecycle_event(event, ctx);
     };
     tell_plugins(LifecycleEvent::SliceStarted);
-    if (m_ahead == Ahead::No && std::exchange(m_taken_ahead, false) && this->is_step_done(psGCodeExport)) {
+    if (m_ahead == Ahead::No && m_taken_ahead) {
         // Everything has been done ahead.
         tell_plugins(LifecycleEvent::SliceGeometryFinished);
         return;
@@ -4489,7 +4506,11 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             m_fake_wipe_tower.set_pos({m_config.wipe_tower_x.get_at(m_plate_index), m_config.wipe_tower_y.get_at(m_plate_index)});
             wipe_tower_opt = std::make_optional<const FakeWipeTower *>(&m_fake_wipe_tower);
         }
-        auto            conflictRes = ConflictChecker::find_inter_of_lines_in_diff_objs(m_objects, wipe_tower_opt);
+        auto            conflictRes = ConflictChecker::find_inter_of_lines_in_diff_objs(m_objects, wipe_tower_opt, [this] {
+            // The window waits for a slice ahead to stop.
+            if (m_ahead != Ahead::No)
+                this->throw_if_canceled();
+        });
         auto            endTime     = Clock::now();
         volatile double seconds     = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count() / (double) 1000;
         BOOST_LOG_TRIVIAL(info) << "gcode path conflicts check takes " << seconds << " secs.";

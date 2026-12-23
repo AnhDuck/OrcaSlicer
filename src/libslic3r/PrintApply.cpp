@@ -2399,6 +2399,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         update_apply_status(true);
     if (apply_status != APPLY_STATUS_UNCHANGED) {
         m_plate_ahead.reset();
+        m_taken_ahead = false;
         for (PrintObject *object : m_objects)
             if (object->invalidate_ahead_steps())
                 update_apply_status(true);

@@ -746,6 +746,9 @@ TEST_CASE("G-code made ahead is that of the slice that was asked for", "[Print][
         print.take_ahead();
         print.process();
         CHECK(events == 2);
+        // Not before the G-code is in its place.
+        CHECK_FALSE(print.finished());
+        CHECK(print.take_gcode_ahead([] { return true; }));
         CHECK(print.finished());
         Print other;
         other.apply(model, config);
@@ -764,6 +767,7 @@ TEST_CASE("G-code made ahead is that of the slice that was asked for", "[Print][
         CHECK(print.is_plate_ahead_finished());
         print.take_ahead();
         print.process();
+        CHECK(print.take_gcode_ahead([] { return true; }));
         CHECK(print.finished());
     }
     SECTION("Stopped before the G-code, then asked for") {
@@ -772,6 +776,18 @@ TEST_CASE("G-code made ahead is that of the slice that was asked for", "[Print][
         print.take_ahead();
         print.process();
         CHECK(print.is_step_done(psSkirtBrim));
+        CHECK_FALSE(print.take_gcode_ahead([] { return true; }));
+        CHECK_FALSE(print.finished());
+    }
+    SECTION("A setting changed after the slice was asked for") {
+        slice_ahead();
+        print.take_ahead();
+        DynamicPrintConfig changed = config;
+        // No finished step depends on it, only the G-code.
+        changed.set_deserialize_strict("machine_end_gcode", "; changed");
+        print.apply(model, changed);
+        print.process();
+        CHECK_FALSE(print.take_gcode_ahead([] { return true; }));
         CHECK_FALSE(print.finished());
     }
     SECTION("A setting changed") {
@@ -791,7 +807,10 @@ TEST_CASE("G-code made ahead is that of the slice that was asked for", "[Print][
         CHECK(print.is_plate_ahead_finished());
         print.take_ahead();
         print.process();
+        CHECK_FALSE(print.take_gcode_ahead([] { return false; }));
+        print.export_gcode(usual.string(), nullptr, nullptr);
         CHECK(print.finished());
+        CHECK(moves(ahead.string()) == moves(usual.string()));
     }
     SECTION("The object was renamed") {
         slice_ahead();
@@ -805,7 +824,7 @@ TEST_CASE("G-code made ahead is that of the slice that was asked for", "[Print][
     }
     SECTION("Custom G-code reads the clock") {
         DynamicPrintConfig changed = config;
-        changed.set_deserialize_strict("machine_start_gcode", "; second layer {if layer_num[0] > 1}{hour}{endif}");
+        changed.set_deserialize_strict("machine_start_gcode", "; second layer ]\n{if 1 > 0}{hour}{endif}");
         print.apply(model, changed);
         slice_ahead();
         CHECK_FALSE(print.is_plate_ahead_finished());

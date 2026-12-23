@@ -9,6 +9,7 @@
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 
+#include <functional>
 #include <queue>
 #include <utility>
 #include <algorithm>
@@ -150,7 +151,8 @@ using ConflictComputeOpt = std::optional<ConflictComputeResult>;
 
 struct ConflictChecker
 {
-    static ConflictResultOpt  find_inter_of_lines_in_diff_objs(PrintObjectPtrs objs, std::optional<const FakeWipeTower *> wtdptr);
+    static ConflictResultOpt  find_inter_of_lines_in_diff_objs(PrintObjectPtrs objs, std::optional<const FakeWipeTower *> wtdptr,
+                                                                const std::function<void()> &throw_if_canceled = [] {});
     static ConflictComputeOpt find_inter_of_lines(const LineWithIDs &lines);
     static ConflictComputeOpt line_intersect(const LineWithID &l1, const LineWithID &l2);
 };

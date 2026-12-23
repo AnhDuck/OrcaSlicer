@@ -243,7 +243,8 @@ ConflictComputeOpt ConflictChecker::find_inter_of_lines(const LineWithIDs &lines
 }
 
 ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectPtrs                      objs,
-                                                                    std::optional<const FakeWipeTower *> wtdptr) // find the first intersection point of lines in different objects
+                                                                    std::optional<const FakeWipeTower *> wtdptr,
+                                                                    const std::function<void()>         &throw_if_canceled) // find the first intersection point of lines in different objects
 {
     if (objs.empty() && !wtdptr) { return {}; }
     
@@ -268,6 +269,7 @@ ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectP
         conflictQueue.emplace_back_bucket(std::move(wtels), wtdptr.value(), {wtdptr.value()->plate_origin.x(), wtdptr.value()->plate_origin.y()});
     }
     for (PrintObject *obj : objs) {
+        throw_if_canceled();
         auto layers = getAllLayersExtrusionPathsFromObject(obj);
         // Orca: check for collisions between all instances
         const auto& instances = obj->instances();
@@ -287,6 +289,7 @@ ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectP
     std::vector<LineWithIDs> layersLines;
     std::vector<float>       bottomZs;
     while (conflictQueue.valid()) {
+        throw_if_canceled();
         LineWithIDs lines = conflictQueue.getCurLines();
         float curBottomZ = conflictQueue.getCurrBottomZ();
         bottomZs.push_back(curBottomZ);
@@ -298,6 +301,7 @@ ConflictResultOpt ConflictChecker::find_inter_of_lines_in_diff_objs(PrintObjectP
     std::vector<ConflictComputeOpt> conflicts(layersLines.size());
     tbb::parallel_for(tbb::blocked_range<size_t>(0, layersLines.size()), [&](const tbb::blocked_range<size_t> &range) {
         for (size_t i = range.begin(); i < range.end(); i++) {
+            throw_if_canceled();
             conflicts[i] = find_inter_of_lines(layersLines[i]);
             if (conflicts[i].has_value())
                 break;
