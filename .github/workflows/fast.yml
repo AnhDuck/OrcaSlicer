@@ -19,7 +19,7 @@ concurrency:
 env:
   # The official commit this fork is based on. Its program is what ours is compared with.
   BASE: 15cba7c8e49d787b4c0f152519bd4d74741161b0
-  CCACHE_MAXSIZE: 2500M
+  CCACHE_MAXSIZE: 1500M
 
 jobs:
   private:
@@ -166,7 +166,7 @@ jobs:
         with:
           name: OrcaSlicer-fast-win-x64
           path: build/OrcaSlicer
-          retention-days: 5
+          retention-days: 2
       # CMakeFiles holds only object files, which ctest never reads.
       - if: matrix.which == 'ours'
         shell: pwsh
@@ -203,3 +203,46 @@ jobs:
           tar -xf build_tests.tar
           # Every fourth test, beginning with this part's number
           ctest --test-dir build/tests -C Release -LE "NotWorking|RequiresApp" -I ${{ matrix.part }},,4 --no-tests=error --output-on-failure -j 4
+
+  sweep:
+    name: Same G-code ${{ matrix.part }} of 4
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            tests/data
+            resources/profiles/BBL
+      - uses: actions/cache/restore@v6
+        with:
+          path: build/OrcaSlicer
+          key: fast-official-win-x64-${{ env.BASE }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: OrcaSlicer-fast-win-x64
+          path: ours
+      - run: python scripts/fast_sweep.py build/OrcaSlicer/orca-slicer.exe ours/orca-slicer.exe sweep ${{ matrix.part }} 4
+
+  # Artifacts count against a small quota, and nobody needs the compiled tests once they have passed.
+  clean:
+    name: Delete the compiled tests
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "tests-win-x64") | .id' |
+            xargs -r -I{} gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/{}"
