@@ -3685,8 +3685,6 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             const ModelVolume &model_volume2 = *model_obj2->volumes[index];
             if (model_volume1.type() != model_volume2.type())
                 return false;
-            if (model_volume1.mesh_ptr() != model_volume2.mesh_ptr())
-                return false;
             if (!(model_volume1.get_transformation() == model_volume2.get_transformation()))
                 return false;
             has_extruder1 = model_volume1.config.has("extruder");
@@ -3706,6 +3704,11 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 model_volume1.painted_modifier_depth != model_volume2.painted_modifier_depth)
                 return false;
             if (model_volume1.config.get() != model_volume2.config.get())
+                return false;
+            // Copies loaded from a project hold meshes of their own.
+            if (model_volume1.mesh_ptr() != model_volume2.mesh_ptr()
+                && (model_volume1.mesh().its.indices != model_volume2.mesh().its.indices
+                    || model_volume1.mesh().its.vertices != model_volume2.mesh().its.vertices))
                 return false;
         }
         //if (!object1->config().equals(object2->config()))

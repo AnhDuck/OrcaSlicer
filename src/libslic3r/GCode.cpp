@@ -5394,7 +5394,8 @@ static std::vector<AvoidCrossingPerimeters::LayerOutlinesPtr> precompute_travel_
     std::vector<AvoidCrossingPerimeters::LayerOutlinesPtr> out;
     for (const GCode::LayerToPrint &layer : layers)
         for (const Layer *l : { static_cast<const Layer *>(layer.object_layer), static_cast<const Layer *>(layer.support_layer) })
-            if (l != nullptr && l->has_extrusions())
+            // Copies of an object may share its layers.
+            if (l != nullptr && l->has_extrusions() && std::none_of(out.begin(), out.end(), [l](const auto &outlines) { return outlines->layer == l; }))
                 out.emplace_back(std::make_shared<const AvoidCrossingPerimeters::LayerOutlines>(*l));
     return out;
 }

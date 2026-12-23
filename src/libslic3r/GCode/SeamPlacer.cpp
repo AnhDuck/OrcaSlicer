@@ -2468,6 +2468,11 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
         object.precise_seam_weak_volumes,
         object.seam_data->has_precise_seam_strong_volumes,
         po->model_object());
+    // place_seam() looks up shared layers by the object that owns them. Precise Seam still counts every copy's modifiers.
+    if (po->get_shared_object() != nullptr && object.precise_seam_strong_volumes.empty() && object.precise_seam_weak_volumes.empty()) {
+      objects.pop_back();
+      continue;
+    }
     // Workers only set the usage flags. Several print objects of one model object share volumes, and
     // try_emplace keeps what earlier ones recorded.
     for (const ModelVolume* vol : object.precise_seam_strong_volumes)
