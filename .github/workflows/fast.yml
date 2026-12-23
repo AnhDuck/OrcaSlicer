@@ -8,6 +8,10 @@ on:
     branches: ['fast-*', main]
     paths-ignore: ['docs/**', '**.md', '.claude/**']
   workflow_dispatch:
+    inputs:
+      repeat:
+        description: Slice only this project of the sweep, over and over, to find a rare fault
+        default: ''
 
 permissions:
   contents: read
@@ -167,6 +171,13 @@ jobs:
           name: OrcaSlicer-fast-win-x64
           path: build/OrcaSlicer
           retention-days: 2
+      # Names for the addresses in a crash
+      - if: matrix.which == 'ours'
+        uses: actions/upload-artifact@v7
+        with:
+          name: symbols-win-x64
+          path: build/src/Release/OrcaSlicer.pdb
+          retention-days: 1
       # CMakeFiles holds only object files, which ctest never reads.
       - if: matrix.which == 'ours'
         shell: pwsh
@@ -205,12 +216,12 @@ jobs:
           ctest --test-dir build/tests -C Release -LE "NotWorking|RequiresApp" -I ${{ matrix.part }},,4 --no-tests=error --output-on-failure -j 4
 
   sweep:
-    name: Same G-code ${{ matrix.part }} of 4
+    name: Same G-code ${{ matrix.part }}${{ inputs.repeat && ' repeated' || ' of 4' }}
     needs: build
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: ${{ fromJSON(inputs.repeat && '[1,2,3,4,5,6,7,8,9,10]' || '[1,2,3,4]') }}
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -231,7 +242,22 @@ jobs:
         with:
           name: OrcaSlicer-fast-win-x64
           path: ours
-      - run: python scripts/fast_sweep.py build/OrcaSlicer/orca-slicer.exe ours/orca-slicer.exe sweep ${{ matrix.part }} 4
+      # A crash leaves the stacks of all threads and what they point to.
+      - shell: pwsh
+        run: |
+          $key = New-Item -Force "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\orca-slicer.exe"
+          $key | New-ItemProperty -Name DumpFolder -Value "$env:GITHUB_WORKSPACE\dumps" | Out-Null
+          $key | New-ItemProperty -Name DumpType -Value 0 -PropertyType DWord | Out-Null
+          $key | New-ItemProperty -Name CustomDumpFlags -Value 0x1041 -PropertyType DWord | Out-Null
+          $key | New-ItemProperty -Name DumpCount -Value 2 -PropertyType DWord | Out-Null
+      - run: python scripts/fast_sweep.py build/OrcaSlicer/orca-slicer.exe ours/orca-slicer.exe sweep ${{ inputs.repeat && format('{0} 150', inputs.repeat) || format('{0} 4', matrix.part) }}
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dumps-${{ matrix.part }}
+          path: dumps
+          retention-days: 1
+          if-no-files-found: ignore
 
   # Artifacts count against a small quota, and nobody needs the compiled tests once they have passed.
   clean:

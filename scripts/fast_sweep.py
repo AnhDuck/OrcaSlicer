@@ -5,7 +5,9 @@ a time, the other draws several at random, always the same ones for the same num
 
   fast.py sweep LABEL                              on the own computer, with the settings of an own project
   fast_sweep.py OFFICIAL OURS FOLDER PART PARTS    on GitHub, with the settings of system presets: every PARTS-th project, from PART (1, 2...)
+  fast_sweep.py OFFICIAL OURS FOLDER NAME ROUNDS   one project over and over: how often each program gives which result
 """
+import collections
 import concurrent.futures
 import hashlib
 import json
@@ -339,8 +341,17 @@ def public_base(program, folder):
 
 if __name__ == "__main__":
     official, ours, folder = (Path(x).resolve() for x in sys.argv[1:4])
-    part, parts = map(int, sys.argv[4:6])
     every = list(projects(public_base(official, folder), folder / "projects"))
+    if not sys.argv[4].isdigit():
+        path = next(path for name, _, path in every if name == sys.argv[4])
+        bad = False
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            for program in (ours, official):
+                seen = collections.Counter(pool.map(lambda i: slice_plate(program, path, folder / f"repeat-{i}"), range(int(sys.argv[5]))))
+                print(program.parent.name, {f"{code & 0xFFFFFFFF:#x} {digest}": count for (code, digest), count in seen.items()}, flush=True)
+                bad |= len(seen) > 1
+        sys.exit(bad)
+    part, parts = map(int, sys.argv[4:6])
     # The plain projects come first, so each part has some to tell whether its settings have an effect.
     if compare(official, ours, "ours", every[part - 1::parts], folder, 2, {}):
         sys.exit(1)
