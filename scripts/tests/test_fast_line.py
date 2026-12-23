@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -23,10 +24,15 @@ class Line(unittest.TestCase):
         (self.work / "bench").mkdir()
         (self.work / "bench/build.py").write_text("import sys\nprint('compiled', *sys.argv[1:])\nsys.exit(3)")
 
-    def build(self):
+    def start(self):
         env = {**os.environ, "FAST_WORK": str(self.work), "RAMQ_HOME": str(self.home)}
         env.pop("FAST_LINE_WAITED", None)
-        return subprocess.run([sys.executable, str(FAST), "build", "--all", "OrcaSlicer"], env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.Popen([sys.executable, str(FAST), "build", "--all", "OrcaSlicer"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def build(self):
+        job = self.start()
+        out, err = job.communicate(timeout=60)
+        return subprocess.CompletedProcess(job.args, job.returncode, out, err)
 
     def test_a_build_waits_in_line_while_it_holds_the_lock(self):
         self.home.mkdir()
@@ -35,6 +41,22 @@ class Line(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout.split()), (3, ["compiled", "OrcaSlicer"]), done.stderr)
         asked = json.loads((self.home / "ramq.py.asked").read_text())
         self.assertEqual(asked[:5], ["run", "--kind", "orca-build", "--label", "OrcaSlicer build OrcaSlicer"])
+
+    def test_killing_the_job_that_holds_the_lock_ends_its_build(self):
+        self.home.mkdir()
+        (self.home / "ramq.py").write_text(LINE)
+        beat = self.work / "beat"
+        (self.work / "bench/build.py").write_text(f"import time\nwhile True: open({str(beat)!r}, 'a').write('x'); time.sleep(.05)")
+        job = self.start()
+        end = time.monotonic() + 20
+        while not beat.exists() and time.monotonic() < end:
+            time.sleep(.05)
+        job.kill()
+        job.communicate()
+        time.sleep(.5)
+        size = beat.stat().st_size
+        time.sleep(.5)
+        self.assertEqual(beat.stat().st_size, size)
 
     def test_a_removed_line_stops_the_build_and_a_pc_without_one_builds(self):
         self.assertEqual(self.build().returncode, 3)

@@ -104,10 +104,11 @@ def build(targets, **settings):
 
 
 def refuse_long_build(targets):
-    """Editing a header that the whole program includes rebuilds code that has nothing to do with slicing."""
+    """Editing a header that the whole program includes rebuilds code that has nothing to do with slicing.
+    Returns how many files the build compiles, or None before the first one."""
     ninja = WORK / "tools/py/Scripts/ninja.exe"
     if not (ninja.exists() and (BUILD / "build-Release.ninja").exists()):
-        return
+        return None
     plan = subprocess.run([str(ninja), "-C", str(BUILD), "-f", "build-Release.ninja", "-n", *targets], capture_output=True, text=True,
                           stdin=subprocess.DEVNULL, creationflags=HIDDEN).stdout
     files = [line for line in plan.splitlines() if "Building C" in line]
@@ -117,6 +118,7 @@ def refuse_long_build(targets):
         sys.exit(f"fast.py: this would compile {len(files)} files, {window} of them window code, which takes over half an hour by day.\n"
                  "Keep the change out of headers that the whole program includes, such as GCodeWriter.hpp, Extruder.hpp, Point.hpp or\n"
                  "PrintConfig.hpp. If that is impossible, collect such changes for one build at night: fast.py build --all")
+    return len(files)
 
 
 def quick():
@@ -351,13 +353,15 @@ def main():
         fast_limits.CHOICE.write_text(args.names[0])
         return 0
     with contextlib.nullcontext() if fast_line.waited() else OneJob():
-        code = fast_line.start(args.job, args.names)
-        if code is not None:
-            return code
+        if not fast_line.waited():
+            files = refuse_long_build(args.names or PROGRAM) if args.job == "build" and not args.all else None
+            begun = args.job == "quick" and (WORK / f"build-quick{TREE}/build.ninja").exists()
+            size = f"under {2 ** files.bit_length()} files" if files is not None else "changes" if begun else "everything"
+            code = fast_line.start(args.job, args.names, size)
+            if code is not None:
+                return code
         fast_limits.apply()
         if args.job == "build":
-            if not args.all:
-                refuse_long_build(args.names or PROGRAM)
             return build(args.names or PROGRAM)
         if args.job == "quick":
             return quick()
