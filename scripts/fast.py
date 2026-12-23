@@ -1,6 +1,7 @@
 """The one tool for building and measuring this fork. It starts no shells, and only one job runs at a time.
 
-  fast.py build [TARGET...]            compile (default: OrcaSlicer), print the errors and the time taken
+  fast.py build [TARGET...] [--all]    compile (default: OrcaSlicer), print the errors and the time taken. Refuses to compile
+                                       more than 100 files without --all
   fast.py quick                        compile with precompiled headers and put the program into builds/quick: only for trying
                                        and timing an idea, because its exceptions can crash (llvm/llvm-project#53486)
   fast.py deps PACKAGE...              build these dependencies, for those that changed since the ones in FAST_WORK/deps
@@ -72,6 +73,8 @@ class OneJob:
         self.note.unlink(missing_ok=True)
         self.file.close()
 
+# A change to the slicing code alone compiles about a dozen files, one to GCodeWriter.hpp 468.
+MOST_FILES = 100
 
 def refuse_shell_wrapper():
     """A shell loop around this tool is how the machine filled up with bash processes."""
@@ -96,6 +99,22 @@ def build(targets, **settings):
             shown += 1
     print(lines[-1] if lines else "no output", flush=True)
     return code
+
+
+def refuse_long_build(targets):
+    """Editing a header that the whole program includes rebuilds code that has nothing to do with slicing."""
+    ninja = WORK / "tools/py/Scripts/ninja.exe"
+    if not (ninja.exists() and (BUILD / "build-Release.ninja").exists()):
+        return
+    plan = subprocess.run([str(ninja), "-C", str(BUILD), "-f", "build-Release.ninja", "-n", *targets], capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL, creationflags=HIDDEN).stdout
+    files = [line for line in plan.splitlines() if "Building C" in line]
+    print(f"{len(files)} files to compile", flush=True)
+    if len(files) > MOST_FILES:
+        window = sum("slic3r_gui" in line for line in files)
+        sys.exit(f"fast.py: this would compile {len(files)} files, {window} of them window code, which takes over half an hour by day.\n"
+                 "Keep the change out of headers that the whole program includes, such as GCodeWriter.hpp, Extruder.hpp, Point.hpp or\n"
+                 "PrintConfig.hpp. If that is impossible, collect such changes for one build at night: fast.py build --all")
 
 
 def quick():
@@ -287,6 +306,7 @@ def main():
     parser.add_argument("job", choices=["build", "quick", "deps", "install", "check", "sweep", "repeat", "compare", "profile", "test", "limit"])
     parser.add_argument("names", nargs="*")
     parser.add_argument("-n", type=int, default=3)
+    parser.add_argument("--all", action="store_true", help="build, however many files that compiles")
     args, rest = parser.parse_known_args()
     if args.job != "test":
         if any(x.startswith("-") for x in rest):
@@ -304,6 +324,8 @@ def main():
     with OneJob():
         fast_limits.apply()
         if args.job == "build":
+            if not args.all:
+                refuse_long_build(args.names or PROGRAM)
             return build(args.names or PROGRAM)
         if args.job == "quick":
             return quick()
