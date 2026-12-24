@@ -3688,7 +3688,7 @@ void Print::resume_plate_ahead()
 void Print::process_plate_ahead(const std::function<void()> &export_gcode)
 {
     if (m_objects.empty() || m_pipeline_plugin_active || m_config.belt_printer.value || m_config.nozzle_diameter.size() != 1 ||
-        m_config.print_sequence != PrintSequence::ByLayer || m_calib_params.mode != CalibMode::Calib_None)
+        m_calib_params.mode != CalibMode::Calib_None)
         return;
     if (!m_plate_ahead) {
         const std::bitset<psCount> unfinished = this->unfinished_steps();
@@ -3793,8 +3793,8 @@ void Print::hide_plate_ahead()
     if (!m_plate_ahead || m_plate_ahead->hidden)
         return;
     m_plate_ahead->hidden = true;
-    // The filament grouping is written by psWipeTower, which other steps can only follow.
-    const bool grouped = this->is_step_done(psWipeTower);
+    // The filament grouping is written by psWipeTower, or by psSkirtBrim if the objects are printed one by one. Other steps can only follow it.
+    const bool grouped = this->is_step_done(psWipeTower) && (m_config.print_sequence != PrintSequence::ByObject || this->is_step_done(psSkirtBrim));
     if (!grouped) {
         // _make_wipe_tower() adds layers without an ID to this object, which the next tool ordering would take for those of the supports.
         PrintObject &object = *m_objects.front();

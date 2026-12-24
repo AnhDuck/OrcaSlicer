@@ -1056,13 +1056,17 @@ TEST_CASE("G-code made ahead is the same after a stop in the middle of any step"
 {
     using Clock = std::chrono::steady_clock;
     // With a tower, a second object floats above the first, where the tower adds layers to the supports.
-    const bool tower = GENERATE(false, true);
-    CAPTURE(tower);
-    const DynamicPrintConfig settings = multifilament_config(tower ? 2 : 1, {{"enable_support", "1"},      {"enable_arc_fitting", "1"},
+    const std::string plate = GENERATE(as<std::string>{}, "one object", "tower", "by object");
+    CAPTURE(plate);
+    const bool tower = plate == "tower";
+    const bool several = plate != "one object";
+    const DynamicPrintConfig settings = multifilament_config(several ? 2 : 1, {{"enable_support", "1"},      {"enable_arc_fitting", "1"},
                                                                             {"enable_prime_tower", tower}, {"support_top_z_distance", tower ? "1" : "0.2"},
                                                                             {"wipe_tower_x", "50"},       {"wipe_tower_y", "50"},
                                                                             {"resolution", "0.012"},      {"ironing_type", "top"},
-                                                                            {"layer_height", "0.1"},      {"support_type", "normal(auto)"}});
+                                                                            {"layer_height", "0.1"},      {"support_type", "normal(auto)"},
+                                                                            {"print_sequence", plate == "by object" ? "by object" : "by layer"},
+                                                                            {"skirt_loops", "1"},         {"filament_map_mode", "Auto For Flush"}});
     TriangleMesh mesh = make_cylinder(12., 6., PI / 90.);
     TriangleMesh head = make_cylinder(20., 4., PI / 90.);
     head.translate(0.f, 0.f, 6.f);
@@ -1075,9 +1079,9 @@ TEST_CASE("G-code made ahead is the same after a stop in the middle of any step"
         Print               print;
         const std::vector<std::vector<ConfigBase::SetDeserializeItem>> extruders{{{"extruder", "1"}}, {{"extruder", "2"}}};
         std::vector<TriangleMesh> meshes{mesh};
-        if (tower)
+        if (several)
             meshes.emplace_back(make_cube(10., 10., 2.));
-        init_print(std::move(meshes), print, model, settings, tower ? &extruders : nullptr);
+        init_print(std::move(meshes), print, model, settings, several ? &extruders : nullptr);
         config = print.full_print_config();
         if (tower) {
             ModelInstance &floating = *model.objects[1]->instances.front();
