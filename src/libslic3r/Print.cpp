@@ -3695,7 +3695,7 @@ void Print::drop_plate_ahead()
         if (finished(posSimplifyPath) || finished(posSimplifyInfill))
             object->invalidate_step(posPerimeters);
         if (finished(posSimplifySupportPath) || tower_layers)
-            object->invalidate_step(posSupportMaterial);
+            object->invalidate_supports();
         object->update_slicing_parameters();
     }
     m_plate_ahead.reset();
@@ -3818,7 +3818,7 @@ void Print::hide_plate_ahead()
             if (stopped({posPrepareInfill, posIroning, posContouring, posSimplifyPath, posSimplifyInfill}))
                 object->invalidate_step(posPerimeters);
             if (stopped({posSimplifySupportPath}))
-                object->invalidate_step(posSupportMaterial);
+                object->invalidate_supports();
             object->update_slicing_parameters();
         }
     }

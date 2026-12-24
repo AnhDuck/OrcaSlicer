@@ -577,6 +577,8 @@ public:
     bool                    invalidate_all_steps();
     // Invalidates what process_objects_ahead() calculated. Returns whether there was anything.
     bool                    invalidate_ahead_steps();
+    // To calculate the supports again without a change of the settings.
+    void                    invalidate_supports();
     // Invalidate steps based on a set of parameters changed.
     // It may be called for both the PrintObjectConfig and PrintRegionConfig.
     bool                    invalidate_state_by_config_options(

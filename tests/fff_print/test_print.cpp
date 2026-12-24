@@ -2041,7 +2041,9 @@ TEST_CASE("G-code made ahead is not used after the plate check has changed the o
     ScopedTemporaryFile ahead(".gcode"), usual(".gcode");
     Print               print;
     Model               model;
-    // The skirt goes round the supports of the wide caps, whose curves are simplified after it.
+    // The skirt goes round the supports of the wide caps, whose curves are simplified after it. Without supports the caps are overhangs for the auto lift.
+    const bool supports = GENERATE(true, false);
+    CAPTURE(supports);
     const auto mushroom = [](double x, double height) {
         TriangleMesh mesh = make_cylinder(8., height - 4., PI / 180.);
         TriangleMesh cap  = make_cylinder(20., 4., PI / 180.);
@@ -2052,7 +2054,7 @@ TEST_CASE("G-code made ahead is not used after the plate check has changed the o
     };
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({{"print_sequence", "by object"}, {"extruder_clearance_height_to_rod", 25}, {"skirt_loops", 2},
-                                   {"enable_support", 1}, {"support_type", "normal(auto)"}, {"support_style", "snug"}, {"resolution", 0.05}, {"layer_change_gcode", "G92 E0\n"}});
+                                   {"enable_support", supports}, {"support_type", "normal(auto)"}, {"support_style", "snug"}, {"z_hop_types", "Auto Lift"}, {"resolution", 0.05}, {"layer_change_gcode", "G92 E0\n"}});
     init_print({mushroom(40., 30.), mushroom(150., 10.)}, print, model, config, nullptr, /*arrange=*/false);
     config = print.full_print_config();
     print.apply(model, config);
