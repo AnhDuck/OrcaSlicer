@@ -12,6 +12,7 @@
 #include <cstdint>
 #include "../include/Types.hpp"
 #include <array>
+#include <atomic>
 #include "../include/PathVertex.hpp"
 #include "Bitset.hpp"
 #include "../include/ColorPrint.hpp"
@@ -29,6 +30,11 @@
 #include <type_traits>
 #include <vector>
 #include <utility>
+
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/parallel_invoke.h>
+#include <tbb/task_arena.h>
 
 namespace libvgcode {
 
@@ -72,6 +78,30 @@ static float round_to_bin(const float value)
     double a = value * scale[i];
     assert(std::abs(a) < double(std::numeric_limits<int64_t>::max()));
     return fast_round_up<int64_t>(a) * invscale[i];
+}
+
+// Vertices per task. A multiple of the bits in a block of BitSet, so that no two tasks write to the same block.
+static constexpr size_t VERTICES_PER_TASK = 8192;
+
+// Runs the functions in parallel. Isolated, so that the thread of the window does not take up a task of a slice while it waits.
+template<class... Funcs>
+static void run_in_parallel(const Funcs&... funcs)
+{
+    tbb::this_task_arena::isolate([&]() { tbb::parallel_invoke(funcs...); });
+}
+
+// Calls func(i) for each i in [0, count), in parallel.
+template<class Func>
+static void parallel_for_vertices(size_t count, const Func& func)
+{
+    tbb::this_task_arena::isolate([&]() {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, (count + VERTICES_PER_TASK - 1) / VERTICES_PER_TASK, 1),
+            [count, &func](const tbb::blocked_range<size_t>& range) {
+                const size_t end = std::min(range.end() * VERTICES_PER_TASK, count);
+                for (size_t i = range.begin() * VERTICES_PER_TASK; i < end; ++i)
+                    func(i);
+            });
+    });
 }
 
 static Mat4x4 inverse(const Mat4x4& m)
@@ -1054,6 +1084,7 @@ static bool is_joint(const std::vector<PathVertex>& vertices, size_t i)
     return before && after;
 }
 
+// With update_bitset all the bits of valid_lines_bitset have to be set.
 static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, float travels_radius, float wipes_radius, BitSet<>& valid_lines_bitset,
     std::vector<Vec4>* positions = nullptr, std::vector<Vec4>* heights_widths_angles = nullptr, bool update_bitset = false) {
   static constexpr const Vec3 ZERO = { 0.0f, 0.0f, 0.0f };
@@ -1065,13 +1096,13 @@ static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, floa
         return;
 
     if (positions != nullptr)
-        positions->reserve(vertices.size());
+        positions->resize(vertices.size());
     if (heights_widths_angles != nullptr)
-        heights_widths_angles->reserve(vertices.size());
-    for (size_t i = 0; i < vertices.size(); ++i) {
+        heights_widths_angles->resize(vertices.size());
+    parallel_for_vertices(vertices.size(), [&](size_t i) {
         const PathVertex& v = vertices[i];
         const EMoveType move_type = v.type;
-        const bool prev_line_valid = i > 0 && valid_lines_bitset[i - 1];
+        const bool prev_line_valid = i > 0 && is_line(vertices, i - 1);
         const Vec3 prev_line = prev_line_valid ? v.position - vertices[i - 1].position : ZERO;
         const bool this_line_valid = is_line(vertices, i);
         const Vec3 this_line = this_line_valid ? vertices[i + 1].position - v.position : ZERO;
@@ -1093,7 +1124,7 @@ static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, floa
             if (move_type == EMoveType::Extrude)
                 // push down extrusion vertices by half height to render them at the right z
                 position[2] -= 0.5f * v.height;
-            positions->emplace_back(position);
+            (*positions)[i] = position;
         }
 
         if (heights_widths_angles != nullptr) {
@@ -1121,10 +1152,10 @@ static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, floa
 
             // the last component is a dummy float to comply with GL_RGBA32F format
             // ORCA: Pass bias to shader
-            heights_widths_angles->push_back({ height, width,
-                std::atan2(prev_line[0] * this_line[1] - prev_line[1] * this_line[0], dot(prev_line, this_line)), bias });
+            (*heights_widths_angles)[i] = { height, width,
+                std::atan2(prev_line[0] * this_line[1] - prev_line[1] * this_line[0], dot(prev_line, this_line)), bias };
         }
-    }
+    });
 }
 
 void ViewerImpl::load(GCodeInputData&& gcode_data)
@@ -1144,7 +1175,21 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
 
     m_settings.spiral_vase_mode = gcode_data.spiral_vase_mode;
 
-    m_extrusions_box = get_bounding_box({ EMoveType::Extrude });
+    // reset segments visibility bitset
+    m_valid_lines_bitset = BitSet<>(m_vertices.size());
+    m_valid_lines_bitset.setAll();
+
+    // buffers to send to gpu
+    // the last component is a dummy float to comply with GL_RGBA32F format
+    std::vector<Vec4> positions;
+    std::vector<Vec4> heights_widths_angles;
+
+    // Each of these only reads the vertices and writes data of its own.
+    run_in_parallel([&]() {
+        m_extrusions_box = get_bounding_box({ EMoveType::Extrude });
+    }, [&]() {
+        extract_pos_and_or_hwa(m_vertices, m_travels_radius, m_wipes_radius, m_valid_lines_bitset, &positions, &heights_widths_angles, true);
+    }, [&]() {
     for (size_t i = 0; i < m_vertices.size(); ++i) {
         const PathVertex& v = m_vertices[i];
 
@@ -1188,11 +1233,13 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
         }
     }
+    });
 
     // Populate layer_duration for each vertex from the accumulated layer times
-    for (PathVertex& v : m_vertices) {
+    parallel_for_vertices(m_vertices.size(), [&](size_t i) {
+        PathVertex& v = m_vertices[i];
         v.layer_duration = m_layers.get_layer_time(m_settings.time_mode, static_cast<size_t>(v.layer_id));
-    }
+    });
 
     // Index of the first vertex of each layer, walked back to front so that a layer with no
     // vertex of its own inherits the next layer's index and the array stays non-decreasing.
@@ -1235,20 +1282,8 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
     m_options.erase(std::unique(m_options.begin(), m_options.end()), m_options.end());
     m_options.shrink_to_fit();
 
-    // reset segments visibility bitset
-    m_valid_lines_bitset = BitSet<>(m_vertices.size());
-    m_valid_lines_bitset.setAll();
-
     if (m_settings.time_mode != ETimeMode::Normal && m_total_time[static_cast<size_t>(m_settings.time_mode)] == 0.0f)
         m_settings.time_mode = ETimeMode::Normal;
-
-    // buffers to send to gpu
-    // the last component is a dummy float to comply with GL_RGBA32F format
-    std::vector<Vec4> positions;
-    std::vector<Vec4> heights_widths_angles;
-    positions.reserve(m_vertices.size());
-    heights_widths_angles.reserve(m_vertices.size());
-    extract_pos_and_or_hwa(m_vertices, m_travels_radius, m_wipes_radius, m_valid_lines_bitset, &positions, &heights_widths_angles, true);
 
     if (!positions.empty()) {
 #ifdef ENABLE_OPENGL_ES
@@ -1541,13 +1576,15 @@ void ViewerImpl::update_colors()
     // care of in the shaders, see set_layer_colors(). That is to avoid the need to recalculate
     // the "normal" color on every slider move.
     const bool had_translucent_colors = m_has_translucent_colors;
-    m_has_translucent_colors = false;
-    for (size_t i = 0; i < m_vertices.size(); ++i) {
+    std::atomic<bool> has_translucent_colors{ false };
+    parallel_for_vertices(m_vertices.size(), [&](size_t i) {
         const Color color = get_vertex_color(m_vertices[i]);
         const uint8_t alpha = get_vertex_alpha(m_vertices[i]);
         m_vertices_colors[i] = { color[0], color[1], color[2], alpha };
-        m_has_translucent_colors |= alpha < 255;
-    }
+        if (alpha < 255)
+            has_translucent_colors.store(true, std::memory_order_relaxed);
+    });
+    m_has_translucent_colors = has_translucent_colors;
 
     update_colors_texture();
     m_settings.update_colors = false;
@@ -2348,21 +2385,28 @@ void ViewerImpl::update_color_ranges()
     m_layer_time_range[0].reset(); // ColorRange::EType::Linear
     m_layer_time_range[1].reset(); // ColorRange::EType::Logarithmic
 
-    for (size_t i = 0; i < m_vertices.size(); i++) {
-        const PathVertex& v = m_vertices[i];
+    // The number of values that a range counts depends on their order, so each range is updated by one task.
+    run_in_parallel([this]() {
+    for (const PathVertex& v : m_vertices) {
+        if (v.is_extrusion() && (!v.is_custom_gcode() || m_settings.extrusion_roles_visibility[size_t(EGCodeExtrusionRole::Custom)])) {
+            m_width_range.update(round_to_bin(v.width));
+            m_volumetric_rate_range.update(round_to_bin(v.volumetric_rate()));
+            m_actual_volumetric_rate_range.update(round_to_bin(v.actual_volumetric_rate()));
+        }
+    }
+    }, [this]() {
+    for (const PathVertex& v : m_vertices) {
         if (v.is_extrusion()) {
             m_height_range.update(round_to_bin(v.height));
-            if (!v.is_custom_gcode() || m_settings.extrusion_roles_visibility[size_t(EGCodeExtrusionRole::Custom)]) {
-                m_width_range.update(round_to_bin(v.width));
-                m_volumetric_rate_range.update(round_to_bin(v.volumetric_rate()));
-                m_actual_volumetric_rate_range.update(round_to_bin(v.actual_volumetric_rate()));
-            }
             m_fan_speed_range.update(round_to_bin(v.fan_speed));
             m_temperature_range.update(round_to_bin(v.temperature));
             // ORCA: Add Pressure Advance visualization support
             if (v.pressure_advance >= 0.0f)
                 m_pressure_advance_range.update(v.pressure_advance);
         }
+    }
+    }, [this]() {
+    for (const PathVertex& v : m_vertices) {
         if ((v.is_travel() && m_settings.options_visibility[size_t(EOptionType::Travels)]) ||
             (v.is_wipe() && m_settings.options_visibility[size_t(EOptionType::Wipes)]) ||
              v.is_extrusion()) {
@@ -2374,6 +2418,7 @@ void ViewerImpl::update_color_ranges()
             m_jerk_range.update(v.jerk);
         }
     }
+    });
 
     const std::vector<float> times = m_layers.get_times(m_settings.time_mode);
     for (size_t i = 0; i < m_layer_time_range.size(); ++i) {

@@ -73,6 +73,8 @@ if (WIN32)
     endforeach()
 endif ()
 
+target_link_libraries(libvgcode PRIVATE TBB::tbb)
+
 # glad includes
 if (EMSCRIPTEN OR SLIC3R_OPENGL_ES)
     target_include_directories(libvgcode PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/glad/include)
