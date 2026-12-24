@@ -1636,8 +1636,8 @@ private:
     std::vector<PrintStateBase::Warning> m_taken_export_warnings;
     PlateIdentity m_taken_plate;
     PlateIdentity plate_identity() const;
-    // The supports are to be calculated again if _make_wipe_tower() has added layers to them.
-    void drop_tower_layers();
+    // Together with what the steps of the plate have changed in the objects, and the simplification of the paths after them.
+    void drop_plate_ahead();
     std::bitset<psCount> unfinished_steps();
     void swap_config(SlicedConfig &other);
     void swap_tower(Tower &other);

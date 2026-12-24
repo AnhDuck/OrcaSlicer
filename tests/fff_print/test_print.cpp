@@ -2041,7 +2041,21 @@ TEST_CASE("G-code made ahead is not used after the plate check has changed the o
     ScopedTemporaryFile ahead(".gcode"), usual(".gcode");
     Print               print;
     Model               model;
-    place_boxes_in_one_y_band({ 30, 10 }, print, model);
+    // The skirt goes round the supports of the wide caps, whose curves are simplified after it.
+    const auto mushroom = [](double x, double height) {
+        TriangleMesh mesh = make_cylinder(8., height - 4., PI / 180.);
+        TriangleMesh cap  = make_cylinder(20., 4., PI / 180.);
+        cap.translate(0.f, 0.f, float(height - 4.));
+        mesh.merge(cap);
+        mesh.translate(float(x), 100.f, 0.f);
+        return mesh;
+    };
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"print_sequence", "by object"}, {"extruder_clearance_height_to_rod", 25}, {"skirt_loops", 2},
+                                   {"enable_support", 1}, {"support_type", "normal(auto)"}, {"support_style", "snug"}, {"resolution", 0.05}, {"layer_change_gcode", "G92 E0\n"}});
+    init_print({mushroom(40., 30.), mushroom(150., 10.)}, print, model, config, nullptr, /*arrange=*/false);
+    config = print.full_print_config();
+    print.apply(model, config);
     // As in a plate that is not checked again after an object was moved: in the order of the list.
     sort_object_instances_by_model_order(print, true);
     const auto slice_ahead = [&] {
@@ -2052,27 +2066,33 @@ TEST_CASE("G-code made ahead is not used after the plate check has changed the o
         CHECK(print.is_plate_ahead_finished());
     };
     slice_ahead();
-    print.validate();
+    const std::string list_order = repeatable_gcode(ahead.string());
+    const StringObjectException error = print.validate();
+    INFO(error.string);
+    CHECK(error.string.empty());
     CHECK_FALSE(print.is_plate_ahead_finished());
+    {
+        Print other;
+        other.apply(model, config);
+        other.validate();
+        other.process();
+        other.export_gcode(usual.string(), nullptr, nullptr);
+    }
+    REQUIRE(repeatable_gcode(usual.string()) != list_order);
 
     SECTION("The slice is asked for") {
         print.take_ahead();
         print.process();
         CHECK_FALSE(print.take_gcode_ahead([] { return true; }));
-        REQUIRE_THAT(first_object_peak_z(Test::gcode(print)), Catch::Matchers::WithinAbs(10.0, 0.3));
+        print.export_gcode(ahead.string(), nullptr, nullptr);
     }
     SECTION("Sliced ahead again") {
         slice_ahead();
         print.take_ahead();
         print.process();
         CHECK(print.take_gcode_ahead([] { return true; }));
-        Print other;
-        other.apply(model, print.full_print_config());
-        other.validate();
-        other.process();
-        other.export_gcode(usual.string(), nullptr, nullptr);
-        CHECK(repeatable_gcode(ahead.string()) == repeatable_gcode(usual.string()));
     }
+    CHECK((repeatable_gcode(ahead.string()) == repeatable_gcode(usual.string())));
 }
 
 TEST_CASE("Sequential printing keeps a list order that already clears the rod", "[Print]")
