@@ -1450,7 +1450,7 @@ public:
     // Returns false if there is none, if something has changed since take_ahead(), or if take_file() fails.
     bool take_gcode_ahead(const std::function<bool()> &take_file);
     // Whether even the G-code has been made ahead.
-    bool is_plate_ahead_finished() const { return m_plate_ahead && m_plate_ahead->hidden && m_plate_ahead->steps.test(psGCodeExport); }
+    bool is_plate_ahead_finished() const { return m_plate_ahead && m_plate_ahead->hidden && m_plate_ahead->steps.test(psGCodeExport) && m_plate_ahead->plate == this->plate_identity(); }
     // Whether the slice that is running was not asked for. Plugins are not told of it.
     bool is_slicing_ahead() const { return m_ahead != Ahead::No; }
     const Calib_Params& calib_params() const { return m_calib_params; }
@@ -1616,7 +1616,8 @@ private:
         FakeWipeTower fake;
     };
     // What the G-code depends on and apply() does not compare.
-    using PlateIdentity = std::tuple<int, Vec3d, std::string, Machine, bool, bool>;
+    // The last is the order in which the objects are printed one by one, which validate() decides.
+    using PlateIdentity = std::tuple<int, Vec3d, std::string, Machine, bool, bool, std::vector<ObjectID>>;
     struct PlateAhead
     {
         // The configuration that is not in use: before hide_plate_ahead() the one from before the slice, then the one of the slice.
@@ -1634,8 +1635,9 @@ private:
     std::atomic<bool> m_taken_ahead { false };
     std::vector<PrintStateBase::Warning> m_taken_export_warnings;
     PlateIdentity m_taken_plate;
-    PlateIdentity plate_identity() const
-        { return { m_plate_index, m_origin, m_plate_name, m_machine, m_no_check, m_calib_params.mode == CalibMode::Calib_None }; }
+    PlateIdentity plate_identity() const;
+    // The supports are to be calculated again if _make_wipe_tower() has added layers to them.
+    void drop_tower_layers();
     std::bitset<psCount> unfinished_steps();
     void swap_config(SlicedConfig &other);
     void swap_tower(Tower &other);

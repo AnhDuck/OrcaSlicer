@@ -2036,6 +2036,45 @@ TEST_CASE("Sequential printing prints the shorter object first when the taller o
     REQUIRE_THAT(first_object_peak_z(Test::gcode(print)), Catch::Matchers::WithinAbs(10.0, 0.3));
 }
 
+TEST_CASE("G-code made ahead is not used after the plate check has changed the order of the objects", "[Print][SlicingAhead]")
+{
+    ScopedTemporaryFile ahead(".gcode"), usual(".gcode");
+    Print               print;
+    Model               model;
+    place_boxes_in_one_y_band({ 30, 10 }, print, model);
+    // As in a plate that is not checked again after an object was moved: in the order of the list.
+    sort_object_instances_by_model_order(print, true);
+    const auto slice_ahead = [&] {
+        print.resume_plate_ahead();
+        print.process_objects_ahead();
+        print.process_plate_ahead([&] { print.export_gcode(ahead.string(), nullptr, nullptr); });
+        print.hide_plate_ahead();
+        CHECK(print.is_plate_ahead_finished());
+    };
+    slice_ahead();
+    print.validate();
+    CHECK_FALSE(print.is_plate_ahead_finished());
+
+    SECTION("The slice is asked for") {
+        print.take_ahead();
+        print.process();
+        CHECK_FALSE(print.take_gcode_ahead([] { return true; }));
+        REQUIRE_THAT(first_object_peak_z(Test::gcode(print)), Catch::Matchers::WithinAbs(10.0, 0.3));
+    }
+    SECTION("Sliced ahead again") {
+        slice_ahead();
+        print.take_ahead();
+        print.process();
+        CHECK(print.take_gcode_ahead([] { return true; }));
+        Print other;
+        other.apply(model, print.full_print_config());
+        other.validate();
+        other.process();
+        other.export_gcode(usual.string(), nullptr, nullptr);
+        CHECK(repeatable_gcode(ahead.string()) == repeatable_gcode(usual.string()));
+    }
+}
+
 TEST_CASE("Sequential printing keeps a list order that already clears the rod", "[Print]")
 {
     Print print;
