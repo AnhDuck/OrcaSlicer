@@ -4105,6 +4105,14 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 if (obj->set_started(posEstimateCurledExtrusions))
                     obj->set_done(posEstimateCurledExtrusions);
             });
+        // The tree supports, and the check whether an object needs supports, grow branches from layer to layer and leave
+        // most of the cores idle, so they run beside the infill. They read the surfaces that prepare_infill() leaves, but
+        // no infill, and the infill reads nothing of theirs. Normal supports read the bridging infill, Z contouring moves
+        // the walls that the supports read, and a plugin may change the infill before the supports.
+        auto supports_beside_infill = [this](const PrintObject *obj) {
+            return !m_pipeline_plugin_active && !obj->need_z_contouring() &&
+                   (is_tree(obj->config().support_type.value) || (!obj->has_support() && !obj->has_raft()));
+        };
         for_each_object_step(needs_slicing, [&](PrintObject *obj) {
                 // split prepare_infill (fill-surface prep) from infill (make_fills) so a
                 // plugin can mutate fill surfaces at the PrepareInfill seam and have make_fills
@@ -4114,6 +4122,17 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 const bool prepare_was_done = obj->is_step_done(posPrepareInfill);
                 obj->prepare_infill();
                 hook_after(obj, prepare_was_done, posPrepareInfill, SlicingPipelineStepPlugin::posPrepareInfill);
+                if (supports_beside_infill(obj)) {
+                    parallel_for_first_error(2, 1, [obj](size_t i) {
+                        if (i == 0) {
+                            obj->infill();
+                            obj->ironing();
+                        } else
+                            // The belt brim follows sequentially below.
+                            obj->generate_support_material(false);
+                    });
+                    return;
+                }
                 const bool was_done = obj->is_step_done(posInfill);
                 obj->infill();
                 hook_after(obj, was_done, posInfill, SlicingPipelineStepPlugin::posInfill);

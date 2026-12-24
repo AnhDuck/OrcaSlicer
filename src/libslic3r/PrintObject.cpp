@@ -1010,7 +1010,7 @@ void PrintObject::generate_support_material(bool with_belt_brim)
                     {Cantilever,L("It seems object %1% has a floating cantilever. Please re-orient the object or enable support generation.")},
                     {LargeOverhang,L("It seems object %1% has large overhangs. Please re-orient the object or enable support generation.")} };
                 std::string warning_message = Slic3r::format(messages[sntype], this->model_object()->name);
-                this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning_message, PrintStateBase::SlicingNeedSupportOn);
+                this->step_add_warning(posSupportMaterial, PrintStateBase::WarningLevel::NON_CRITICAL, warning_message, PrintStateBase::SlicingNeedSupportOn);
             }
 
 #if 0

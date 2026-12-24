@@ -1136,3 +1136,32 @@ TEST_CASE("Fuzzy skin painting drops XY size compensation", "[PrintObject][Fuzzy
     CHECK(two_parts_compensated.area_mm2 < two_parts_uncompensated.area_mm2 - 1.);
     CHECK_FALSE(two_parts_compensated.warned_about_compensation);
 }
+
+// The check for supports runs beside the infill, each a step of the same object. Its warning has to stay with its own
+// step, because the window drops a step's warnings when that step runs again.
+TEST_CASE("The warning about a floating region belongs to the support step", "[PrintObject][Support]")
+{
+    TriangleMesh mesh = make_cube(20., 20., 5.);
+    TriangleMesh floating = make_cube(10., 10., 5.);
+    floating.translate(30.f, 0.f, 10.f);
+    mesh.merge(floating);
+    Print print;
+    Model model;
+    Test::init_print({ mesh }, print, model, { { "enable_support", false }, { "raft_layers", 0 }, { "sparse_infill_density", "15%" } });
+    for (int run = 0; run < 5; ++ run) {
+        CAPTURE(run);
+        print.process();
+        const PrintObject &object = *print.objects().front();
+        REQUIRE(object.is_step_done(posInfill));
+        REQUIRE(object.is_step_done(posSupportMaterial));
+        for (int step = 0; step < int(posCount); ++ step) {
+            CAPTURE(step);
+            CHECK(object.step_state_with_warnings(PrintObjectStep(step)).warnings.size() == (step == int(posSupportMaterial) ? 1 : 0));
+        }
+        // Everything once more.
+        DynamicPrintConfig config = print.full_print_config();
+        config.set_key_value("sparse_infill_density", new ConfigOptionPercent(15. + run + 1));
+        config.set_key_value("wall_loops", new ConfigOptionInt(2 + run % 2));
+        print.apply(model, config);
+    }
+}
