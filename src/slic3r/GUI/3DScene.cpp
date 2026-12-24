@@ -1010,7 +1010,6 @@ GLVolumeWithIdAndZList volumes_to_render(const GLVolumePtrs& volumes, GLVolumeCo
 float GLVolumeCollection::get_selection_support_normal_z() const
 {
     const DynamicPrintConfig& glb_cfg  = GUI::wxGetApp().preset_bundle->prints.get_edited_preset().config;
-    const auto& full_cfg               = GUI::wxGetApp().preset_bundle->full_config();
     const auto support_type            = glb_cfg.opt_enum<SupportType>("support_type");
     const int  support_threshold_angle = glb_cfg.opt_int("support_threshold_angle");
     double angle_rad;
@@ -1022,6 +1021,8 @@ float GLVolumeCollection::get_selection_support_normal_z() const
     } else if (is_tree(support_type)) {
         angle_rad = Geometry::deg2rad(30.0); // fallback value for tree supports
     } else { // For normal supports, if the angle is set to 0, calculate normal_z from overlap.
+        // Only built here, as this is called for each frame.
+        const DynamicPrintConfig full_cfg = GUI::wxGetApp().preset_bundle->full_config();
         const double layer_height        = full_cfg.opt_float("layer_height");
         const auto*  nozzle_diameter_opt = full_cfg.option<ConfigOptionFloats>("nozzle_diameter");
         const int    wall_filament_id       = full_cfg.opt_int("outer_wall_filament_id");
