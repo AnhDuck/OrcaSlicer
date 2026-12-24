@@ -357,7 +357,7 @@ std::vector<Preference> build_table()
 #ifdef _WIN32
     // Only there do its threads get a lower priority than those of other programs.
     t.checkbox("slice_ahead", L("Slice ahead while idle"),
-               {L("If enabled, OrcaSlicer starts to slice the current plate after 2 seconds without input, so that most of the work is done when "
+               {L("If enabled, OrcaSlicer starts to slice the current plate after 1 second without input, so that most of the work is done when "
                   "you click Slice. It uses only processor time that other programs leave, stops when you click or type, and does not run on "
                   "battery power.")});
 #endif

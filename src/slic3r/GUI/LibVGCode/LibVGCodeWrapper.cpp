@@ -40,6 +40,10 @@
 #include "libslic3r/Slicing.hpp"
 #include "libslic3r/SurfaceCollection.hpp"
 
+#include <tbb/parallel_for.h>
+#include <tbb/parallel_invoke.h>
+#include <tbb/task_arena.h>
+
 namespace libvgcode {
 class Viewer;
 
@@ -324,88 +328,124 @@ GCodeInputData convert(const Slic3r::GCodeProcessorResult& result, const std::ve
     ret.tools_colors = convert_filament_colors(str_tool_colors);
     ret.color_print_colors = convert_filament_colors(str_color_print_colors.empty() ? str_tool_colors : str_color_print_colors);
 
-    // One vertex per move after the first, plus a phantom in front of every path start. Reserving
-    // the exact count leaves nothing to shrink afterwards, and shrinking would copy the whole array
-    // while both copies are alive.
-    size_t vertices_count = 0;
-    result.for_each_preview_move([&](const auto &prev, const auto &curr, bool first) {
-        ++vertices_count;
-        if (starts_path(prev, curr, first, result.has_overhang_metadata))
-            ++vertices_count;
+    // Several threads convert the moves, each a part of them. First each part counts its vertices and
+    // layer changes, so that the next step knows where the part begins.
+    struct Part
+    {
+        size_t   vertices{ 0 };
+        uint32_t layer_changes{ 0 };
+    };
+    static constexpr size_t MOVES_PER_PART = 8192;
+    std::vector<Part> parts((result.moves.size() + MOVES_PER_PART - 1) / MOVES_PER_PART);
+    // Isolated, so that the thread of the window does not take up a task of a slice while it waits.
+    const auto for_each_part = [&](const auto &func) {
+        tbb::this_task_arena::isolate([&] {
+            tbb::parallel_for(size_t(0), parts.size(), [&](size_t i) { func(parts[i], i * MOVES_PER_PART, (i + 1) * MOVES_PER_PART); });
+        });
+    };
+
+    // One vertex per move after the first, plus a phantom in front of every path start.
+    for_each_part([&](Part &part, size_t begin, size_t end) {
+        Part counted;
+        result.for_each_preview_move(begin, end, [&](const auto &prev, const auto &curr, bool first) {
+            counted.vertices += starts_path(prev, curr, first, result.has_overhang_metadata) ? 2 : 1;
+            if (!first && prev.layer_id != curr.layer_id)
+                ++counted.layer_changes;
+        });
+        part = counted;
     });
-    ret.vertices.reserve(vertices_count);
+    // From the counts to the first vertex and the first layer of each part.
+    Part total;
+    for (Part &part : parts) {
+        std::swap(part, total);
+        total.vertices += part.vertices;
+        total.layer_changes += part.layer_changes;
+    }
+    const size_t vertices_count = total.vertices;
+    ret.vertices.resize(vertices_count);
     // libvgcode numbers its layers from the vertices it is given and expects them to
     // arrive one layer after the other with consecutive ids: a layer without any move
     // (a belt file can carry layer changes that print nothing) would leave a gap, and
     // every later vertex would then be folded into the last layer created.  Renumber
     // the ids consecutively over the moves that exist.
-    uint32_t src_layer_id = std::numeric_limits<uint32_t>::max();
-    uint32_t layer_id     = 0;
-    LayersClosedByInfill closed_layers;
-    result.for_each_preview_move([&](const auto &prev, const auto &curr, bool first) {
-        const EMoveType curr_type = convert(curr.type);
-        const EGCodeExtrusionRole curr_role = convert(curr.extrusion_role);
-        if (curr.layer_id != src_layer_id) {
-            if (src_layer_id != std::numeric_limits<uint32_t>::max())
-                ++ layer_id;
-            src_layer_id = curr.layer_id;
-        }
-        closed_layers.add(layer_id, curr.object_label_id, curr_role, curr_type);
-        if (starts_path(prev, curr, first, result.has_overhang_metadata)) {
-            // to allow libvgcode to properly detect the start/end of a path we need to add a 'phantom' vertex
-            // equal to the current one with the exception of the position, which should match the previous move position,
-            // and the times, which are set to zero
+    const auto convert_part = [&](const Part &part, size_t begin, size_t end) {
+        uint32_t layer_id = part.layer_changes;
+        PathVertex *out   = ret.vertices.data() + part.vertices;
+        result.for_each_preview_move(begin, end, [&](const auto &prev, const auto &curr, bool first) {
+            const EMoveType curr_type = convert(curr.type);
+            const EGCodeExtrusionRole curr_role = convert(curr.extrusion_role);
+            if (!first && prev.layer_id != curr.layer_id)
+                ++layer_id;
+            if (starts_path(prev, curr, first, result.has_overhang_metadata)) {
+                // to allow libvgcode to properly detect the start/end of a path we need to add a 'phantom' vertex
+                // equal to the current one with the exception of the position, which should match the previous move position,
+                // and the times, which are set to zero
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
-            const libvgcode::PathVertex vertex = { xform_pos(prev.position), curr.height, curr.width, curr.feedrate, prev.actual_feedrate,
-                curr.mm3_per_mm, curr.fan_speed, curr.temperature, 0.0f, curr_role, curr_type,
-                static_cast<uint8_t>(curr.extruder_id), static_cast<uint8_t>(curr.cp_color_id),
-                static_cast<uint32_t>(curr.gcode_id), layer_id, { 0.0f, 0.0f },
-                /* ORCA: Add Pressure Advance visualization support */ 0.0f, curr.pressure_advance,
-                /* ORCA: Add Acceleration visualization support */ curr.acceleration,
-                /* ORCA: Add Jerk visualization support */ curr.jerk,
-                /* Orca: Preserve overhang metadata on the phantom vertex. */
-                curr.overhang_percentage, curr.overhang_width_ratio };
+                const libvgcode::PathVertex vertex = { xform_pos(prev.position), curr.height, curr.width, curr.feedrate, prev.actual_feedrate,
+                    curr.mm3_per_mm, curr.fan_speed, curr.temperature, 0.0f, curr_role, curr_type,
+                    static_cast<uint8_t>(curr.extruder_id), static_cast<uint8_t>(curr.cp_color_id),
+                    static_cast<uint32_t>(curr.gcode_id), layer_id, { 0.0f, 0.0f },
+                    /* ORCA: Add Pressure Advance visualization support */ 0.0f, curr.pressure_advance,
+                    /* ORCA: Add Acceleration visualization support */ curr.acceleration,
+                    /* ORCA: Add Jerk visualization support */ curr.jerk,
+                    /* Orca: Preserve overhang metadata on the phantom vertex. */
+                    curr.overhang_percentage, curr.overhang_width_ratio };
 #else
-            const libvgcode::PathVertex vertex = { xform_pos(prev.position), curr.height, curr.width, curr.feedrate, prev.actual_feedrate,
-                curr.mm3_per_mm, curr.fan_speed, curr.temperature, curr_role, curr_type,
-                static_cast<uint8_t>(curr.extruder_id), static_cast<uint8_t>(curr.cp_color_id),
-                static_cast<uint32_t>(curr.gcode_id), layer_id, { 0.0f, 0.0f },
-                /* ORCA: Add Pressure Advance visualization support */ 0.0f, curr.pressure_advance,
-                /* ORCA: Add Acceleration visualization support */ curr.acceleration,
-                /* ORCA: Add Jerk visualization support */ curr.jerk,
-                /* Orca: Preserve overhang metadata on the phantom vertex. */
-                curr.overhang_percentage, curr.overhang_width_ratio };
+                const libvgcode::PathVertex vertex = { xform_pos(prev.position), curr.height, curr.width, curr.feedrate, prev.actual_feedrate,
+                    curr.mm3_per_mm, curr.fan_speed, curr.temperature, curr_role, curr_type,
+                    static_cast<uint8_t>(curr.extruder_id), static_cast<uint8_t>(curr.cp_color_id),
+                    static_cast<uint32_t>(curr.gcode_id), layer_id, { 0.0f, 0.0f },
+                    /* ORCA: Add Pressure Advance visualization support */ 0.0f, curr.pressure_advance,
+                    /* ORCA: Add Acceleration visualization support */ curr.acceleration,
+                    /* ORCA: Add Jerk visualization support */ curr.jerk,
+                    /* Orca: Preserve overhang metadata on the phantom vertex. */
+                    curr.overhang_percentage, curr.overhang_width_ratio };
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
-            ret.vertices.emplace_back(vertex);
-        }
+                *out++ = vertex;
+            }
 
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
-        const libvgcode::PathVertex vertex = { xform_pos(curr.position), curr.height, curr.width, curr.feedrate, curr.actual_feedrate,
-            curr.mm3_per_mm, curr.fan_speed, curr.temperature,
-            result.filament_densities[curr.extruder_id] * curr.mm3_per_mm * (curr.position - prev.position).norm(),
-            curr_role, curr_type, static_cast<uint8_t>(curr.extruder_id), static_cast<uint8_t>(curr.cp_color_id),
-            static_cast<uint32_t>(curr.gcode_id), layer_id, curr.time,
-            /* ORCA: Add Pressure Advance visualization support */ 0.0f, curr.pressure_advance,
-            /* ORCA: Add Acceleration visualization support */ curr.acceleration,
-            /* ORCA: Add Jerk visualization support */ curr.jerk,
-            /* Orca: Copy parsed overhang metadata to the rendered path vertex. */
-            curr.overhang_percentage, curr.overhang_width_ratio };
+            const libvgcode::PathVertex vertex = { xform_pos(curr.position), curr.height, curr.width, curr.feedrate, curr.actual_feedrate,
+                curr.mm3_per_mm, curr.fan_speed, curr.temperature,
+                result.filament_densities[curr.extruder_id] * curr.mm3_per_mm * (curr.position - prev.position).norm(),
+                curr_role, curr_type, static_cast<uint8_t>(curr.extruder_id), static_cast<uint8_t>(curr.cp_color_id),
+                static_cast<uint32_t>(curr.gcode_id), layer_id, curr.time,
+                /* ORCA: Add Pressure Advance visualization support */ 0.0f, curr.pressure_advance,
+                /* ORCA: Add Acceleration visualization support */ curr.acceleration,
+                /* ORCA: Add Jerk visualization support */ curr.jerk,
+                /* Orca: Copy parsed overhang metadata to the rendered path vertex. */
+                curr.overhang_percentage, curr.overhang_width_ratio };
 #else
-        const libvgcode::PathVertex vertex = { xform_pos(curr.position), curr.height, curr.width, curr.feedrate, curr.actual_feedrate,
-            curr.mm3_per_mm, curr.fan_speed, curr.temperature, curr_role, curr_type,
-            static_cast<uint8_t>(curr.extruder_id), static_cast<uint8_t>(curr.cp_color_id),
-            static_cast<uint32_t>(curr.gcode_id), layer_id, curr.time,
-            /* ORCA: Add Pressure Advance visualization support */ 0.0f, curr.pressure_advance,
-            /* ORCA: Add Acceleration visualization support */ curr.acceleration,
-            /* ORCA: Add Jerk visualization support */ curr.jerk,
-            /* Orca: Copy parsed overhang metadata to the rendered path vertex. */
-            curr.overhang_percentage, curr.overhang_width_ratio };
+            const libvgcode::PathVertex vertex = { xform_pos(curr.position), curr.height, curr.width, curr.feedrate, curr.actual_feedrate,
+                curr.mm3_per_mm, curr.fan_speed, curr.temperature, curr_role, curr_type,
+                static_cast<uint8_t>(curr.extruder_id), static_cast<uint8_t>(curr.cp_color_id),
+                static_cast<uint32_t>(curr.gcode_id), layer_id, curr.time,
+                /* ORCA: Add Pressure Advance visualization support */ 0.0f, curr.pressure_advance,
+                /* ORCA: Add Acceleration visualization support */ curr.acceleration,
+                /* ORCA: Add Jerk visualization support */ curr.jerk,
+                /* Orca: Copy parsed overhang metadata to the rendered path vertex. */
+                curr.overhang_percentage, curr.overhang_width_ratio };
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
-        ret.vertices.emplace_back(vertex);
-    });
-    assert(ret.vertices.size() == vertices_count);
-    // A no-op when the count above is exact; restores the exact fit if the count ever drifts.
-    ret.vertices.shrink_to_fit();
+            *out++ = vertex;
+        });
+    };
+
+    // A split move has the layer, object, role and type of the move, so the moves themselves tell as much.
+    LayersClosedByInfill closed_layers;
+    const auto find_closed_layers = [&] {
+        uint32_t layer_id = 0;
+        for (size_t i = 1; i < result.moves.size(); ++i) {
+            const auto &prev = result.moves[i - 1];
+            const auto &curr = result.moves[i];
+            const bool same_layer = i == 1 || prev.layer_id == curr.layer_id;
+            if (!same_layer)
+                ++layer_id;
+            // Adding the same once more changes nothing.
+            if (i == 1 || !same_layer || prev.object_label_id != curr.object_label_id || prev.extrusion_role != curr.extrusion_role || prev.type != curr.type)
+                closed_layers.add(layer_id, curr.object_label_id, convert(curr.extrusion_role), convert(curr.type));
+        }
+    };
+    tbb::this_task_arena::isolate([&] { tbb::parallel_invoke([&] { for_each_part(convert_part); }, find_closed_layers); });
 
     // Note: the belt designed-view anchoring (recovering the per-object placement/
     // lift translation the linear back-transform cannot) is folded into belt_xform
@@ -413,7 +453,7 @@ GCodeInputData convert(const Slic3r::GCodeProcessorResult& result, const std::ve
     // model bounding box. Nothing extra to do here.
 
     ret.spiral_vase_mode = result.spiral_vase_mode;
-    ret.layers_closed = closed_layers.finish(vertices_count > 0 ? static_cast<size_t>(layer_id) + 1 : 0);
+    ret.layers_closed = closed_layers.finish(vertices_count > 0 ? static_cast<size_t>(total.layer_changes) + 1 : 0);
 
     return ret;
 }

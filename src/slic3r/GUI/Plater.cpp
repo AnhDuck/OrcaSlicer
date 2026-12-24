@@ -11830,7 +11830,7 @@ void Plater::priv::on_input()
 void Plater::priv::schedule_slice_ahead()
 {
     if (wxGetApp().app_config->get_bool("slice_ahead"))
-        ahead_timer.Start(2000, wxTIMER_ONE_SHOT);
+        ahead_timer.Start(1000, wxTIMER_ONE_SHOT);
 }
 
 void Plater::priv::slice_ahead()

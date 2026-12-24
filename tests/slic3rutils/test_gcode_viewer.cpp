@@ -1,5 +1,6 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
@@ -491,4 +492,70 @@ TEST_CASE("Preview vertices of lines without overhang data carry none", "[GCodeV
     }
     CHECK(supports > 0);
     CHECK(walls > 0);
+}
+
+// Several threads convert a long G-code, each some of its moves. The vertices have to be those of one walk over all of
+// them, also where the previous move was split along its overhang profile.
+TEST_CASE("The preview of a long G-code has the vertices of one walk over its moves", "[GCodeViewer][Regression]")
+{
+    using Slic3r::GCodeProcessorResult;
+    const bool profiles = GENERATE(false, true);
+    CAPTURE(profiles);
+    GCodeProcessorResult result;
+    result.reset();
+    result.has_overhang_metadata = profiles;
+    GCodeProcessorResult::MoveVertex move;
+    for (size_t i = 0; i < 40000; ++i) {
+        const Slic3r::Vec3f start = move.position;
+        move.position             = Slic3r::Vec3f(float(i % 200), float(i % 7), 0.2f * float(move.layer_id + 1));
+        move.gcode_id             = unsigned(i);
+        move.type                 = i % 11 == 0 ? Slic3r::EMoveType::Travel : i % 97 == 0 ? Slic3r::EMoveType::Seam : Slic3r::EMoveType::Extrude;
+        move.extrusion_role       = i % 500 < 300 ? Slic3r::erInternalInfill : Slic3r::erExternalPerimeter;
+        move.object_label_id      = int(i / 1000 % 3);
+        move.actual_feedrate      = float(i % 30);
+        move.time                 = {1.0f, 2.0f};
+        move.overhang_profile_id  = 0;
+        if (profiles && i % 3 == 1) {
+            result.overhang_line_profiles.push_back({start, move.position, {{1, 0.0f}, {3, 50.0f}, {4, 100.0f}}});
+            move.overhang_profile_id = unsigned(result.overhang_line_profiles.size());
+        }
+        result.moves.push_back(move);
+        // Every third number is missing, as with a layer that prints nothing.
+        if (i % 777 == 776)
+            move.layer_id += move.layer_id % 3 == 1 ? 2 : 1;
+    }
+
+    struct Expected
+    {
+        libvgcode::Vec3 position;
+        uint32_t        gcode_id;
+        uint32_t        layer_id;
+        float           overhang;
+        float           time;
+        bool operator==(const Expected &other) const
+        {
+            return position == other.position && gcode_id == other.gcode_id && layer_id == other.layer_id && overhang == other.overhang && time == other.time;
+        }
+    };
+    std::vector<Expected> expected;
+    uint32_t layer = 0;
+    result.for_each_preview_move([&](const auto &prev, const auto &curr, bool first) {
+        layer += !first && prev.layer_id != curr.layer_id ? 1 : 0;
+        // The first vertex of a path is where the previous move ends, and takes no time.
+        if (curr.type != Slic3r::EMoveType::Seam &&
+            (first || prev.type != curr.type || prev.extrusion_role != curr.extrusion_role || prev.overhang_percentage != curr.overhang_percentage))
+            expected.push_back({libvgcode::convert(prev.position), curr.gcode_id, layer, curr.overhang_percentage, 0.0f});
+        expected.push_back({libvgcode::convert(curr.position), curr.gcode_id, layer, curr.overhang_percentage, curr.time[0]});
+    });
+
+    const std::vector<libvgcode::PathVertex> vertices = preview_vertices(result);
+    REQUIRE(vertices.size() == expected.size());
+    size_t different = 0;
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        const libvgcode::PathVertex &v = vertices[i];
+        different += Expected{v.position, v.gcode_id, v.layer_id, v.overhang_percentage, v.times[0]} == expected[i] ? 0 : 1;
+    }
+    CHECK(different == 0);
+    // Half of all moves are parts of a line with a profile, so the first move of a part often follows one.
+    CHECK((expected.size() > result.moves.size() + result.moves.size() / 2) == profiles);
 }
