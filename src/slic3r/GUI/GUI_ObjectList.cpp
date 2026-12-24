@@ -4189,12 +4189,9 @@ void ObjectList::part_selection_changed()
 
     Sidebar& panel = wxGetApp().sidebar();
     // A click on "Slice plate" gets here twice with the selection that is shown already. Hardly anything changes then, but freezing
-    // and thawing each control of the sidebar took a tenth of a second. Thaw() ends with the same Refresh().
-    wxDataViewItemArray selected_items;
-    GetSelections(selected_items);
-    std::vector<void*> selection;
-    for (const wxDataViewItem& selected : selected_items)
-        selection.push_back(selected.GetID());
+    // and thawing each control of the sidebar took a tenth of a second. On Windows, Thaw() ends with the same Refresh().
+    wxDataViewItemArray selection;
+    GetSelections(selection);
     const bool is_shown = selection == m_shown_selection;
     m_shown_selection   = std::move(selection);
     if (!is_shown)

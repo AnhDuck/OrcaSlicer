@@ -247,8 +247,8 @@ private:
                                                            // because it would turn off the gizmos (mainly a problem for the SLA gizmo)
 
     wxDataViewItem m_last_selected_item {nullptr};
-    // The selection that the sidebar shows, as the IDs of its items: only for comparing.
-    std::vector<void*> m_shown_selection;
+    // The selection that the sidebar shows, only for comparing: its items may be gone.
+    wxDataViewItemArray m_shown_selection;
 
     // The cell the tooltip was last set for: moving to another cell with the same text sets it again, so it follows the pointer.
     wxDataViewItem          m_tooltip_item {nullptr};
