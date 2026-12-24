@@ -1190,49 +1190,49 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
     }, [&]() {
         extract_pos_and_or_hwa(m_vertices, m_travels_radius, m_wipes_radius, m_valid_lines_bitset, &positions, &heights_widths_angles, true);
     }, [&]() {
-    for (size_t i = 0; i < m_vertices.size(); ++i) {
-        const PathVertex& v = m_vertices[i];
+        for (size_t i = 0; i < m_vertices.size(); ++i) {
+            const PathVertex& v = m_vertices[i];
 
-        m_layers.update(v, static_cast<uint32_t>(i));
+            m_layers.update(v, static_cast<uint32_t>(i));
 
-        for (size_t j = 0; j < TIME_MODES_COUNT; ++j) {
-            m_total_time[j] += v.times[j];
-            if (v.type == EMoveType::Travel)
-                m_travels_time[j] += v.times[j];
-        }
-
-        const EOptionType option_type = move_type_to_option(v.type);
-        if (option_type != EOptionType::COUNT)
-            m_options.emplace_back(option_type);
-
-        if (v.type == EMoveType::Extrude) {
-            m_extrusion_roles.add(v.role, v.times);
-
-            auto estruder_it = m_used_extruders.find(v.extruder_id);
-            if (estruder_it == m_used_extruders.end())
-                estruder_it = m_used_extruders.insert({ v.extruder_id, std::vector<ColorPrint>() }).first;
-            if (estruder_it->second.empty() || estruder_it->second.back().color_id != v.color_id) {
-                const ColorPrint cp = { v.extruder_id, v.color_id, v.layer_id, m_total_time };
-                estruder_it->second.emplace_back(cp);
+            for (size_t j = 0; j < TIME_MODES_COUNT; ++j) {
+                m_total_time[j] += v.times[j];
+                if (v.type == EMoveType::Travel)
+                    m_travels_time[j] += v.times[j];
             }
-        }
 
-        if (i > 0) {
+            const EOptionType option_type = move_type_to_option(v.type);
+            if (option_type != EOptionType::COUNT)
+                m_options.emplace_back(option_type);
+
+            if (v.type == EMoveType::Extrude) {
+                m_extrusion_roles.add(v.role, v.times);
+
+                auto estruder_it = m_used_extruders.find(v.extruder_id);
+                if (estruder_it == m_used_extruders.end())
+                    estruder_it = m_used_extruders.insert({ v.extruder_id, std::vector<ColorPrint>() }).first;
+                if (estruder_it->second.empty() || estruder_it->second.back().color_id != v.color_id) {
+                    const ColorPrint cp = { v.extruder_id, v.color_id, v.layer_id, m_total_time };
+                    estruder_it->second.emplace_back(cp);
+                }
+            }
+
+            if (i > 0) {
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
-            // updates calculation for center of gravity
-            if (v.type == EMoveType::Extrude &&
-                v.role != EGCodeExtrusionRole::Skirt &&
-                v.role != EGCodeExtrusionRole::SupportMaterial &&
-                v.role != EGCodeExtrusionRole::SupportMaterialInterface &&
-                v.role != EGCodeExtrusionRole::WipeTower &&
-                v.role != EGCodeExtrusionRole::Custom &&
-                v.role != EGCodeExtrusionRole::Brim &&
-                v.role != EGCodeExtrusionRole::SupportTransition) {
-                m_cog_marker.update(0.5f * (v.position + m_vertices[i - 1].position), v.weight);
-            }
+                // updates calculation for center of gravity
+                if (v.type == EMoveType::Extrude &&
+                    v.role != EGCodeExtrusionRole::Skirt &&
+                    v.role != EGCodeExtrusionRole::SupportMaterial &&
+                    v.role != EGCodeExtrusionRole::SupportMaterialInterface &&
+                    v.role != EGCodeExtrusionRole::WipeTower &&
+                    v.role != EGCodeExtrusionRole::Custom &&
+                    v.role != EGCodeExtrusionRole::Brim &&
+                    v.role != EGCodeExtrusionRole::SupportTransition) {
+                    m_cog_marker.update(0.5f * (v.position + m_vertices[i - 1].position), v.weight);
+                }
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
+            }
         }
-    }
     });
 
     // Populate layer_duration for each vertex from the accumulated layer times
@@ -1581,7 +1581,7 @@ void ViewerImpl::update_colors()
         const Color color = get_vertex_color(m_vertices[i]);
         const uint8_t alpha = get_vertex_alpha(m_vertices[i]);
         m_vertices_colors[i] = { color[0], color[1], color[2], alpha };
-        if (alpha < 255)
+        if (alpha < 255 && !has_translucent_colors.load(std::memory_order_relaxed))
             has_translucent_colors.store(true, std::memory_order_relaxed);
     });
     m_has_translucent_colors = has_translucent_colors;
@@ -2387,37 +2387,37 @@ void ViewerImpl::update_color_ranges()
 
     // The number of values that a range counts depends on their order, so each range is updated by one task.
     run_in_parallel([this]() {
-    for (const PathVertex& v : m_vertices) {
-        if (v.is_extrusion() && (!v.is_custom_gcode() || m_settings.extrusion_roles_visibility[size_t(EGCodeExtrusionRole::Custom)])) {
-            m_width_range.update(round_to_bin(v.width));
-            m_volumetric_rate_range.update(round_to_bin(v.volumetric_rate()));
-            m_actual_volumetric_rate_range.update(round_to_bin(v.actual_volumetric_rate()));
+        for (const PathVertex& v : m_vertices) {
+            if (v.is_extrusion() && (!v.is_custom_gcode() || m_settings.extrusion_roles_visibility[size_t(EGCodeExtrusionRole::Custom)])) {
+                m_width_range.update(round_to_bin(v.width));
+                m_volumetric_rate_range.update(round_to_bin(v.volumetric_rate()));
+                m_actual_volumetric_rate_range.update(round_to_bin(v.actual_volumetric_rate()));
+            }
         }
-    }
     }, [this]() {
-    for (const PathVertex& v : m_vertices) {
-        if (v.is_extrusion()) {
-            m_height_range.update(round_to_bin(v.height));
-            m_fan_speed_range.update(round_to_bin(v.fan_speed));
-            m_temperature_range.update(round_to_bin(v.temperature));
-            // ORCA: Add Pressure Advance visualization support
-            if (v.pressure_advance >= 0.0f)
-                m_pressure_advance_range.update(v.pressure_advance);
+        for (const PathVertex& v : m_vertices) {
+            if (v.is_extrusion()) {
+                m_height_range.update(round_to_bin(v.height));
+                m_fan_speed_range.update(round_to_bin(v.fan_speed));
+                m_temperature_range.update(round_to_bin(v.temperature));
+                // ORCA: Add Pressure Advance visualization support
+                if (v.pressure_advance >= 0.0f)
+                    m_pressure_advance_range.update(v.pressure_advance);
+            }
         }
-    }
     }, [this]() {
-    for (const PathVertex& v : m_vertices) {
-        if ((v.is_travel() && m_settings.options_visibility[size_t(EOptionType::Travels)]) ||
-            (v.is_wipe() && m_settings.options_visibility[size_t(EOptionType::Wipes)]) ||
-             v.is_extrusion()) {
-            m_speed_range.update(v.feedrate);
-            m_actual_speed_range.update(v.actual_feedrate);
-            // ORCA: Add Acceleration visualization support
-            m_acceleration_range.update(v.acceleration);
-            // ORCA: Add Jerk visualization support
-            m_jerk_range.update(v.jerk);
+        for (const PathVertex& v : m_vertices) {
+            if ((v.is_travel() && m_settings.options_visibility[size_t(EOptionType::Travels)]) ||
+                (v.is_wipe() && m_settings.options_visibility[size_t(EOptionType::Wipes)]) ||
+                 v.is_extrusion()) {
+                m_speed_range.update(v.feedrate);
+                m_actual_speed_range.update(v.actual_feedrate);
+                // ORCA: Add Acceleration visualization support
+                m_acceleration_range.update(v.acceleration);
+                // ORCA: Add Jerk visualization support
+                m_jerk_range.update(v.jerk);
+            }
         }
-    }
     });
 
     const std::vector<float> times = m_layers.get_times(m_settings.time_mode);
@@ -2434,7 +2434,6 @@ void ViewerImpl::update_heights_widths()
 {
 #ifdef ENABLE_OPENGL_ES
     std::vector<Vec4> heights_widths_angles;
-    heights_widths_angles.reserve(m_vertices.size());
     extract_pos_and_or_hwa(m_vertices, m_travels_radius, m_wipes_radius, m_valid_lines_bitset, nullptr, &heights_widths_angles);
     m_texture_data.set_heights_widths_angles(heights_widths_angles);
 #else
