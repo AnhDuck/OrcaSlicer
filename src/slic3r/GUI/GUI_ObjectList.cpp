@@ -4188,7 +4188,17 @@ void ObjectList::part_selection_changed()
     update_min_height();
 
     Sidebar& panel = wxGetApp().sidebar();
-    panel.Freeze();
+    // A click on "Slice plate" gets here twice with the selection that is shown already. Hardly anything changes then, but freezing
+    // and thawing each control of the sidebar took a tenth of a second. Thaw() ends with the same Refresh().
+    wxDataViewItemArray selected_items;
+    GetSelections(selected_items);
+    std::vector<void*> selection;
+    for (const wxDataViewItem& selected : selected_items)
+        selection.push_back(selected.GetID());
+    const bool is_shown = selection == m_shown_selection;
+    m_shown_selection   = std::move(selection);
+    if (!is_shown)
+        panel.Freeze();
 
 
     const ItemType type = m_objects_model->GetItemType(item);
@@ -4202,7 +4212,10 @@ void ObjectList::part_selection_changed()
     wxGetApp().plater()->show_object_info();
 
     panel.Layout();
-    panel.Thaw();
+    if (is_shown)
+        panel.Refresh();
+    else
+        panel.Thaw();
 }
 
 // Add new SettingsItem for parent_item if it doesn't exist, or just update a digest according to new config
