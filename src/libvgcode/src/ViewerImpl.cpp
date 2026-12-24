@@ -90,17 +90,24 @@ static void run_in_parallel(const Funcs&... funcs)
     tbb::this_task_arena::isolate([&]() { tbb::parallel_invoke(funcs...); });
 }
 
+// Calls func(part, begin, end) for each part [begin, end) of [0, count), in parallel.
+template<class Func>
+static void parallel_for_parts(size_t count, const Func& func)
+{
+    tbb::this_task_arena::isolate([&]() {
+        tbb::parallel_for(size_t(0), (count + VERTICES_PER_TASK - 1) / VERTICES_PER_TASK, [count, &func](size_t part) {
+            func(part, part * VERTICES_PER_TASK, std::min((part + 1) * VERTICES_PER_TASK, count));
+        });
+    });
+}
+
 // Calls func(i) for each i in [0, count), in parallel.
 template<class Func>
 static void parallel_for_vertices(size_t count, const Func& func)
 {
-    tbb::this_task_arena::isolate([&]() {
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, (count + VERTICES_PER_TASK - 1) / VERTICES_PER_TASK, 1),
-            [count, &func](const tbb::blocked_range<size_t>& range) {
-                const size_t end = std::min(range.end() * VERTICES_PER_TASK, count);
-                for (size_t i = range.begin() * VERTICES_PER_TASK; i < end; ++i)
-                    func(i);
-            });
+    parallel_for_parts(count, [&func](size_t, size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i)
+            func(i);
     });
 }
 
@@ -1190,10 +1197,16 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
     }, [&]() {
         extract_pos_and_or_hwa(m_vertices, m_travels_radius, m_wipes_radius, m_valid_lines_bitset, &positions, &heights_widths_angles, true);
     }, [&]() {
+        for (size_t i = 0; i < m_vertices.size(); ++i)
+            m_layers.update(m_vertices[i], static_cast<uint32_t>(i));
+    }, [&]() {
+        for (const PathVertex& v : m_vertices) {
+            if (v.type == EMoveType::Extrude)
+                m_extrusion_roles.add(v.role, v.times);
+        }
+    }, [&]() {
         for (size_t i = 0; i < m_vertices.size(); ++i) {
             const PathVertex& v = m_vertices[i];
-
-            m_layers.update(v, static_cast<uint32_t>(i));
 
             for (size_t j = 0; j < TIME_MODES_COUNT; ++j) {
                 m_total_time[j] += v.times[j];
@@ -1206,8 +1219,6 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
                 m_options.emplace_back(option_type);
 
             if (v.type == EMoveType::Extrude) {
-                m_extrusion_roles.add(v.role, v.times);
-
                 auto estruder_it = m_used_extruders.find(v.extruder_id);
                 if (estruder_it == m_used_extruders.end())
                     estruder_it = m_used_extruders.insert({ v.extruder_id, std::vector<ColorPrint>() }).first;
@@ -1235,15 +1246,19 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
         }
     });
 
-    // Populate layer_duration for each vertex from the accumulated layer times
-    parallel_for_vertices(m_vertices.size(), [&](size_t i) {
-        PathVertex& v = m_vertices[i];
-        v.layer_duration = m_layers.get_layer_time(m_settings.time_mode, static_cast<size_t>(v.layer_id));
-    });
+    const auto set_layer_durations = [&]() {
+        // Populate layer_duration for each vertex from the accumulated layer times
+        parallel_for_vertices(m_vertices.size(), [&](size_t i) {
+            PathVertex& v = m_vertices[i];
+            v.layer_duration = m_layers.get_layer_time(m_settings.time_mode, static_cast<size_t>(v.layer_id));
+        });
+    };
 
-    // Index of the first vertex of each layer, walked back to front so that a layer with no
-    // vertex of its own inherits the next layer's index and the array stays non-decreasing.
-    if (!m_layers.empty()) {
+    const auto find_layer_starts = [&]() {
+        if (m_layers.empty())
+            return;
+        // Index of the first vertex of each layer, walked back to front so that a layer with no
+        // vertex of its own inherits the next layer's index and the array stays non-decreasing.
         const uint32_t vertices_count = static_cast<uint32_t>(m_vertices.size());
         m_layer_first_vertex.assign(m_layers.count(), vertices_count);
         for (uint32_t i = vertices_count; i > 0; --i) {
@@ -1253,8 +1268,6 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
         }
         for (size_t i = m_layer_first_vertex.size() - 1; i > 0; --i)
             m_layer_first_vertex[i - 1] = std::min(m_layer_first_vertex[i - 1], m_layer_first_vertex[i]);
-        m_layers_in_vertex_order = std::is_sorted(m_vertices.begin(), m_vertices.end(),
-            [](const PathVertex& a, const PathVertex& b) { return a.layer_id < b.layer_id; });
 
         // the running time at each layer's first vertex, summed in vertex order so that
         // get_estimated_time_at() matches a full accumulation exactly
@@ -1272,7 +1285,16 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
                     running[j] += m_vertices[i].times[j];
             }
         }
-    }
+    };
+
+    const auto check_layer_order = [&]() {
+        if (!m_layers.empty())
+            m_layers_in_vertex_order = std::is_sorted(m_vertices.begin(), m_vertices.end(),
+                [](const PathVertex& a, const PathVertex& b) { return a.layer_id < b.layer_id; });
+    };
+
+    // Only the first one writes to the vertices, and the others do not read the layer durations.
+    run_in_parallel(set_layer_durations, find_layer_starts, check_layer_order);
 
     if (!m_layers.empty())
         m_layers.set_view_range(0, static_cast<uint32_t>(m_layers.count()) - 1);
@@ -1358,8 +1380,13 @@ void ViewerImpl::update_enabled_entities()
     if (m_vertices.empty())
         return;
 
-    std::vector<uint32_t> enabled_segments;
-    std::vector<uint32_t> enabled_options;
+    struct Enabled
+    {
+        std::vector<uint32_t> segments;
+        std::vector<uint32_t> options;
+        std::vector<uint32_t> segments_reduced;
+        std::vector<uint32_t> options_reduced;
+    };
 #ifndef ENABLE_OPENGL_ES
     // the reduced set is filled by the same walk, so switching to it costs no rebuild. Whatever the
     // mode leaves out, the layers at the bottom and top of the visible range are kept whole: they
@@ -1367,8 +1394,6 @@ void ViewerImpl::update_enabled_entities()
     const EReducedDetailMode reduced_mode = m_settings.reduced_detail_mode;
     const bool build_reduced = reduced_mode != EReducedDetailMode::Off;
     const bool hide_infill = m_settings.reduced_detail_hide_infill;
-    std::vector<uint32_t> enabled_segments_reduced;
-    std::vector<uint32_t> enabled_options_reduced;
     const Interval& layers_range = m_layers.get_view_range();
     const Interval whole_layers = build_reduced ? get_reduced_detail_whole_layers() : Interval{ 0, 0 };
 #endif // ENABLE_OPENGL_ES
@@ -1391,44 +1416,67 @@ void ViewerImpl::update_enabled_entities()
             --range[0];
     }
 
-    for (size_t i = range[0]; i < range[1]; ++i) {
-        const PathVertex& v = m_vertices[i];
+    const size_t count = range[1] > range[0] ? range[1] - range[0] : 0;
+    std::vector<Enabled> parts((count + VERTICES_PER_TASK - 1) / VERTICES_PER_TASK);
+    parallel_for_parts(count, [&](size_t part, size_t begin, size_t end) {
+        Enabled& enabled = parts[part];
+        for (size_t i = range[0] + begin; i < range[0] + end; ++i) {
+            const PathVertex& v = m_vertices[i];
 
-        if (!m_valid_lines_bitset[i] && !v.is_option())
-            continue;
-        if (v.is_travel()) {
-            if (!m_settings.options_visibility[size_t(EOptionType::Travels)])
+            if (!m_valid_lines_bitset[i] && !v.is_option())
                 continue;
-        }
-        else if (v.is_wipe()) {
-            if (!m_settings.options_visibility[size_t(EOptionType::Wipes)])
+            if (v.is_travel()) {
+                if (!m_settings.options_visibility[size_t(EOptionType::Travels)])
+                    continue;
+            }
+            else if (v.is_wipe()) {
+                if (!m_settings.options_visibility[size_t(EOptionType::Wipes)])
+                    continue;
+            }
+            else if (v.is_option()) {
+                if (!m_settings.options_visibility[size_t(move_type_to_option(v.type))])
+                    continue;
+            }
+            else if (v.is_extrusion()) {
+                if (!m_settings.role_drawn(v.role))
+                    continue;
+            }
+            else
                 continue;
-        }
-        else if (v.is_option()) {
-            if (!m_settings.options_visibility[size_t(move_type_to_option(v.type))])
-                continue;
-        }
-        else if (v.is_extrusion()) {
-            if (!m_settings.role_drawn(v.role))
-                continue;
-        }
-        else
-            continue;
 
-        if (v.is_option())
-            enabled_options.push_back(static_cast<uint32_t>(i));
-        else
-            enabled_segments.push_back(static_cast<uint32_t>(i));
+            if (v.is_option())
+                enabled.options.push_back(static_cast<uint32_t>(i));
+            else
+                enabled.segments.push_back(static_cast<uint32_t>(i));
 
 #ifndef ENABLE_OPENGL_ES
-        if (build_reduced) {
-            const bool end_layer = (v.layer_id >= layers_range[0] && v.layer_id <= whole_layers[0]) ||
-                                   (v.layer_id >= whole_layers[1] && v.layer_id <= layers_range[1]);
-            if (keep_in_reduced_set(reduced_mode, hide_infill, v, end_layer))
-                (v.is_option() ? enabled_options_reduced : enabled_segments_reduced).push_back(static_cast<uint32_t>(i));
-        }
+            if (build_reduced) {
+                const bool end_layer = (v.layer_id >= layers_range[0] && v.layer_id <= whole_layers[0]) ||
+                                       (v.layer_id >= whole_layers[1] && v.layer_id <= layers_range[1]);
+                if (keep_in_reduced_set(reduced_mode, hide_infill, v, end_layer))
+                    (v.is_option() ? enabled.options_reduced : enabled.segments_reduced).push_back(static_cast<uint32_t>(i));
+            }
 #endif // ENABLE_OPENGL_ES
-    }
+        }
+    });
+
+    // The parts one after another, in print order.
+    const auto join = [&parts](std::vector<uint32_t> Enabled::*ids) {
+        size_t size = 0;
+        for (const Enabled& part : parts)
+            size += (part.*ids).size();
+        std::vector<uint32_t> ret;
+        ret.reserve(size);
+        for (const Enabled& part : parts)
+            ret.insert(ret.end(), (part.*ids).begin(), (part.*ids).end());
+        return ret;
+    };
+    std::vector<uint32_t> enabled_segments = join(&Enabled::segments);
+    std::vector<uint32_t> enabled_options = join(&Enabled::options);
+#ifndef ENABLE_OPENGL_ES
+    std::vector<uint32_t> enabled_segments_reduced = join(&Enabled::segments_reduced);
+    std::vector<uint32_t> enabled_options_reduced = join(&Enabled::options_reduced);
+#endif // ENABLE_OPENGL_ES
 
     // ORCA: so that each pass of render() draws only its own segments, in print order
     m_enabled_translucent_segments_count = 0;

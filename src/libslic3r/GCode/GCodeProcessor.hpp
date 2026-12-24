@@ -376,58 +376,73 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // use this visitor so their vertex counts and color boundaries agree.
         template<class Visitor> void for_each_preview_move(Visitor &&visitor) const
         {
-            if (moves.empty())
+            this->for_each_preview_move(1, moves.size(), visitor);
+        }
+        // Only what the processor moves [begin_move, end_move) are split into, so that several threads can share the
+        // work. The calls are those of the whole visit.
+        template<class Visitor> void for_each_preview_move(size_t begin_move, size_t end_move, Visitor &&visitor) const
+        {
+            begin_move = std::max<size_t>(begin_move, 1);
+            end_move   = std::min(end_move, moves.size());
+            if (begin_move >= end_move)
                 return;
             if (overhang_line_profiles.empty()) {
-                for (size_t i = 1; i < moves.size(); ++i)
+                for (size_t i = begin_move; i < end_move; ++i)
                     visitor(moves[i - 1], moves[i], i == 1);
                 return;
             }
-            MoveVertex previous = moves.front();
-            bool first = true;
-            for (size_t i = 1; i < moves.size(); ++i) {
-                const MoveVertex &source = moves[i];
-                if (source.type == EMoveType::Extrude && source.overhang_profile_id > 0 &&
-                    source.overhang_profile_id <= overhang_line_profiles.size()) {
-                    const auto &profile = overhang_line_profiles[source.overhang_profile_id - 1];
-                    const Vec3f direction = profile.end - profile.start;
-                    const float length_squared = direction.squaredNorm();
-                    if (!profile.runs.empty() && length_squared > EPSILON * EPSILON) {
-                        const MoveVertex &start = moves[i - 1];
-                        const float begin = std::clamp((start.position - profile.start).dot(direction) / length_squared, 0.0f, 1.0f);
-                        const float end = std::clamp((source.position - profile.start).dot(direction) / length_squared, 0.0f, 1.0f);
-                        if (end > begin) {
-                            float last_fraction = 0.0f;
-                            const auto emit = [&](float fraction, float percentage) {
-                                MoveVertex current = source;
-                                if (fraction < 1.0f) {
-                                    current.position = start.position + (source.position - start.position) * fraction;
-                                    current.actual_feedrate = start.actual_feedrate + (source.actual_feedrate - start.actual_feedrate) * fraction;
-                                    current.internal_only = true;
-                                }
-                                current.overhang_percentage = percentage;
-                                current.delta_extruder *= fraction - last_fraction;
-                                for (float &time : current.time)
-                                    time *= fraction - last_fraction;
-                                visitor(previous, current, first);
-                                previous = current;
-                                first = false;
-                                last_fraction = fraction;
-                            };
-                            const size_t count = overhang_cells(profile.runs);
-                            auto run = overhang_run(profile.runs, std::min(size_t(begin * count), count - 1));
-                            // A new span starts at each later run that begins before `end`.
-                            for (auto next = run + 1; next != profile.runs.end() && float(run->end_cell) / count < end; run = next++)
-                                emit((float(run->end_cell) / count - begin) / (end - begin), run->percentage);
-                            emit(1.0f, run->percentage);
-                            continue;
-                        }
+            MoveVertex previous = moves[begin_move - 1];
+            // The last part of the move before, as the whole visit leaves it.
+            if (begin_move > 1)
+                this->split_preview_move(begin_move - 1, [&previous](const MoveVertex &current) { previous = current; });
+            bool first = begin_move == 1;
+            for (size_t i = begin_move; i < end_move; ++i)
+                this->split_preview_move(i, [&](const MoveVertex &current) {
+                    visitor(previous, current, first);
+                    previous = current;
+                    first    = false;
+                });
+        }
+        // Calls visitor(part) for the parts of moves[i], in order: one for each run of its overhang profile, or the move itself.
+        template<class Visitor> void split_preview_move(size_t i, Visitor &&visitor) const
+        {
+            const MoveVertex &source = moves[i];
+            if (source.type == EMoveType::Extrude && source.overhang_profile_id > 0 &&
+                source.overhang_profile_id <= overhang_line_profiles.size()) {
+                const auto &profile = overhang_line_profiles[source.overhang_profile_id - 1];
+                const Vec3f direction = profile.end - profile.start;
+                const float length_squared = direction.squaredNorm();
+                if (!profile.runs.empty() && length_squared > EPSILON * EPSILON) {
+                    const MoveVertex &start = moves[i - 1];
+                    const float begin = std::clamp((start.position - profile.start).dot(direction) / length_squared, 0.0f, 1.0f);
+                    const float end = std::clamp((source.position - profile.start).dot(direction) / length_squared, 0.0f, 1.0f);
+                    if (end > begin) {
+                        float last_fraction = 0.0f;
+                        const auto emit = [&](float fraction, float percentage) {
+                            MoveVertex current = source;
+                            if (fraction < 1.0f) {
+                                current.position = start.position + (source.position - start.position) * fraction;
+                                current.actual_feedrate = start.actual_feedrate + (source.actual_feedrate - start.actual_feedrate) * fraction;
+                                current.internal_only = true;
+                            }
+                            current.overhang_percentage = percentage;
+                            current.delta_extruder *= fraction - last_fraction;
+                            for (float &time : current.time)
+                                time *= fraction - last_fraction;
+                            visitor(current);
+                            last_fraction = fraction;
+                        };
+                        const size_t count = overhang_cells(profile.runs);
+                        auto run = overhang_run(profile.runs, std::min(size_t(begin * count), count - 1));
+                        // A new span starts at each later run that begins before `end`.
+                        for (auto next = run + 1; next != profile.runs.end() && float(run->end_cell) / count < end; run = next++)
+                            emit((float(run->end_cell) / count - begin) / (end - begin), run->percentage);
+                        emit(1.0f, run->percentage);
+                        return;
                     }
                 }
-                visitor(previous, source, first);
-                previous = source;
-                first = false;
             }
+            visitor(source);
         }
         ObjectMass plate_mass;
         // One per object instance, and one per connected body of the instances of several, when the sliced objects were at hand.
