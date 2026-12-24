@@ -158,6 +158,13 @@ public:
     // influence the processing step being entered.
     template<typename ThrowIfCanceled>
     bool set_started(StepType step, std::mutex &mtx, ThrowIfCanceled throw_if_canceled) {
+        return this->set_started_if(step, mtx, throw_if_canceled, []() { return true; });
+    }
+
+    // The same, but only if condition() holds. No Print::apply() comes in between, and one that changes what the condition
+    // reads of the settings of this step afterwards cancels the processing, as the step is started.
+    template<typename ThrowIfCanceled, typename Condition>
+    bool set_started_if(StepType step, std::mutex &mtx, ThrowIfCanceled throw_if_canceled, Condition condition) {
         std::scoped_lock<std::mutex> lock(mtx);
         // If canceled, throw before changing the step state.
         throw_if_canceled();
@@ -174,7 +181,7 @@ public:
 //        for (int i = 0; i < int(COUNT); ++ i)
 //            assert(m_state[i].state != STARTED);
 #endif // NDEBUG
-        if (m_state[step].state == DONE)
+        if (m_state[step].state == DONE || !condition())
             return false;
         PrintStateBase::StateWithWarnings &state = m_state[step];
         state.state = STARTED;
@@ -667,6 +674,9 @@ protected:
 
     bool            set_started(PrintObjectStepEnum step)
         { return m_state.set_started(step, PrintObjectBase::state_mutex(m_print), [this](){ this->throw_if_canceled(); }); }
+    template<typename Condition>
+    bool            set_started_if(PrintObjectStepEnum step, Condition condition)
+        { return m_state.set_started_if(step, PrintObjectBase::state_mutex(m_print), [this](){ this->throw_if_canceled(); }, condition); }
 	PrintStateBase::TimeStamp set_done(PrintObjectStepEnum step) {
 		std::pair<PrintStateBase::TimeStamp, bool> status = m_state.set_done(step, PrintObjectBase::state_mutex(m_print), [this](){ this->throw_if_canceled(); });
         if (status.second)

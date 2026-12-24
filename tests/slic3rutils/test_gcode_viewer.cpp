@@ -502,6 +502,7 @@ TEST_CASE("The preview of a long G-code has the vertices of one walk over its mo
     const bool profiles = GENERATE(false, true);
     CAPTURE(profiles);
     GCodeProcessorResult result;
+    result.reset();
     result.has_overhang_metadata = profiles;
     GCodeProcessorResult::MoveVertex move;
     for (size_t i = 0; i < 40000; ++i) {

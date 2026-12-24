@@ -670,6 +670,8 @@ private:
     void discover_horizontal_shells();
     void combine_infill();
     void _generate_support_material();
+    // generate_support_material() once the step is started.
+    void make_support_material(bool with_belt_brim);
     FillAdaptive::RegionOctrees prepare_adaptive_infill_data(
         const std::vector<std::pair<const Surface*, const Layer*>>& surfaces_w_layer) const;
     FillLightning::GeneratorPtr prepare_lightning_infill_data();

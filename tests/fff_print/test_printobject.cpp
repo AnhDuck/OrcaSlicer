@@ -1148,7 +1148,7 @@ TEST_CASE("The warning about a floating region belongs to the support step", "[P
     Print print;
     Model model;
     Test::init_print({ mesh }, print, model, { { "enable_support", false }, { "raft_layers", 0 }, { "sparse_infill_density", "15%" } });
-    for (int run = 0; run < 5; ++ run) {
+    for (int run = 0; run < 3; ++ run) {
         CAPTURE(run);
         print.process();
         const PrintObject &object = *print.objects().front();
@@ -1156,12 +1156,13 @@ TEST_CASE("The warning about a floating region belongs to the support step", "[P
         REQUIRE(object.is_step_done(posSupportMaterial));
         for (int step = 0; step < int(posCount); ++ step) {
             CAPTURE(step);
-            CHECK(object.step_state_with_warnings(PrintObjectStep(step)).warnings.size() == (step == int(posSupportMaterial) ? 1 : 0));
+            const auto warnings = object.step_state_with_warnings(PrintObjectStep(step)).warnings;
+            CHECK(warnings.size() == (step == int(posSupportMaterial) ? 1 : 0));
+            CHECK(std::all_of(warnings.begin(), warnings.end(), [](const auto &warning) { return warning.current; }));
         }
-        // Everything once more.
+        // Another layer height makes every step run again.
         DynamicPrintConfig config = print.full_print_config();
-        config.set_key_value("sparse_infill_density", new ConfigOptionPercent(15. + run + 1));
-        config.set_key_value("wall_loops", new ConfigOptionInt(2 + run % 2));
+        config.set_key_value("layer_height", new ConfigOptionFloat(0.2 + 0.02 * (run + 1)));
         print.apply(model, config);
     }
 }

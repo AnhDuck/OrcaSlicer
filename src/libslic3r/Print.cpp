@@ -4109,9 +4109,10 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         // most of the cores idle, so they run beside the infill. They read the surfaces that prepare_infill() leaves, but
         // no infill, and the infill reads nothing of theirs. Normal supports read the bridging infill, Z contouring moves
         // the walls that the supports read, and a plugin may change the infill before the supports.
-        auto supports_beside_infill = [this](const PrintObject *obj) {
-            return !m_pipeline_plugin_active && !obj->need_z_contouring() &&
-                   (is_tree(obj->config().support_type.value) || (!obj->has_support() && !obj->has_raft()));
+        auto start_supports_beside_infill = [this](PrintObject *obj) {
+            return !m_pipeline_plugin_active && obj->set_started_if(posSupportMaterial, [obj]() {
+                return !obj->need_z_contouring() && (is_tree(obj->config().support_type.value) || (!obj->has_support() && !obj->has_raft()));
+            });
         };
         for_each_object_step(needs_slicing, [&](PrintObject *obj) {
                 // split prepare_infill (fill-surface prep) from infill (make_fills) so a
@@ -4122,14 +4123,14 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 const bool prepare_was_done = obj->is_step_done(posPrepareInfill);
                 obj->prepare_infill();
                 hook_after(obj, prepare_was_done, posPrepareInfill, SlicingPipelineStepPlugin::posPrepareInfill);
-                if (supports_beside_infill(obj)) {
+                if (start_supports_beside_infill(obj)) {
                     parallel_for_first_error(2, 1, [obj](size_t i) {
                         if (i == 0) {
                             obj->infill();
                             obj->ironing();
                         } else
                             // The belt brim follows sequentially below.
-                            obj->generate_support_material(false);
+                            obj->make_support_material(false);
                     });
                     return;
                 }

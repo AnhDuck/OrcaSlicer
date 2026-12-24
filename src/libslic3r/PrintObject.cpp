@@ -988,59 +988,63 @@ void PrintObject::detect_overhangs_for_lift()
 
 void PrintObject::generate_support_material(bool with_belt_brim)
 {
-    if (this->set_started(posSupportMaterial)) {
-        this->clear_support_layers();
+    if (this->set_started(posSupportMaterial))
+        this->make_support_material(with_belt_brim);
+}
 
-        if(!has_support() && !m_print->get_no_check_flag()) {
-            // BBS: pop a warning if objects have significant amount of overhangs but support material is not enabled
-            // Note: we also need to pop warning if support is disabled and only raft is enabled
-            m_print->set_status(50, L("Checking support necessity"));
-            typedef std::chrono::high_resolution_clock clock_;
-            typedef std::chrono::duration<double, std::ratio<1> > second_;
-            std::chrono::time_point<clock_> t0{ clock_::now() };
+void PrintObject::make_support_material(bool with_belt_brim)
+{
+    this->clear_support_layers();
 
-            SupportNecessaryType sntype = this->is_support_necessary();
+    if(!has_support() && !m_print->get_no_check_flag()) {
+        // BBS: pop a warning if objects have significant amount of overhangs but support material is not enabled
+        // Note: we also need to pop warning if support is disabled and only raft is enabled
+        m_print->set_status(50, L("Checking support necessity"));
+        typedef std::chrono::high_resolution_clock clock_;
+        typedef std::chrono::duration<double, std::ratio<1> > second_;
+        std::chrono::time_point<clock_> t0{ clock_::now() };
 
-            double duration{ std::chrono::duration_cast<second_>(clock_::now() - t0).count() };
-            BOOST_LOG_TRIVIAL(info) << std::fixed << std::setprecision(0) << "is_support_necessary takes " << duration << " secs.";
+        SupportNecessaryType sntype = this->is_support_necessary();
 
-            if (sntype != NoNeedSupp) {
-                std::map<SupportNecessaryType, std::string> messages = {
-                    {SharpTail,L("It seems object %1% has floating regions. Please re-orient the object or enable support generation.")},
-                    {Cantilever,L("It seems object %1% has a floating cantilever. Please re-orient the object or enable support generation.")},
-                    {LargeOverhang,L("It seems object %1% has large overhangs. Please re-orient the object or enable support generation.")} };
-                std::string warning_message = Slic3r::format(messages[sntype], this->model_object()->name);
-                this->step_add_warning(posSupportMaterial, PrintStateBase::WarningLevel::NON_CRITICAL, warning_message, PrintStateBase::SlicingNeedSupportOn);
-            }
+        double duration{ std::chrono::duration_cast<second_>(clock_::now() - t0).count() };
+        BOOST_LOG_TRIVIAL(info) << std::fixed << std::setprecision(0) << "is_support_necessary takes " << duration << " secs.";
+
+        if (sntype != NoNeedSupp) {
+            std::map<SupportNecessaryType, std::string> messages = {
+                {SharpTail,L("It seems object %1% has floating regions. Please re-orient the object or enable support generation.")},
+                {Cantilever,L("It seems object %1% has a floating cantilever. Please re-orient the object or enable support generation.")},
+                {LargeOverhang,L("It seems object %1% has large overhangs. Please re-orient the object or enable support generation.")} };
+            std::string warning_message = Slic3r::format(messages[sntype], this->model_object()->name);
+            this->step_add_warning(posSupportMaterial, PrintStateBase::WarningLevel::NON_CRITICAL, warning_message, PrintStateBase::SlicingNeedSupportOn);
+        }
 
 #if 0
-            // Printing without supports. Empty layer means some objects or object parts are levitating,
-            // therefore they cannot be printed without supports.
-            for (const Layer *layer : m_layers)
-                if (layer->empty())
-                    throw Slic3r::SlicingError("Levitating objects cannot be printed without supports.");
+        // Printing without supports. Empty layer means some objects or object parts are levitating,
+        // therefore they cannot be printed without supports.
+        for (const Layer *layer : m_layers)
+            if (layer->empty())
+                throw Slic3r::SlicingError("Levitating objects cannot be printed without supports.");
 #endif
-        }
-
-        if ((this->has_support() && m_layers.size() > 1) || (this->has_raft() && !m_layers.empty())) {
-            m_print->set_status(50, L("Generating support"));
-
-            this->_generate_support_material();
-            m_print->throw_if_canceled();
-        }
-        // Orca: the tree support collision/avoidance caches and support nodes are only used while this step runs
-        // (detect_overhangs() rebuilds them from scratch), so don't keep them resident until the next slice.
-        this->clear_tree_support_preview_cache();
-        // Belt brim rides here rather than in the brim step because its apron
-        // prologue introduces print_z values below the object's first layer, and
-        // those must exist before ToolOrdering is built at psWipeTower - one step
-        // ahead of psSkirtBrim.  The brim options already invalidate
-        // posSupportMaterial, so this needs no extra invalidation edges.
-        m_belt_brim_pending = true;
-        if (with_belt_brim)
-            this->generate_belt_brim();
-        this->set_done(posSupportMaterial);
     }
+
+    if ((this->has_support() && m_layers.size() > 1) || (this->has_raft() && !m_layers.empty())) {
+        m_print->set_status(50, L("Generating support"));
+
+        this->_generate_support_material();
+        m_print->throw_if_canceled();
+    }
+    // Orca: the tree support collision/avoidance caches and support nodes are only used while this step runs
+    // (detect_overhangs() rebuilds them from scratch), so don't keep them resident until the next slice.
+    this->clear_tree_support_preview_cache();
+    // Belt brim rides here rather than in the brim step because its apron
+    // prologue introduces print_z values below the object's first layer, and
+    // those must exist before ToolOrdering is built at psWipeTower - one step
+    // ahead of psSkirtBrim.  The brim options already invalidate
+    // posSupportMaterial, so this needs no extra invalidation edges.
+    m_belt_brim_pending = true;
+    if (with_belt_brim)
+        this->generate_belt_brim();
+    this->set_done(posSupportMaterial);
 }
 
 void PrintObject::generate_belt_brim()
