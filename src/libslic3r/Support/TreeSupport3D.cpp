@@ -159,18 +159,6 @@ static std::vector<std::pair<TreeSupportSettings, std::vector<size_t>>> group_me
 {
     std::vector<std::pair<TreeSupportSettings, std::vector<size_t>>> grouped_meshes;
 
-    // Orca: Recompute static mesh-group state for this support generation pass.
-    TreeSupportSettings::zero_top_z_gap = false;
-
-    //FIXME this is ugly, it does not belong here.
-    for (size_t object_id : print_object_ids) {
-        const PrintObject       &print_object  = *print.get_object(object_id);
-        const PrintObjectConfig &object_config = print_object.config();
-        if (object_config.support_top_z_distance < EPSILON)
-            // || min_feature_size < scaled<coord_t>(0.1) that is the minimum line width
-            TreeSupportSettings::zero_top_z_gap = true;
-    }
-
     size_t largest_printed_mesh_idx = 0;
 
     // Group all meshes that can be processed together. NOTE this is different from mesh-groups! Only one setting object is needed per group,
