@@ -2094,6 +2094,19 @@ TEST_CASE("G-code made ahead is not used after the plate check has changed the o
         print.process();
         CHECK(print.take_gcode_ahead([] { return true; }));
     }
+    SECTION("Stopped while the supports are simplified") {
+        print.set_status_callback([&print](const PrintBase::SlicingStatus &) {
+            if (print.objects().front()->step_state_with_warnings(posSimplifySupportPath).state == PrintStateBase::STARTED)
+                print.cancel();
+        });
+        print.resume_plate_ahead();
+        print.process_objects_ahead();
+        CHECK_THROWS_AS(print.process_plate_ahead([] {}), CanceledException);
+        print.hide_plate_ahead();
+        print.restart();
+        print.set_status_silent();
+        slice_ahead();
+    }
     CHECK((repeatable_gcode(ahead.string()) == repeatable_gcode(usual.string())));
 }
 
