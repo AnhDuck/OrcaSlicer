@@ -3674,12 +3674,42 @@ std::bitset<psCount> Print::unfinished_steps()
     return unfinished;
 }
 
+Print::PlateIdentity Print::plate_identity() const
+{
+    std::vector<ObjectID> order;
+    if (m_config.print_sequence == PrintSequence::ByObject)
+        for (const PrintInstance *instance : sort_object_instances_by_model_order(*this))
+            order.emplace_back(instance->model_instance->id());
+    return {m_plate_index, m_origin, m_plate_name, m_machine, m_no_check, m_calib_params.mode == CalibMode::Calib_None, std::move(order)};
+}
+
+void Print::drop_plate_ahead()
+{
+    std::scoped_lock<std::mutex> lock(this->state_mutex());
+    for (PrintObject *object : m_objects) {
+        const auto finished = [object](PrintObjectStep step) { return object->m_ahead_steps.test(step) && object->is_step_done_unguarded(step); };
+        // _make_wipe_tower() adds layers without an ID, which the next tool ordering would take for those of the supports.
+        const auto &layers      = object->support_layers();
+        const bool  tower_layers = object->m_ahead_steps.test(posSupportMaterial) &&
+                                  std::any_of(layers.begin(), layers.end(), [](const SupportLayer *layer) { return layer->id() == size_t(-1); });
+        if (finished(posSimplifyPath) || finished(posSimplifyInfill))
+            object->invalidate_step(posPerimeters);
+        if (finished(posSimplifySupportPath) || tower_layers)
+            object->invalidate_supports();
+        object->update_slicing_parameters();
+    }
+    m_plate_ahead.reset();
+}
+
 void Print::resume_plate_ahead()
 {
     if (!m_plate_ahead)
         return;
+    if (m_plate_ahead->plate != this->plate_identity()) {
+        this->drop_plate_ahead();
+        return;
+    }
     const std::bitset<psCount> finished = m_plate_ahead->steps;
-    m_plate_ahead->plate  = this->plate_identity();
     m_plate_ahead->steps  = this->unfinished_steps();
     m_plate_ahead->hidden = false;
     this->show_plate_ahead(*m_plate_ahead, finished);
@@ -3688,7 +3718,7 @@ void Print::resume_plate_ahead()
 void Print::process_plate_ahead(const std::function<void()> &export_gcode)
 {
     if (m_objects.empty() || m_pipeline_plugin_active || m_config.belt_printer.value || m_config.nozzle_diameter.size() != 1 ||
-        m_config.print_sequence != PrintSequence::ByLayer || m_calib_params.mode != CalibMode::Calib_None)
+        m_calib_params.mode != CalibMode::Calib_None)
         return;
     if (!m_plate_ahead) {
         const std::bitset<psCount> unfinished = this->unfinished_steps();
@@ -3708,6 +3738,8 @@ void Print::process_plate_ahead(const std::function<void()> &export_gcode)
 
 void Print::take_ahead()
 {
+    if (m_plate_ahead && m_plate_ahead->plate != this->plate_identity())
+        this->drop_plate_ahead();
     for (PrintObject *object : m_objects)
         object->m_ahead_steps.reset();
     m_taken_ahead = false;
@@ -3786,25 +3818,15 @@ void Print::hide_plate_ahead()
             if (stopped({posPrepareInfill, posIroning, posContouring, posSimplifyPath, posSimplifyInfill}))
                 object->invalidate_step(posPerimeters);
             if (stopped({posSimplifySupportPath}))
-                object->invalidate_step(posSupportMaterial);
+                object->invalidate_supports();
             object->update_slicing_parameters();
         }
     }
     if (!m_plate_ahead || m_plate_ahead->hidden)
         return;
     m_plate_ahead->hidden = true;
-    // The filament grouping is written by psWipeTower, which other steps can only follow.
-    const bool grouped = this->is_step_done(psWipeTower);
-    if (!grouped) {
-        // _make_wipe_tower() adds layers without an ID to this object, which the next tool ordering would take for those of the supports.
-        PrintObject &object = *m_objects.front();
-        const auto  &layers = object.support_layers();
-        if (std::any_of(layers.begin(), layers.end(), [](const SupportLayer *layer) { return layer->id() == size_t(-1); })) {
-            std::scoped_lock<std::mutex> lock(this->state_mutex());
-            object.invalidate_step(posSupportMaterial);
-            object.update_slicing_parameters();
-        }
-    }
+    // The filament grouping is written by psWipeTower, or by psSkirtBrim if the objects are printed one by one. Other steps can only follow it.
+    const bool grouped = this->is_step_done(psWipeTower) && (m_config.print_sequence != PrintSequence::ByObject || this->is_step_done(psSkirtBrim));
     if (m_plate_ahead->steps.test(psWipeTower))
         this->swap_tower(*m_plate_ahead->tower);
     for (int step = 0; step < int(psCount); ++ step)
@@ -3816,7 +3838,7 @@ void Print::hide_plate_ahead()
         }
     this->swap_config(m_plate_ahead->config);
     if (!grouped)
-        m_plate_ahead.reset();
+        this->drop_plate_ahead();
 }
 
 void Print::show_plate_ahead(PlateAhead &plate, const std::bitset<psCount> &finished)
