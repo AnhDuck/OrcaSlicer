@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include "libslic3r/Config.hpp"
@@ -13,6 +14,7 @@
 #include "libslic3r/ClipperUtils.hpp"
 #include <cstddef>
 #include "libslic3r/libslic3r.h"
+#include <tbb/global_control.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_message.hpp>
@@ -498,4 +500,41 @@ TEST_CASE("Hybrid tree support first layer expansion stays on the bed", "[TreeSu
     // Without the expansion the support stops near the ledge's edge at 54 mm, so this shows the expansion ran.
     REQUIRE(max_x > 55.);
     CHECK(max_x <= bed_max_x);
+}
+
+// The objects of a plate make their supports at the same time, so nothing that one of them sets may reach another.
+TEST_CASE("Objects with different tree support settings do not change each other's supports", "[TreeSupport][Regression]")
+{
+    const auto [style, key, first_value, second_value] = GENERATE(
+        std::make_tuple("tree_slim", "tree_support_branch_diameter_angle", 1., 14.),
+        std::make_tuple("organic", "support_top_z_distance", 0., 0.2));
+    CAPTURE(style);
+    const auto slice = [&](size_t threads) {
+        tbb::global_control limit(tbb::global_control::max_allowed_parallelism, threads);
+        DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+        config.set_deserialize_strict({
+            { "enable_support",             1 },
+            { "support_type",               "tree(auto)" },
+            { "support_style",              style },
+            { "support_object_xy_distance", 0.05 },
+            { "layer_height",               0.2 },
+        });
+        Slic3r::Print print;
+        Slic3r::Model model;
+        Slic3r::Test::init_print(std::vector<TriangleMesh>{ two_tier_mesh(), two_tier_mesh() }, print, model, config);
+        model.objects.front()->config.set_key_value(key, new ConfigOptionFloat(first_value));
+        model.objects.back()->config.set_key_value(key, new ConfigOptionFloat(second_value));
+        print.apply(model, config);
+        print.process();
+        std::vector<Points> points;
+        for (const PrintObject *object : print.objects())
+            for (const SupportLayer *layer : object->support_layers())
+                layer->support_fills.collect_points(points.emplace_back());
+        return points;
+    };
+    // One thread makes them one after another.
+    const std::vector<Points> expected = slice(1);
+    REQUIRE(expected.size() > 100);
+    for (int run = 0; run < 3; ++run)
+        CHECK((slice(8) == expected));
 }
