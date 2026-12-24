@@ -158,13 +158,6 @@ public:
     // influence the processing step being entered.
     template<typename ThrowIfCanceled>
     bool set_started(StepType step, std::mutex &mtx, ThrowIfCanceled throw_if_canceled) {
-        return this->set_started_if(step, mtx, throw_if_canceled, []() { return true; });
-    }
-
-    // The same, but only if condition() holds. No Print::apply() comes in between, and one that changes what the condition
-    // reads of the settings of this step afterwards cancels the processing, as the step is started.
-    template<typename ThrowIfCanceled, typename Condition>
-    bool set_started_if(StepType step, std::mutex &mtx, ThrowIfCanceled throw_if_canceled, Condition condition) {
         std::scoped_lock<std::mutex> lock(mtx);
         // If canceled, throw before changing the step state.
         throw_if_canceled();
@@ -181,7 +174,7 @@ public:
 //        for (int i = 0; i < int(COUNT); ++ i)
 //            assert(m_state[i].state != STARTED);
 #endif // NDEBUG
-        if (m_state[step].state == DONE || !condition())
+        if (m_state[step].state == DONE)
             return false;
         PrintStateBase::StateWithWarnings &state = m_state[step];
         state.state = STARTED;
@@ -202,12 +195,11 @@ public:
         // If canceled, throw before changing the step state.
         throw_if_canceled();
         assert(m_state[step].state == STARTED);
+        assert(m_step_active == static_cast<int>(step));
         PrintStateBase::StateWithWarnings &state = m_state[step];
         state.state = DONE;
         state.timestamp = ++ g_last_timestamp;
-        // Another step may be running beside this one.
-        if (m_step_active == static_cast<int>(step))
-            m_step_active = -1;
+        m_step_active = -1;
         // Remove all non-current warnings.
     	auto it = std::remove_if(state.warnings.begin(), state.warnings.end(), [](const auto &w) { return ! w.current; });
     	bool update_warning_ui = false;
@@ -314,22 +306,9 @@ public:
     {
         std::scoped_lock<std::mutex> lock(mtx);
         assert(m_step_active != -1);
-        return this->add_warning(static_cast<StepType>(m_step_active), warning_level, message, message_id);
-    }
-
-    // The same for a step that runs beside another one, so that the active step does not tell which of them warns.
-    std::pair<StepType, bool> step_add_warning(StepType step, PrintStateBase::WarningLevel warning_level, const std::string &message, int message_id, std::mutex &mtx)
-    {
-        std::scoped_lock<std::mutex> lock(mtx);
-        return this->add_warning(step, warning_level, message, message_id);
-    }
-
-private:
-    std::pair<StepType, bool> add_warning(StepType step, PrintStateBase::WarningLevel warning_level, const std::string &message, int message_id)
-    {
-        StateWithWarnings &state = m_state[step];
+        StateWithWarnings &state = m_state[m_step_active];
         assert(state.state == STARTED);
-        std::pair<StepType, bool> retval(step, true);
+        std::pair<StepType, bool> retval(static_cast<StepType>(m_step_active), true);
         // Does a warning of the same level and message or message_id exist already?
         auto it = (message_id == 0) ?
             std::find_if(state.warnings.begin(), state.warnings.end(), [&message](const auto &w) { return w.message_id == 0 && w.message == message; }) :
@@ -351,6 +330,7 @@ private:
         return retval;
     }
 
+private:
     StateWithWarnings   m_state[COUNT];
     // Active class StepType or -1 if none is active.
     // If the background processing is canceled, m_step_active may not be resetted
@@ -674,9 +654,6 @@ protected:
 
     bool            set_started(PrintObjectStepEnum step)
         { return m_state.set_started(step, PrintObjectBase::state_mutex(m_print), [this](){ this->throw_if_canceled(); }); }
-    template<typename Condition>
-    bool            set_started_if(PrintObjectStepEnum step, Condition condition)
-        { return m_state.set_started_if(step, PrintObjectBase::state_mutex(m_print), [this](){ this->throw_if_canceled(); }, condition); }
 	PrintStateBase::TimeStamp set_done(PrintObjectStepEnum step) {
 		std::pair<PrintStateBase::TimeStamp, bool> status = m_state.set_done(step, PrintObjectBase::state_mutex(m_print), [this](){ this->throw_if_canceled(); });
         if (status.second)
@@ -706,12 +683,6 @@ protected:
     	std::pair<PrintObjectStepEnum, bool> active_step = m_state.active_step_add_warning(warning_level, message,(int) message_id, PrintObjectBase::state_mutex(m_print));
     	if (active_step.second)
     		this->status_update_warnings(m_print, static_cast<int>(active_step.first), warning_level, message, message_id);
-    }
-    // For a step that may run beside another step of the object.
-    void            step_add_warning(PrintObjectStepEnum step, PrintStateBase::WarningLevel warning_level, const std::string &message,
-                        PrintStateBase::SlicingNotificationType message_id = PrintStateBase::SlicingDefaultNotification) {
-        if (m_state.step_add_warning(step, warning_level, message, (int) message_id, PrintObjectBase::state_mutex(m_print)).second)
-            this->status_update_warnings(m_print, static_cast<int>(step), warning_level, message, message_id);
     }
 
 protected:
